@@ -15,11 +15,13 @@ knowledge of any particular project, market, or domain).
 **Status: early development.** So far Orch has the Python project
 foundation, the permission/configuration model, a read-only project
 snapshot layer, a global project registry, and `orch init`: local
-validation/preview plus read-only AI project analysis via Claude Code
-(Orch's first, provider-agnostic `ProjectAnalyzer` -- see
-`src/orch/providers/`). There is still no agent loop, `.orch/` config
-generation, project registration after review, or persistent runtime
-state yet, and no second (e.g. Codex) provider yet.
+validation/preview plus read-only AI project analysis with automatic
+provider selection/failover across two providers -- Claude Code (primary)
+and Codex (subscription-backed fallback) -- both implementing the same
+provider-agnostic `ProjectAnalyzer` interface (see `src/orch/providers/`).
+There is still no agent loop, `.orch/` config generation, project
+registration after review, or automatic background resume of blocked
+analysis work yet.
 
 ## Command line
 
@@ -33,19 +35,27 @@ orch projects
 
 - `orch init [PATH]` validates the target directory (defaulting to the
   current directory), builds the read-only project snapshot described
-  below, and sends it to Orch's default AI analyzer (Claude Code) for a
+  below, and sends it to Orch's configured analyzer chain for a
   structured, read-only analysis: inferred purpose, languages, proposed
-  test/build/run commands, uncertainties, and questions for a human. This
-  requires a locally installed and authenticated Claude Code CLI; Orch
-  invokes it through that existing subscription session only -- it never
-  uses the Anthropic API SDK, never requires an `ANTHROPIC_API_KEY`, and
-  never enables paid API fallback (see `billing` in `config/global.yaml`).
-  If Claude Code isn't installed/authenticated, or is usage-limited, `orch
-  init` reports that cleanly instead of failing. **`orch init` is still
-  read-only** — it does not create `.orch/`, does not execute any command
-  the analysis proposes, and does not register the project. Those steps
-  are future work; see `src/orch/project_init.py` and
-  `src/orch/providers/`.
+  test/build/run commands, uncertainties, and questions for a human.
+  **Claude Code is the default (primary) analyzer; Codex is the
+  subscription-backed fallback** (see `config/global.yaml`'s `providers`
+  section and `src/orch/config.py`). Both require a locally installed and
+  authenticated CLI (`claude` / `codex`) and are invoked only through that
+  existing subscription session -- neither uses a provider's API SDK,
+  neither requires an API key (`ANTHROPIC_API_KEY` / `OPENAI_API_KEY`),
+  and **no paid API fallback ever happens automatically** (see `billing`
+  in `config/global.yaml`). If Claude fails with `INVALID_RESPONSE`, Orch
+  retries it once before falling back; any other Claude failure
+  (unavailable, auth required, usage-limited, or a generic failure) falls
+  back to Codex immediately (see `src/orch/providers/router.py`). If both
+  providers fail, Orch saves a durable `PendingAnalysis` record (see
+  `src/orch/pending_analysis.py`) noting that this work is eligible to be
+  resumed later -- **there is no automatic background resume running
+  yet**; only the record is saved. **`orch init` is still read-only** — it
+  does not create `.orch/`, does not execute any command the analysis
+  proposes, and does not register the project. Those steps are future
+  work; see `src/orch/project_init.py` and `src/orch/providers/`.
 - `orch projects` lists projects Orch already knows about, from its global
   project registry (`src/orch/project_registry.py`). Projects are only
   added to this registry by a future, approved initialization flow — not by
@@ -76,17 +86,55 @@ Orch is provider-agnostic: `src/orch/providers/base.py` defines a small
 `ProjectAnalyzer` interface (availability check, structured analysis
 request/response, and a handful of controlled outcome statuses --
 success, unavailable, usage-limited, auth-required, invalid response,
-failed). Claude Code (`src/orch/providers/claude.py`) is the first
-implementation, invoked non-interactively through the local `claude` CLI
-using the user's existing subscription session — never the Anthropic API.
-It is not a permanent hard dependency of Orch's architecture: a future
-Codex (or other) provider is expected to implement the same interface. The
-project snapshot is serialized and sent as explicitly untrusted data,
+billing-uncertain, failed). Two providers implement it today:
+
+- **Claude Code** (`src/orch/providers/claude.py`), Orch's default
+  analyzer, invoked non-interactively through the local `claude` CLI using
+  the user's existing subscription session — never the Anthropic API.
+- **Codex** (`src/orch/providers/codex.py`), Orch's subscription-backed
+  fallback analyzer, invoked non-interactively through `codex exec` using
+  the user's existing ChatGPT-subscription-backed Codex session — never
+  the OpenAI API. Before every analysis call, Orch runs `codex doctor
+  --json` as a safety preflight and refuses to invoke Codex at all unless
+  it can confidently confirm ChatGPT-mode credentials (not an API key) and
+  a default `openai` model provider (not e.g. an Amazon Bedrock
+  configuration) — see the module docstring in `src/orch/providers/codex.py`
+  for exactly what this can and cannot guarantee.
+
+  **Being signed in with ChatGPT is not, by itself, proof that a Codex
+  request stays within your subscription's included usage** — a ChatGPT
+  plan can also draw on purchased/flexible credits or an auto-top-up you
+  enabled, with no API key involved at all. `orch.billing.BillingCategory`
+  makes this distinction explicit (`INCLUDED_SUBSCRIPTION_USAGE` vs.
+  `PAID_API_USAGE` / `PAID_CREDIT_USAGE` / `AUTOMATIC_CREDIT_PURCHASE` /
+  `OTHER_PAID_PROVIDER_USAGE`). As of the installed codex-cli (0.151.0),
+  there is no machine-readable signal that confirms which category the
+  next request would fall into, so in Orch's default strict mode
+  (`subscription_only: true`, `allow_paid_fallback: false`) Codex refuses
+  to run at all in that case — returning `BILLING_UNCERTAIN` — rather than
+  risk an unverified charge. `billing.allow_paid_fallback` (default
+  `false`) is the explicit, user-controlled opt-in to proceed anyway; Orch
+  never flips it automatically.
+
+Neither is a permanent hard dependency of Orch's architecture --
+`orch.providers.PROVIDERS` is the one place mapping a provider name to an
+implementation, and `orch.config.load_config` (backed by
+`config/global.yaml`'s `providers` section) decides the default/fallback
+order at runtime. `orch.providers.router.AnalyzerRouter` runs a request
+through that chain generically: on success it stops; on
+`INVALID_RESPONSE` it retries the same provider once before moving on; on
+any other failure it moves to the next provider immediately; if every
+provider fails, it builds a durable `PendingAnalysis` record (see
+`orch.pending_analysis`) instead of just giving up.
+
+The project snapshot is serialized and sent as explicitly untrusted data,
 clearly delimited from Orch's own trusted instructions, so that content
 inside the target project (a malicious README or CLAUDE.md, for example)
-cannot be mistaken for a directive to the analyzer. See
-`tests/test_provider_claude.py` for the behavior this is expected to
-uphold, including a prompt-injection regression test.
+cannot be mistaken for a directive to either analyzer. See
+`tests/test_provider_claude.py` and `tests/test_provider_codex.py` for the
+behavior this is expected to uphold, including prompt-injection regression
+tests, and `tests/test_provider_router.py` for the selection/failover
+behavior described above.
 
 ## Permission philosophy
 

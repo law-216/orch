@@ -1,16 +1,20 @@
 """Command-line interface for Orch.
 
 `orch init` performs local, read-only validation/snapshot preparation and
-then attempts read-only AI project analysis (Claude Code today; see
-`orch.project_init` and `orch.providers`). It still does not write
+then attempts read-only AI project analysis through Orch's configured
+provider chain -- Claude Code first, Codex as a subscription-backed
+fallback (see `orch.project_init.run_project_analysis_with_fallback`,
+`orch.providers.router`, and `orch.config`). It still does not write
 `.orch/`, does not register the project, and does not execute any command
 the analysis proposes. `orch projects` lists the global project registry.
 
-`orch init` exits 0 only when Claude analysis succeeds. Any other analysis
-outcome (unavailable, auth required, usage-limited, invalid response,
-failed) still prints a clean, human-readable message -- never a raw
-traceback -- but returns a non-zero exit code, since no usable analysis was
-produced.
+`orch init` exits 0 only when some provider in the chain succeeds. If every
+configured provider fails, `orch init` prints a clean, human-readable
+summary of every attempt -- never a raw traceback -- saves a durable
+`PendingAnalysis` record (see `orch.pending_analysis`) so this work is
+eligible for a future resume system, and returns a non-zero exit code.
+There is no automatic background resume yet; only the pending record is
+saved.
 """
 
 from __future__ import annotations
@@ -21,10 +25,16 @@ from pathlib import Path
 
 from orch import __version__
 from orch.errors import OrchError
+from orch.pending_analysis import save_pending_analysis
 from orch.project_analysis import ProjectAnalysis
-from orch.project_init import ProjectInitSession, prepare_project_initialization, run_project_analysis
+from orch.project_init import (
+    ProjectInitSession,
+    prepare_project_initialization,
+    run_project_analysis_with_fallback,
+)
 from orch.project_registry import ProjectRegistry
-from orch.providers.base import AnalysisResponse, ProviderStatus
+from orch.providers.base import ProviderStatus
+from orch.providers.router import ProviderAttempt, RoutedAnalysisResult
 
 
 def _yes_no(value: bool) -> str:
@@ -66,12 +76,13 @@ def _render_bullet_list(label: str, items: tuple[str, ...]) -> list[str]:
     return lines
 
 
-_ANALYSIS_STATUS_HEADLINES = {
-    ProviderStatus.UNAVAILABLE: "Claude Code project analysis is unavailable",
-    ProviderStatus.AUTH_REQUIRED: "Claude Code requires authentication",
-    ProviderStatus.USAGE_LIMITED: "Claude Code is currently usage-limited",
-    ProviderStatus.INVALID_RESPONSE: "Claude Code returned an invalid analysis response",
-    ProviderStatus.FAILED: "Claude Code project analysis failed",
+_STATUS_PHRASES = {
+    ProviderStatus.UNAVAILABLE: "is unavailable",
+    ProviderStatus.AUTH_REQUIRED: "requires authentication",
+    ProviderStatus.USAGE_LIMITED: "is currently usage-limited",
+    ProviderStatus.INVALID_RESPONSE: "returned an invalid analysis response",
+    ProviderStatus.FAILED: "analysis failed",
+    ProviderStatus.BILLING_UNCERTAIN: "cannot verify it would use only included subscription usage",
 }
 
 
@@ -102,18 +113,64 @@ def _render_successful_analysis(analysis: ProjectAnalysis) -> list[str]:
     return lines
 
 
-def _render_analysis_result(response: AnalysisResponse) -> str:
-    if response.status == ProviderStatus.SUCCESS and response.analysis is not None:
-        return "\n".join(_render_successful_analysis(response.analysis))
+def _render_attempt_trail(attempts: tuple[ProviderAttempt, ...]) -> list[str]:
+    """Render a short narrative of what each provider attempt did.
 
-    headline = _ANALYSIS_STATUS_HEADLINES.get(
-        response.status, "Claude Code project analysis did not complete"
-    )
-    lines = [f"{headline}."]
-    if response.message:
-        lines.append(f"  {response.message}")
+    Generic over provider name and status -- no provider- or
+    project-specific branching -- so a third provider added later needs no
+    change here.
+    """
+    lines: list[str] = []
+    for index, attempt in enumerate(attempts):
+        provider_label = attempt.provider_name.capitalize()
+        if attempt.status == ProviderStatus.SUCCESS:
+            lines.append(f"{provider_label} analysis succeeded.")
+            continue
+
+        phrase = _STATUS_PHRASES.get(attempt.status, "did not complete successfully")
+        is_last = index == len(attempts) - 1
+        if is_last:
+            lines.append(f"{provider_label} {phrase}.")
+            continue
+
+        next_attempt = attempts[index + 1]
+        if next_attempt.provider_name == attempt.provider_name:
+            lines.append(f"{provider_label} {phrase} -- retrying {provider_label}...")
+        else:
+            next_label = next_attempt.provider_name.capitalize()
+            lines.append(f"{provider_label} {phrase} -- trying {next_label}...")
+    return lines
+
+
+def _render_routed_result(result: RoutedAnalysisResult) -> str:
+    lines = _render_attempt_trail(result.attempts)
     lines.append("")
-    lines.append("AI project analysis was not completed.")
+
+    if result.success and result.analysis is not None:
+        lines.extend(_render_successful_analysis(result.analysis))
+        return "\n".join(lines)
+
+    billing_uncertain = [a for a in result.attempts if a.status == ProviderStatus.BILLING_UNCERTAIN]
+    if billing_uncertain:
+        # Distinct from the generic "could not complete" message below: this
+        # is not a failure, it's Orch declining to risk unverified paid
+        # usage. Never claim the user has credits or auto-top-up enabled --
+        # we simply cannot verify the billing source (see
+        # `orch.providers.codex`'s "BILLING-SOURCE SAFETY" docstring).
+        provider_label = billing_uncertain[-1].provider_name.capitalize()
+        lines.append(
+            f"{provider_label} is available, but Orch cannot verify that the next "
+            f"{provider_label} request would use included subscription allowance rather than "
+            "paid credits."
+        )
+        lines.append("")
+        lines.append("No paid usage was started.")
+        lines.append("Analysis has been preserved for later resumption or approval.")
+    else:
+        lines.append("Project analysis could not complete.")
+        lines.append("The work is eligible to be resumed when an analyzer becomes available.")
+        lines.append("(No automatic background resume is running yet.)")
+
     return "\n".join(lines)
 
 
@@ -127,16 +184,22 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
     print(_render_local_summary(session))
     print()
-    print("Analyzing project with Claude...")
+    print("Analyzing project...")
     print()
 
-    response = run_project_analysis(session)
-    print(_render_analysis_result(response))
+    result = run_project_analysis_with_fallback(session)
+    print(_render_routed_result(result))
+
+    if not result.success and result.pending is not None:
+        try:
+            save_pending_analysis(result.pending)
+        except OrchError as exc:
+            print(f"  (Could not save pending-analysis state: {exc})", file=sys.stderr)
 
     print()
     print("No files were modified.")
     print("Project has NOT been initialized yet.")
-    return 0 if response.status == ProviderStatus.SUCCESS else 1
+    return 0 if result.success else 1
 
 
 def _cmd_projects(args: argparse.Namespace) -> int:

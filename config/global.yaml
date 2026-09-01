@@ -6,9 +6,21 @@
 # project, provider, or domain.
 
 billing:
-  # Orch only uses subscription-backed AI usage. It must never silently
-  # switch to metered/paid API usage.
+  # Orch only uses AI usage already included in the user's existing
+  # subscription plan (see `orch.billing.BillingCategory`). It must never
+  # knowingly initiate PAID_API_USAGE, PAID_CREDIT_USAGE,
+  # AUTOMATIC_CREDIT_PURCHASE, or OTHER_PAID_PROVIDER_USAGE. Note this is
+  # broader than "no API key": a subscription session (e.g. Codex signed
+  # in via ChatGPT) can still draw on purchased/flexible credits or an
+  # auto-top-up the user enabled, with no API key involved at all -- being
+  # authenticated is not proof of included-only usage. When a provider
+  # cannot confirm which category a request falls into, Orch treats that
+  # as blocked (see `ProviderStatus.BILLING_UNCERTAIN`), never as safe.
   subscription_only: true
+  # Explicit, user-controlled opt-in to accept possible paid usage (e.g.
+  # purchased credits) when Orch cannot otherwise confirm a request is
+  # included-only. Must default to false -- the strictest, no-extra-cost
+  # behavior -- and nothing in Orch may flip it automatically.
   allow_paid_fallback: false
   # When a subscription-backed provider hits its usage limit, Orch's
   # intended behavior (not yet implemented) is to save state, wait for the

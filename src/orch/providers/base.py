@@ -34,6 +34,17 @@ class ProviderStatus(str, Enum):
     INVALID_RESPONSE = "invalid_response"
     FAILED = "failed"
 
+    # The provider appears installed and authenticated, but Orch cannot
+    # confidently confirm (see `orch.billing.BillingCategory`) that the next
+    # request would draw only on usage already included in the user's
+    # subscription rather than paid/flexible credits or an automatic credit
+    # purchase. Distinct from AUTH_REQUIRED (not a login problem),
+    # USAGE_LIMITED (not "out of quota"), UNAVAILABLE (the CLI IS available),
+    # and FAILED (nothing was attempted or went wrong -- Orch deliberately
+    # declined to try). In strict subscription-only mode this is a
+    # human-approval-required condition, not a transient failure to retry.
+    BILLING_UNCERTAIN = "billing_uncertain"
+
 
 @dataclass(frozen=True)
 class ProviderAvailability:

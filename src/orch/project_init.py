@@ -7,8 +7,16 @@ writes `.orch/`, never registers the project in the global registry, and
 never calls any AI provider.
 
 `run_project_analysis` is a separate, optional layer built on top of an
-existing session: it sends the session's snapshot to Orch's default
-`ProjectAnalyzer` (Claude Code today) for read-only, structured analysis.
+existing session: it sends the session's snapshot to a single, directly
+injected `ProjectAnalyzer` (or Orch's default, Claude Code, if none is
+given) for read-only, structured analysis.
+
+`run_project_analysis_with_fallback` is the richer, config-driven
+counterpart the CLI actually uses: it runs the same snapshot through
+Orch's full analyzer chain (primary, then fallbacks -- see
+`orch.config.load_config` and `orch.providers.router.AnalyzerRouter`),
+retrying and falling back automatically, and returns a `RoutedAnalysisResult`
+describing every attempt made.
 
 Both functions deliberately stop short of the full future workflow:
 
@@ -26,6 +34,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
+from orch.config import OrchConfig, load_config
 from orch.errors import (
     ProjectAlreadyInitializedError,
     ProjectPathNotADirectoryError,
@@ -35,8 +44,9 @@ from orch.errors import (
 from orch.project_identity import ProjectIdentity, resolve_project_identity
 from orch.project_registry import ProjectRegistry
 from orch.project_snapshot import ProjectSnapshot, build_project_snapshot
-from orch.providers import create_default_analyzer
+from orch.providers import create_analyzer, create_default_analyzer
 from orch.providers.base import AnalysisRequest, AnalysisResponse, ProjectAnalyzer
+from orch.providers.router import AnalyzerRouter, RetryPolicy, RoutedAnalysisResult
 
 
 class InitStage(str, Enum):
@@ -150,3 +160,86 @@ def run_project_analysis(
     resolved_analyzer = analyzer if analyzer is not None else create_default_analyzer()
     request = AnalysisRequest(snapshot=session.snapshot, timeout_seconds=timeout_seconds)
     return resolved_analyzer.analyze(request)
+
+
+def _provider_specific_kwargs(name: str, config: OrchConfig) -> dict[str, object]:
+    """Constructor kwargs only a specific provider's class accepts.
+
+    Every provider shares `subscription_only`; a few need extra,
+    provider-specific settings that not every `ProjectAnalyzer`
+    implementation's constructor accepts (e.g. Claude's adapter has no
+    concept of `allow_paid_fallback`). Kept as a tiny explicit mapping here
+    -- not inside the generic, provider-agnostic router or the provider
+    factory itself -- since this is ordinary constructor plumbing, not
+    selection/failover logic.
+    """
+    if name == "codex":
+        return {"allow_paid_fallback": config.billing.allow_paid_fallback}
+    return {}
+
+
+def build_provider_chain(
+    config: OrchConfig | None = None,
+    *,
+    analyzer_kwargs: dict[str, object] | None = None,
+) -> list[ProjectAnalyzer]:
+    """Build the ordered analyzer chain (primary, then fallbacks) from config.
+
+    `config` defaults to `orch.config.load_config()`'s result (Orch's real
+    configuration). `analyzer_kwargs` are passed through to every
+    analyzer's constructor; `subscription_only` is taken from
+    `config.billing.subscription_only` unless explicitly overridden.
+    Duplicate provider names (e.g. a fallback that repeats the primary)
+    are collapsed to their first occurrence.
+    """
+    resolved_config = config if config is not None else load_config()
+    base_kwargs: dict[str, object] = dict(analyzer_kwargs or {})
+    base_kwargs.setdefault("subscription_only", resolved_config.billing.subscription_only)
+
+    names: list[str] = [resolved_config.providers.default_analyzer]
+    for name in resolved_config.providers.fallback_analyzers:
+        if name not in names:
+            names.append(name)
+
+    analyzers: list[ProjectAnalyzer] = []
+    for name in names:
+        kwargs = {**_provider_specific_kwargs(name, resolved_config), **base_kwargs}
+        analyzers.append(create_analyzer(name, **kwargs))
+    return analyzers
+
+
+def run_project_analysis_with_fallback(
+    session: ProjectInitSession,
+    *,
+    analyzers: list[ProjectAnalyzer] | None = None,
+    config: OrchConfig | None = None,
+    retry_policy: RetryPolicy | None = None,
+    timeout_seconds: float = 120.0,
+) -> RoutedAnalysisResult:
+    """Run AI project analysis with Orch's generic provider selection/failover.
+
+    This is the richer counterpart to `run_project_analysis` above: instead
+    of a single provider, it runs `session.snapshot` through the full
+    configured analyzer chain (primary, e.g. Claude, then fallbacks, e.g.
+    Codex) via `orch.providers.router.AnalyzerRouter`, applying one retry
+    for `INVALID_RESPONSE` per provider before moving on. Like
+    `run_project_analysis`, it never writes `.orch/`, never registers the
+    project, and never executes any command the analysis proposes.
+
+    `analyzers`, when given, is used directly instead of building a chain
+    from config -- this is how tests inject fake analyzers without ever
+    invoking a real provider. `config` is injectable the same way for
+    tests that want to exercise real config-driven chain construction
+    without reading a user's real configuration file.
+    """
+    resolved_config = config if config is not None else load_config()
+    resolved_analyzers = (
+        analyzers if analyzers is not None else build_provider_chain(resolved_config)
+    )
+    router = AnalyzerRouter(
+        resolved_analyzers,
+        retry_policy=retry_policy,
+        on_usage_limit_policy=resolved_config.billing.on_usage_limit,
+    )
+    request = AnalysisRequest(snapshot=session.snapshot, timeout_seconds=timeout_seconds)
+    return router.run(request)

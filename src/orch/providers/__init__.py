@@ -1,16 +1,17 @@
 """Orch AI provider integrations.
 
-Claude Code (`orch.providers.claude`) is the first `ProjectAnalyzer`
-provider. It is not a permanent hard dependency of Orch's architecture:
-`create_analyzer`/`create_default_analyzer` are the one place that decides
-which provider implementation a given name maps to, so a future Codex (or
-other) provider can be added by extending that mapping, without changing
-project initialization or the CLI.
+Claude Code (`orch.providers.claude`) and Codex (`orch.providers.codex`)
+are `ProjectAnalyzer` providers. Neither is a permanent hard dependency of
+Orch's architecture: `PROVIDERS` is the one place that decides which
+provider implementation a given name maps to, so a future provider can be
+added by extending that mapping, without changing project initialization,
+the CLI, or `orch.providers.router`.
 
 `DEFAULT_ANALYZER_NAME` mirrors `config/global.yaml`'s
-``providers.default_analyzer`` key, which is documentation-only (like that
-file's `permissions` section) -- this constant is the actual source of
-truth Orch code uses today.
+``providers.default_analyzer`` key. Runtime provider *selection* (default
+plus fallback order) is driven by `orch.config.load_config` and
+`orch.providers.router.AnalyzerRouter`; this module only knows how to turn
+a provider *name* into an instance.
 """
 
 from __future__ import annotations
@@ -24,21 +25,31 @@ from orch.providers.base import (
     ProviderStatus,
 )
 from orch.providers.claude import ClaudeCodeAnalyzer
+from orch.providers.codex import CodexAnalyzer
 
 DEFAULT_ANALYZER_NAME = "claude"
+
+# The one place that maps a provider name to an implementation. Adding a
+# future provider means adding an entry here, not changing any caller.
+PROVIDERS: dict[str, type[ProjectAnalyzer]] = {
+    "claude": ClaudeCodeAnalyzer,
+    "codex": CodexAnalyzer,
+}
+
+KNOWN_PROVIDER_NAMES: frozenset[str] = frozenset(PROVIDERS)
 
 
 def create_analyzer(name: str | None = None, **kwargs: object) -> ProjectAnalyzer:
     """Construct a `ProjectAnalyzer` by name (defaults to Orch's default analyzer).
 
-    This is the one place that maps a provider name to an implementation.
-    Adding a future provider (e.g. Codex) means adding a branch here, not
-    changing any caller.
+    Raises `ProviderNotImplementedError` (a controlled `OrchError`) for any
+    name not present in `PROVIDERS`.
     """
     resolved_name = name or DEFAULT_ANALYZER_NAME
-    if resolved_name == "claude":
-        return ClaudeCodeAnalyzer(**kwargs)  # type: ignore[arg-type]
-    raise ProviderNotImplementedError(f"Provider '{resolved_name}' is not implemented yet.")
+    provider_cls = PROVIDERS.get(resolved_name)
+    if provider_cls is None:
+        raise ProviderNotImplementedError(f"Provider '{resolved_name}' is not implemented yet.")
+    return provider_cls(**kwargs)  # type: ignore[arg-type]
 
 
 def create_default_analyzer() -> ProjectAnalyzer:
@@ -53,6 +64,9 @@ __all__ = [
     "ProviderAvailability",
     "ProviderStatus",
     "ClaudeCodeAnalyzer",
+    "CodexAnalyzer",
+    "PROVIDERS",
+    "KNOWN_PROVIDER_NAMES",
     "DEFAULT_ANALYZER_NAME",
     "create_analyzer",
     "create_default_analyzer",

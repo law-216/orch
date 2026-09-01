@@ -1,0 +1,308 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from orch.project_snapshot import build_project_snapshot
+from orch.providers.base import (
+    AnalysisRequest,
+    AnalysisResponse,
+    ProjectAnalyzer,
+    ProviderAvailability,
+    ProviderStatus,
+)
+from orch.providers.router import AnalyzerRouter, ProviderAttempt, RetryPolicy, RoutedAnalysisResult
+
+
+@pytest.fixture
+def basic_project(tmp_path: Path) -> Path:
+    root = tmp_path / "myproject"
+    (root / "src").mkdir(parents=True)
+    (root / "README.md").write_text("# My Project\n", encoding="utf-8")
+    return root
+
+
+def _analysis(purpose: str = "Purpose."):
+    from orch.project_analysis import ProjectAnalysis
+
+    return ProjectAnalysis(purpose=purpose, project_type="library", languages=("Python",))
+
+
+class _ScriptedAnalyzer(ProjectAnalyzer):
+    """A test double that returns a scripted sequence of responses, one per call."""
+
+    def __init__(self, name: str, responses: list[AnalysisResponse]) -> None:
+        self.name = name
+        self._responses = list(responses)
+        self.call_count = 0
+
+    def check_availability(self) -> ProviderAvailability:
+        return ProviderAvailability(True)
+
+    def analyze(self, request: AnalysisRequest) -> AnalysisResponse:
+        self.call_count += 1
+        if not self._responses:
+            raise AssertionError(f"{self.name} called more times than scripted")
+        return self._responses.pop(0)
+
+
+def _resp(status: ProviderStatus, *, provider_name: str = "", analysis=None) -> AnalysisResponse:
+    return AnalysisResponse(status=status, provider_name=provider_name, analysis=analysis)
+
+
+@pytest.fixture
+def request_obj(basic_project: Path) -> AnalysisRequest:
+    snapshot = build_project_snapshot(basic_project)
+    return AnalysisRequest(snapshot=snapshot)
+
+
+# ---------------------------------------------------------------------------
+# 29. Claude success -> Codex not called
+# ---------------------------------------------------------------------------
+
+
+def test_primary_success_short_circuits_fallback(request_obj: AnalysisRequest):
+    claude = _ScriptedAnalyzer("claude", [_resp(ProviderStatus.SUCCESS, analysis=_analysis())])
+    codex = _ScriptedAnalyzer("codex", [])
+    router = AnalyzerRouter([claude, codex])
+
+    result = router.run(request_obj)
+
+    assert result.success is True
+    assert result.provider_name == "claude"
+    assert codex.call_count == 0
+    assert len(result.attempts) == 1
+
+
+# ---------------------------------------------------------------------------
+# 30-33. Claude failure statuses -> Codex called immediately (no retry)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        ProviderStatus.UNAVAILABLE,
+        ProviderStatus.AUTH_REQUIRED,
+        ProviderStatus.USAGE_LIMITED,
+        ProviderStatus.FAILED,
+    ],
+)
+def test_non_retryable_claude_failure_falls_back_to_codex_immediately(
+    request_obj: AnalysisRequest, status: ProviderStatus
+):
+    claude = _ScriptedAnalyzer("claude", [_resp(status)])
+    codex = _ScriptedAnalyzer("codex", [_resp(ProviderStatus.SUCCESS, analysis=_analysis())])
+    router = AnalyzerRouter([claude, codex])
+
+    result = router.run(request_obj)
+
+    assert claude.call_count == 1  # no retry for these statuses
+    assert codex.call_count == 1
+    assert result.success is True
+    assert result.provider_name == "codex"
+
+
+# ---------------------------------------------------------------------------
+# 34-36. Claude INVALID_RESPONSE -> retried once
+# ---------------------------------------------------------------------------
+
+
+def test_invalid_response_is_retried_once_then_succeeds(request_obj: AnalysisRequest):
+    claude = _ScriptedAnalyzer(
+        "claude",
+        [_resp(ProviderStatus.INVALID_RESPONSE), _resp(ProviderStatus.SUCCESS, analysis=_analysis())],
+    )
+    codex = _ScriptedAnalyzer("codex", [])
+    router = AnalyzerRouter([claude, codex])
+
+    result = router.run(request_obj)
+
+    assert claude.call_count == 2
+    assert codex.call_count == 0
+    assert result.success is True
+    assert result.provider_name == "claude"
+    assert len(result.attempts) == 2
+    assert result.attempts[0].attempt_number == 1
+    assert result.attempts[1].attempt_number == 2
+
+
+def test_invalid_response_twice_falls_back_to_codex(request_obj: AnalysisRequest):
+    claude = _ScriptedAnalyzer(
+        "claude",
+        [_resp(ProviderStatus.INVALID_RESPONSE), _resp(ProviderStatus.INVALID_RESPONSE)],
+    )
+    codex = _ScriptedAnalyzer("codex", [_resp(ProviderStatus.SUCCESS, analysis=_analysis())])
+    router = AnalyzerRouter([claude, codex])
+
+    result = router.run(request_obj)
+
+    assert claude.call_count == 2  # 1 original + 1 retry, then give up
+    assert codex.call_count == 1
+    assert result.success is True
+    assert result.provider_name == "codex"
+
+
+def test_invalid_response_then_different_failure_does_not_retry_again(request_obj: AnalysisRequest):
+    claude = _ScriptedAnalyzer(
+        "claude",
+        [_resp(ProviderStatus.INVALID_RESPONSE), _resp(ProviderStatus.AUTH_REQUIRED)],
+    )
+    codex = _ScriptedAnalyzer("codex", [_resp(ProviderStatus.SUCCESS, analysis=_analysis())])
+    router = AnalyzerRouter([claude, codex])
+
+    result = router.run(request_obj)
+
+    assert claude.call_count == 2
+    assert codex.call_count == 1
+    assert result.success is True
+
+
+# ---------------------------------------------------------------------------
+# 37-39. Codex success becomes the final result; attempt history complete
+# ---------------------------------------------------------------------------
+
+
+def test_codex_success_recorded_as_final_provider(request_obj: AnalysisRequest):
+    claude = _ScriptedAnalyzer("claude", [_resp(ProviderStatus.UNAVAILABLE)])
+    codex = _ScriptedAnalyzer("codex", [_resp(ProviderStatus.SUCCESS, analysis=_analysis("Codex found this."))])
+    router = AnalyzerRouter([claude, codex])
+
+    result = router.run(request_obj)
+
+    assert result.provider_name == "codex"
+    assert result.analysis is not None
+    assert result.analysis.purpose == "Codex found this."
+
+
+def test_attempt_history_contains_both_providers_and_statuses(request_obj: AnalysisRequest):
+    claude = _ScriptedAnalyzer("claude", [_resp(ProviderStatus.USAGE_LIMITED)])
+    codex = _ScriptedAnalyzer("codex", [_resp(ProviderStatus.SUCCESS, analysis=_analysis())])
+    router = AnalyzerRouter([claude, codex])
+
+    result = router.run(request_obj)
+
+    provider_names = [a.provider_name for a in result.attempts]
+    statuses = [a.status for a in result.attempts]
+    assert provider_names == ["claude", "codex"]
+    assert statuses == [ProviderStatus.USAGE_LIMITED, ProviderStatus.SUCCESS]
+
+
+# ---------------------------------------------------------------------------
+# 40-42. Both fail -> pending state, serializable, no infinite retries
+# ---------------------------------------------------------------------------
+
+
+def test_both_providers_failing_returns_pending_state(request_obj: AnalysisRequest):
+    claude = _ScriptedAnalyzer("claude", [_resp(ProviderStatus.USAGE_LIMITED)])
+    codex = _ScriptedAnalyzer("codex", [_resp(ProviderStatus.AUTH_REQUIRED)])
+    router = AnalyzerRouter([claude, codex])
+
+    result = router.run(request_obj)
+
+    assert result.success is False
+    assert result.analysis is None
+    assert result.provider_name is None
+    assert result.pending is not None
+    assert result.pending.project_name == "myproject"
+
+
+def test_claude_failure_with_billing_uncertain_codex_returns_pending(request_obj: AnalysisRequest):
+    """Task's core scenario: Claude fails, Codex cannot be automatically
+    invoked because Orch cannot confirm billing safety -- the router must
+    end up in a pending/blocked state, not silently execute Codex anyway,
+    and never retries BILLING_UNCERTAIN (it isn't a transient failure).
+    """
+    claude = _ScriptedAnalyzer("claude", [_resp(ProviderStatus.UNAVAILABLE)])
+    codex = _ScriptedAnalyzer("codex", [_resp(ProviderStatus.BILLING_UNCERTAIN)])
+    router = AnalyzerRouter([claude, codex])
+
+    result = router.run(request_obj)
+
+    assert codex.call_count == 1  # no retry attempted
+    assert result.success is False
+    assert result.provider_name is None
+    assert result.pending is not None
+    assert result.pending.has_billing_uncertain_attempt is True
+
+
+def test_billing_uncertain_reason_is_distinguishable_from_other_blockers(request_obj: AnalysisRequest):
+    claude = _ScriptedAnalyzer("claude", [_resp(ProviderStatus.FAILED)])
+    codex_billing_uncertain = _ScriptedAnalyzer("codex", [_resp(ProviderStatus.BILLING_UNCERTAIN)])
+    router = AnalyzerRouter([claude, codex_billing_uncertain])
+    result = router.run(request_obj)
+    assert "billing_uncertain" in result.pending.reason
+
+    claude2 = _ScriptedAnalyzer("claude", [_resp(ProviderStatus.FAILED)])
+    codex_auth = _ScriptedAnalyzer("codex", [_resp(ProviderStatus.AUTH_REQUIRED)])
+    router2 = AnalyzerRouter([claude2, codex_auth])
+    result2 = router2.run(request_obj)
+    assert "auth_required" in result2.pending.reason
+    assert result2.pending.has_billing_uncertain_attempt is False
+
+
+def test_pending_state_is_serializable(request_obj: AnalysisRequest):
+    import json
+
+    claude = _ScriptedAnalyzer("claude", [_resp(ProviderStatus.FAILED)])
+    codex = _ScriptedAnalyzer("codex", [_resp(ProviderStatus.FAILED)])
+    router = AnalyzerRouter([claude, codex])
+
+    result = router.run(request_obj)
+    payload = json.dumps(result.pending.to_dict())
+    assert "claude" in payload
+    assert "codex" in payload
+
+
+def test_no_infinite_retries_bounded_by_policy(request_obj: AnalysisRequest):
+    claude = _ScriptedAnalyzer(
+        "claude",
+        [
+            _resp(ProviderStatus.INVALID_RESPONSE),
+            _resp(ProviderStatus.INVALID_RESPONSE),
+            _resp(ProviderStatus.INVALID_RESPONSE),
+        ],
+    )
+    codex = _ScriptedAnalyzer("codex", [_resp(ProviderStatus.FAILED)])
+    router = AnalyzerRouter([claude, codex], retry_policy=RetryPolicy(max_retries_per_provider=1))
+
+    router.run(request_obj)
+
+    assert claude.call_count == 2  # exactly 1 retry, never the 3rd scripted response
+
+
+def test_custom_retry_policy_allows_more_retries(request_obj: AnalysisRequest):
+    claude = _ScriptedAnalyzer(
+        "claude",
+        [
+            _resp(ProviderStatus.INVALID_RESPONSE),
+            _resp(ProviderStatus.INVALID_RESPONSE),
+            _resp(ProviderStatus.SUCCESS, analysis=_analysis()),
+        ],
+    )
+    router = AnalyzerRouter([claude], retry_policy=RetryPolicy(max_retries_per_provider=2))
+
+    result = router.run(request_obj)
+
+    assert claude.call_count == 3
+    assert result.success is True
+
+
+# ---------------------------------------------------------------------------
+# 43. No paid provider invoked -- router itself never constructs providers
+# ---------------------------------------------------------------------------
+
+
+def test_router_never_constructs_providers_itself(request_obj: AnalysisRequest):
+    # The router only ever calls .analyze() on the objects it was given; it
+    # has no knowledge of "claude"/"codex" as names, and constructs nothing.
+    claude = _ScriptedAnalyzer("claude", [_resp(ProviderStatus.SUCCESS, analysis=_analysis())])
+    router = AnalyzerRouter([claude])
+    router.run(request_obj)
+    assert claude.call_count == 1
+
+
+def test_router_requires_at_least_one_analyzer():
+    with pytest.raises(ValueError):
+        AnalyzerRouter([])

@@ -641,4 +641,4 @@ def test_create_default_analyzer_returns_claude():
 
 def test_create_analyzer_unknown_provider_raises_controlled_error():
     with pytest.raises(ProviderNotImplementedError):
-        create_analyzer("codex")
+        create_analyzer("not-a-real-provider")

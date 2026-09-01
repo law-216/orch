@@ -52,3 +52,7 @@ class SnapshotTooLargeForAnalysisError(ProviderError):
 
 class InvalidAnalysisResponseError(ProviderError):
     """A provider's structured project-analysis response was missing or malformed fields."""
+
+
+class ConfigError(OrchError):
+    """Orch's runtime configuration (config/global.yaml or an injected override) is invalid."""

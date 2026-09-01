@@ -1,0 +1,161 @@
+"""Generic, provider-agnostic analyzer selection/failover.
+
+`AnalyzerRouter` runs a project-analysis `AnalysisRequest` through an
+ordered list of `ProjectAnalyzer`s (primary first, then fallbacks),
+applying a small, generic `RetryPolicy` to each provider before moving on
+to the next. It knows nothing about Claude, Codex, or any other specific
+provider name, or about any project type -- it only reasons about the
+generic `ProviderStatus` values each provider returns. Which analyzer
+instances make up the chain, and in what order, is decided by callers
+(typically built from `orch.config.load_config` + `orch.providers.PROVIDERS`
+-- see `orch.project_init`), not by this module.
+
+Orch's current policy (see `config/global.yaml` and this phase's design
+notes), expressed generically here rather than hard-coded:
+  - If a provider succeeds, use its result; no further providers run.
+  - If a provider returns a status in `RetryPolicy.retryable_statuses`
+    (by default just `INVALID_RESPONSE`), retry that same provider up to
+    `RetryPolicy.max_retries_per_provider` times (default 1) before giving
+    up on it.
+  - Any other failure status moves on to the next provider immediately,
+    with no retry.
+  - If every provider in the chain fails, a `PendingAnalysis` is built
+    (see `orch.pending_analysis`) so a future resume system has enough
+    information to try again later -- this module never sleeps, schedules,
+    or retries across process runs itself.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from orch.pending_analysis import PendingAnalysis
+from orch.project_analysis import ProjectAnalysis
+from orch.providers.base import AnalysisRequest, ProjectAnalyzer, ProviderStatus
+
+DEFAULT_RETRYABLE_STATUSES: frozenset[ProviderStatus] = frozenset({ProviderStatus.INVALID_RESPONSE})
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    """How many times, and for which statuses, a single provider is retried
+    before `AnalyzerRouter` moves on to the next provider in the chain.
+    """
+
+    retryable_statuses: frozenset[ProviderStatus] = DEFAULT_RETRYABLE_STATUSES
+    max_retries_per_provider: int = 1
+
+
+@dataclass(frozen=True)
+class ProviderAttempt:
+    """A single, in-memory record of one provider analysis attempt."""
+
+    provider_name: str
+    attempt_number: int
+    status: ProviderStatus
+    message: str
+    diagnostic: str = ""
+    at: str = ""
+
+
+@dataclass(frozen=True)
+class RoutedAnalysisResult:
+    """The outcome of running an `AnalysisRequest` through an `AnalyzerRouter`.
+
+    `attempts` records every provider attempt made, in order, so a caller
+    (e.g. the CLI) can show what was tried and why it fell back, without
+    this module knowing anything about how that should be presented.
+    """
+
+    success: bool
+    provider_name: str | None
+    analysis: ProjectAnalysis | None
+    attempts: tuple[ProviderAttempt, ...]
+    pending: PendingAnalysis | None
+    message: str = ""
+
+    @property
+    def status(self) -> ProviderStatus:
+        if self.success:
+            return ProviderStatus.SUCCESS
+        return self.attempts[-1].status if self.attempts else ProviderStatus.FAILED
+
+
+class AnalyzerRouter:
+    """Runs an `AnalysisRequest` through an ordered chain of `ProjectAnalyzer`s."""
+
+    def __init__(
+        self,
+        analyzers: list[ProjectAnalyzer],
+        *,
+        retry_policy: RetryPolicy | None = None,
+        on_usage_limit_policy: str = "wait_and_resume",
+    ) -> None:
+        if not analyzers:
+            raise ValueError("AnalyzerRouter requires at least one analyzer.")
+        self._analyzers = list(analyzers)
+        self._retry_policy = retry_policy or RetryPolicy()
+        self._on_usage_limit_policy = on_usage_limit_policy
+
+    def run(self, request: AnalysisRequest) -> RoutedAnalysisResult:
+        attempts: list[ProviderAttempt] = []
+
+        for analyzer in self._analyzers:
+            response = analyzer.analyze(request)
+            attempts.append(self._record(analyzer.name, 1, response))
+            if response.is_success:
+                return RoutedAnalysisResult(
+                    success=True,
+                    provider_name=analyzer.name,
+                    analysis=response.analysis,
+                    attempts=tuple(attempts),
+                    pending=None,
+                    message=response.message,
+                )
+
+            retries_used = 0
+            while (
+                response.status in self._retry_policy.retryable_statuses
+                and retries_used < self._retry_policy.max_retries_per_provider
+            ):
+                retries_used += 1
+                response = analyzer.analyze(request)
+                attempts.append(self._record(analyzer.name, 1 + retries_used, response))
+                if response.is_success:
+                    return RoutedAnalysisResult(
+                        success=True,
+                        provider_name=analyzer.name,
+                        analysis=response.analysis,
+                        attempts=tuple(attempts),
+                        pending=None,
+                        message=response.message,
+                    )
+            # Any other failure status (or exhausted retries): fall through
+            # to the next analyzer in the chain, if any.
+
+        pending = PendingAnalysis.from_attempts(
+            project_root=request.snapshot.project_root,
+            project_name=request.snapshot.project_name,
+            attempts=attempts,
+            on_usage_limit_policy=self._on_usage_limit_policy,
+        )
+        return RoutedAnalysisResult(
+            success=False,
+            provider_name=None,
+            analysis=None,
+            attempts=tuple(attempts),
+            pending=pending,
+            message="All configured analyzers failed to produce a project analysis.",
+        )
+
+    @staticmethod
+    def _record(provider_name: str, attempt_number: int, response) -> ProviderAttempt:
+        return ProviderAttempt(
+            provider_name=provider_name,
+            attempt_number=attempt_number,
+            status=response.status,
+            message=response.message,
+            diagnostic=response.diagnostic,
+            at=datetime.now(timezone.utc).isoformat(),
+        )
