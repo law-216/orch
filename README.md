@@ -13,9 +13,33 @@ of any specific AI provider or project-specific logic (it has no built-in
 knowledge of any particular project, market, or domain).
 
 **Status: early development.** So far Orch has the Python project
-foundation, the permission/configuration model, and a read-only project
-snapshot layer. There is no agent loop, provider integration, `orch init`
-workflow, dashboard, or persistent runtime state yet.
+foundation, the permission/configuration model, a read-only project
+snapshot layer, and the local foundation for `orch init` (read-only
+validation/preview) plus a global project registry. There is no agent loop,
+provider integration, AI project analysis, `.orch/` config generation, or
+persistent runtime state yet.
+
+## Command line
+
+Installing Orch (see Setup below) exposes an `orch` console command:
+
+```
+orch --help
+orch init [PATH]
+orch projects
+```
+
+- `orch init [PATH]` validates the target directory (defaulting to the
+  current directory) and builds a read-only initialization preview: it
+  resolves project identity, refuses if `.orch/` already exists, builds the
+  project snapshot described below, and prints a summary. **`orch init` is
+  currently read-only** — it does not create `.orch/`, does not call any AI
+  provider, and does not register the project. Those steps are future work;
+  see `src/orch/project_init.py`.
+- `orch projects` lists projects Orch already knows about, from its global
+  project registry (`src/orch/project_registry.py`). Projects are only
+  added to this registry by a future, approved initialization flow — not by
+  running `orch init` today.
 
 ## Project snapshot
 
