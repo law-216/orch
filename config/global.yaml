@@ -1,0 +1,51 @@
+# Orch global configuration.
+#
+# This file is part of the Orch repository (not a local override) and is
+# meant to be portable between machines and users. It must not contain
+# secrets, absolute paths, usernames, or references to any specific
+# project, provider, or domain.
+
+billing:
+  # Orch only uses subscription-backed AI usage. It must never silently
+  # switch to metered/paid API usage.
+  subscription_only: true
+  allow_paid_fallback: false
+  # When a subscription-backed provider hits its usage limit, Orch's
+  # intended behavior (not yet implemented) is to save state, wait for the
+  # limit to reset, and resume automatically -- never to fall back to paid
+  # usage on its own.
+  on_usage_limit: wait_and_resume
+
+# Descriptive mirror of the default permission policy implemented in
+# src/permissions.py. This section is documentation/config only; it is not
+# yet loaded or enforced by code. When configuration loading is added, this
+# is the shape it is expected to take.
+permissions:
+  default_policy:
+    automatic:
+      - read_file
+      - search_files
+      - create_file
+      - edit_file
+      - delete_file
+      - run_command
+      - run_tests
+      - run_build
+      - run_linter
+      - install_dependency
+      - git_status
+      - git_diff
+      - git_create_branch
+      - git_commit
+    human_approval_required:
+      - bulk_delete_files
+      - bulk_delete_directories
+      - git_push
+      - git_merge
+      - deploy
+      - cloud_infrastructure_change
+      - access_production_credentials
+      - paid_api_usage
+      - financial_transaction
+      - live_trade
+      - access_outside_project_root
