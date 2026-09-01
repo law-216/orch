@@ -12,9 +12,29 @@ Orch is designed to be portable between computers and users, and independent
 of any specific AI provider or project-specific logic (it has no built-in
 knowledge of any particular project, market, or domain).
 
-**Status: early development.** Only the Python project foundation and the
-permission/configuration model exist so far. There is no agent loop,
-provider integration, dashboard, or persistent runtime state yet.
+**Status: early development.** So far Orch has the Python project
+foundation, the permission/configuration model, and a read-only project
+snapshot layer. There is no agent loop, provider integration, `orch init`
+workflow, dashboard, or persistent runtime state yet.
+
+## Project snapshot
+
+Before Orch ever sends anything to an AI worker, it can build a read-only,
+compact **snapshot** of an arbitrary existing project: a bounded directory
+tree, detected documentation/AI-instruction/build-config files, likely
+source and test directories, selected text file contents, and (if present)
+read-only Git metadata such as branch and clean/dirty status.
+
+The snapshot builder never modifies the target project. It automatically
+excludes VCS, dependency, and build-output directories (e.g. `.git/`,
+`node_modules/`, `.venv/`), and it never reads the contents of files that
+look like secrets (e.g. `.env`, `*.pem`, `*.key`, private SSH keys) —
+those are reported as excluded rather than read. Binary/media/archive
+files are never included as text. See `src/orch/project_snapshot.py` and
+`tests/test_project_snapshot.py`.
+
+This is inspection only; `orch init` and AI-provider integration are not
+implemented yet.
 
 ## Permission philosophy
 
