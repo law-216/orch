@@ -41,11 +41,18 @@ from orch.errors import (
     ProjectPathNotFoundError,
     RegistryCorruptionError,
 )
+from orch.project_analysis import ProjectAnalysis
 from orch.project_identity import ProjectIdentity, resolve_project_identity
+from orch.project_profile import HumanAnswer
 from orch.project_registry import ProjectRegistry
 from orch.project_snapshot import ProjectSnapshot, build_project_snapshot
 from orch.providers import create_analyzer, create_default_analyzer
-from orch.providers.base import AnalysisRequest, AnalysisResponse, ProjectAnalyzer
+from orch.providers.base import (
+    AnalysisRequest,
+    AnalysisResponse,
+    ProjectAnalyzer,
+    ReconciliationRequest,
+)
 from orch.providers.router import AnalyzerRouter, RetryPolicy, RoutedAnalysisResult
 
 
@@ -243,3 +250,88 @@ def run_project_analysis_with_fallback(
     )
     request = AnalysisRequest(snapshot=session.snapshot, timeout_seconds=timeout_seconds)
     return router.run(request)
+
+
+def reorder_analyzers_preferring(
+    analyzers: list[ProjectAnalyzer], preferred_name: str | None
+) -> list[ProjectAnalyzer]:
+    """Move the analyzer named `preferred_name` to the front, if present.
+
+    Generic over provider identity: matches purely by each analyzer's
+    `.name` attribute (a plain string), never by class or type, so this
+    works unchanged for any current or future `ProjectAnalyzer`
+    implementation -- no Claude/Codex-specific branching. The relative
+    order of every other analyzer is preserved untouched.
+
+    A no-op (returns a shallow copy of `analyzers` in their given order)
+    when `preferred_name` is falsy or does not match any analyzer in the
+    list -- callers rely on this so that a preferred provider that is no
+    longer configured (or wasn't found) simply falls through to normal,
+    unmodified fallback order rather than raising or dropping providers.
+    """
+    if not preferred_name:
+        return list(analyzers)
+    preferred = [a for a in analyzers if a.name == preferred_name]
+    if not preferred:
+        return list(analyzers)
+    rest = [a for a in analyzers if a.name != preferred_name]
+    return preferred + rest
+
+
+def run_reconciliation_with_fallback(
+    session: ProjectInitSession,
+    original_analysis: ProjectAnalysis,
+    human_answers: tuple[HumanAnswer, ...],
+    *,
+    analyzers: list[ProjectAnalyzer] | None = None,
+    config: OrchConfig | None = None,
+    retry_policy: RetryPolicy | None = None,
+    timeout_seconds: float = 120.0,
+    preferred_provider_name: str | None = None,
+) -> RoutedAnalysisResult:
+    """Run the second-pass, human-answer reconciliation with the same
+    provider selection/failover Orch uses for first-pass analysis.
+
+    Mirrors `run_project_analysis_with_fallback` exactly, but for
+    `ReconciliationRequest`/`AnalyzerRouter.run_reconciliation` instead of
+    `AnalysisRequest`/`AnalyzerRouter.run` -- the analyzer chain
+    construction (`build_provider_chain`) and the router's retry/fallback
+    policy are reused, not duplicated, so reconciliation gets exactly the
+    same failover behavior (including Codex's subscription/billing
+    safeguards) that first-pass analysis does. `analyzers`, when given, is
+    used directly instead of building a chain from config -- this is how
+    tests inject fake analyzers, and how callers that already built a chain
+    for the first-pass analysis (see `orch.cli`) reuse the same provider
+    selection rather than re-deriving it. New provider instances are fine
+    either way; only the resulting *order* matters here.
+
+    `preferred_provider_name`, when given, should be the name of the
+    provider that produced the SUCCESSFUL initial `ProjectAnalysis` (see
+    `orch.interactive_init.run_interactive_initialization`, which threads
+    this through from the analysis result). Reconciliation should not
+    restart with the normally-configured primary provider merely because
+    it is primary -- if a fallback provider is what actually succeeded the
+    first time, it is tried first for reconciliation too (see
+    `reorder_analyzers_preferring`). This only changes *order*; every
+    retry rule and billing safeguard on the chosen analyzers is untouched,
+    and if the preferred provider is unavailable/fails during
+    reconciliation, the router falls through to the remaining configured
+    providers exactly as it would for any other failure.
+    """
+    resolved_config = config if config is not None else load_config()
+    resolved_analyzers = (
+        analyzers if analyzers is not None else build_provider_chain(resolved_config)
+    )
+    resolved_analyzers = reorder_analyzers_preferring(resolved_analyzers, preferred_provider_name)
+    router = AnalyzerRouter(
+        resolved_analyzers,
+        retry_policy=retry_policy,
+        on_usage_limit_policy=resolved_config.billing.on_usage_limit,
+    )
+    request = ReconciliationRequest(
+        original_analysis=original_analysis,
+        human_answers=human_answers,
+        snapshot=session.snapshot,
+        timeout_seconds=timeout_seconds,
+    )
+    return router.run_reconciliation(request)

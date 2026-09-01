@@ -1,20 +1,43 @@
 """Command-line interface for Orch.
 
-`orch init` performs local, read-only validation/snapshot preparation and
-then attempts read-only AI project analysis through Orch's configured
-provider chain -- Claude Code first, Codex as a subscription-backed
-fallback (see `orch.project_init.run_project_analysis_with_fallback`,
-`orch.providers.router`, and `orch.config`). It still does not write
-`.orch/`, does not register the project, and does not execute any command
-the analysis proposes. `orch projects` lists the global project registry.
+`orch init` performs local, read-only validation/snapshot preparation, then
+read-only AI project analysis through Orch's configured provider chain --
+Claude Code first, Codex as a subscription-backed fallback (see
+`orch.project_init.run_project_analysis_with_fallback`,
+`orch.providers.router`, and `orch.config`). If analysis succeeds, `orch
+init` then runs the interactive human-question / final-review / approval
+workflow (see `orch.interactive_init`) and, ONLY on explicit `[Y]`
+approval, creates `.orch/` and registers the project (see
+`orch.project_finalize`). `orch projects` lists the global project
+registry.
 
-`orch init` exits 0 only when some provider in the chain succeeds. If every
-configured provider fails, `orch init` prints a clean, human-readable
-summary of every attempt -- never a raw traceback -- saves a durable
-`PendingAnalysis` record (see `orch.pending_analysis`) so this work is
-eligible for a future resume system, and returns a non-zero exit code.
-There is no automatic background resume yet; only the pending record is
-saved.
+Self-repository safety: when the target is confidently detected as Orch's
+own source checkout (`orch.self_repository.is_orch_source_repository`),
+`orch init` still runs the read-only local snapshot and AI analysis (useful
+for testing the analyzer against Orch's own code) but never enters the
+interactive finalization workflow -- it cannot create `.orch/` or register
+Orch as a managed project this way.
+
+Exit codes:
+  0 - successful finalized initialization, OR a read-only self-repository
+      analysis run (analysis succeeded but finalization was blocked for
+      safety), OR `orch projects` with no error.
+  1 - a general/controlled failure: invalid input, every configured
+      analyzer failed, every configured analyzer failed to reconcile the
+      human's answers with the analysis, or `.orch/` could not be written.
+  2 - the user cancelled during the question flow or the final review.
+  3 - `.orch/` was created successfully but registering the project in
+      Orch's global registry failed (a partial-completion state; the
+      profile itself remains valid and can be linked into the registry
+      later).
+
+If every configured analyzer fails, `orch init` prints a clean,
+human-readable summary of every attempt -- never a raw traceback -- saves a
+durable `PendingAnalysis` record (see `orch.pending_analysis`) so this work
+is eligible for a future resume system, and exits 1. There is no automatic
+background resume yet; only the pending record is saved. `orch init` never
+executes any command an analysis proposes, and never claims autonomous
+project execution exists yet -- that is future work.
 """
 
 from __future__ import annotations
@@ -25,16 +48,25 @@ from pathlib import Path
 
 from orch import __version__
 from orch.errors import OrchError
+from orch.interactive_init import InteractiveInitOutcome, InteractiveInitResult, run_interactive_initialization
 from orch.pending_analysis import save_pending_analysis
 from orch.project_analysis import ProjectAnalysis
+from orch.project_finalize import FinalizationResult
 from orch.project_init import (
     ProjectInitSession,
+    build_provider_chain,
     prepare_project_initialization,
     run_project_analysis_with_fallback,
 )
 from orch.project_registry import ProjectRegistry
 from orch.providers.base import ProviderStatus
 from orch.providers.router import ProviderAttempt, RoutedAnalysisResult
+from orch.self_repository import is_orch_source_repository
+
+EXIT_SUCCESS = 0
+EXIT_GENERAL_ERROR = 1
+EXIT_CANCELLED = 2
+EXIT_PARTIAL_REGISTRATION_FAILURE = 3
 
 
 def _yes_no(value: bool) -> str:
@@ -174,13 +206,42 @@ def _render_routed_result(result: RoutedAnalysisResult) -> str:
     return "\n".join(lines)
 
 
+_SELF_REPO_NOTICE = (
+    "Orch self-initialization is blocked for safety.\n"
+    "This target was detected as Orch's own source repository. Orch analyzed\n"
+    "it read-only, for testing, but will not create '.orch/' or register\n"
+    "itself as a managed project. This run was read-only; no files were\n"
+    "modified."
+)
+
+
+def _render_finalization_success(profile, finalization: FinalizationResult) -> str:
+    orch_dir = finalization.orch_dir
+    lines = [
+        "Orch initialization complete.",
+        "",
+        f"Project: {profile.project_name}",
+        f"Profile: {orch_dir}",
+        "",
+        "Created:",
+        f"  {orch_dir.name}/project.yaml",
+        f"  {orch_dir.name}/context.md",
+        f"  {orch_dir.name}/rules.md",
+        "",
+        "Project registered with Orch.",
+        "",
+        "This project is now ready for future Orch automation.",
+    ]
+    return "\n".join(lines)
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
     target = Path(args.path) if args.path else Path.cwd()
     try:
         session = prepare_project_initialization(target)
     except OrchError as exc:
         print(f"Orch could not prepare initialization: {exc}", file=sys.stderr)
-        return 1
+        return EXIT_GENERAL_ERROR
 
     print(_render_local_summary(session))
     print()
@@ -190,16 +251,49 @@ def _cmd_init(args: argparse.Namespace) -> int:
     result = run_project_analysis_with_fallback(session)
     print(_render_routed_result(result))
 
-    if not result.success and result.pending is not None:
-        try:
-            save_pending_analysis(result.pending)
-        except OrchError as exc:
-            print(f"  (Could not save pending-analysis state: {exc})", file=sys.stderr)
+    if not result.success:
+        if result.pending is not None:
+            try:
+                save_pending_analysis(result.pending)
+            except OrchError as exc:
+                print(f"  (Could not save pending-analysis state: {exc})", file=sys.stderr)
+        print()
+        print("No files were modified.")
+        print("Project has NOT been initialized yet.")
+        return EXIT_GENERAL_ERROR
+
+    if is_orch_source_repository(session.identity.root):
+        print()
+        print(_SELF_REPO_NOTICE)
+        return EXIT_SUCCESS
 
     print()
-    print("No files were modified.")
-    print("Project has NOT been initialized yet.")
-    return 0 if result.success else 1
+    analyzer_name = result.provider_name or ""
+    try:
+        interactive_result: InteractiveInitResult = run_interactive_initialization(
+            session,
+            result.analysis,
+            analyzer_name,
+            reconciliation_analyzers=build_provider_chain(),
+        )
+    except OrchError as exc:
+        print(f"Orch could not finalize initialization: {exc}", file=sys.stderr)
+        return EXIT_GENERAL_ERROR
+
+    if interactive_result.outcome == InteractiveInitOutcome.CANCELLED:
+        return EXIT_CANCELLED
+
+    if interactive_result.outcome == InteractiveInitOutcome.RECONCILIATION_FAILED:
+        print()
+        print("No files were modified.")
+        print("Project has NOT been initialized yet.")
+        return EXIT_GENERAL_ERROR
+
+    if interactive_result.outcome == InteractiveInitOutcome.REGISTRATION_FAILED:
+        return EXIT_PARTIAL_REGISTRATION_FAILURE
+
+    print(_render_finalization_success(interactive_result.profile, interactive_result.finalization))
+    return EXIT_SUCCESS
 
 
 def _cmd_projects(args: argparse.Namespace) -> int:

@@ -12,8 +12,11 @@ from orch.project_init import (
     ProjectInitSession,
     RegistryStatus,
     prepare_project_initialization,
+    reorder_analyzers_preferring,
     run_project_analysis,
+    run_reconciliation_with_fallback,
 )
+from orch.project_profile import HumanAnswer
 from orch.project_registry import ProjectRegistry
 from orch.providers.base import (
     AnalysisRequest,
@@ -21,6 +24,7 @@ from orch.providers.base import (
     ProjectAnalyzer,
     ProviderAvailability,
     ProviderStatus,
+    ReconciliationRequest,
 )
 
 
@@ -133,12 +137,17 @@ class _FakeAnalyzer(ProjectAnalyzer):
     def __init__(self, response: AnalysisResponse) -> None:
         self._response = response
         self.received_requests: list[AnalysisRequest] = []
+        self.received_reconciliation_requests: list[ReconciliationRequest] = []
 
     def check_availability(self) -> ProviderAvailability:
         return ProviderAvailability(True)
 
     def analyze(self, request: AnalysisRequest) -> AnalysisResponse:
         self.received_requests.append(request)
+        return self._response
+
+    def reconcile(self, request: ReconciliationRequest) -> AnalysisResponse:
+        self.received_reconciliation_requests.append(request)
         return self._response
 
 
@@ -181,3 +190,385 @@ def test_run_project_analysis_does_not_modify_target(basic_project: Path, regist
 
     after = _snapshot_files(basic_project)
     assert before == after
+
+
+# ---------------------------------------------------------------------------
+# run_reconciliation_with_fallback: mirrors run_project_analysis_with_fallback
+# but for the second-pass ReconciliationRequest, reusing the same
+# AnalyzerRouter selection/failover policy rather than a separate copy.
+# ---------------------------------------------------------------------------
+
+
+def _original_analysis():
+    from orch.project_analysis import ProjectAnalysis
+
+    return ProjectAnalysis(
+        purpose="A command-line temperature converter.",
+        project_type="cli tool",
+        languages=("Python",),
+        run_commands=("python src/converter.py",),
+        questions=("Is this meant to be run from the command line?",),
+    )
+
+
+def _one_answer() -> tuple[HumanAnswer, ...]:
+    return (
+        HumanAnswer(
+            question="Is this a CLI?",
+            answer="It is only meant to be imported and tested.",
+            skipped=False,
+            answered_at="t",
+        ),
+    )
+
+
+def test_run_reconciliation_with_fallback_uses_session_snapshot(
+    basic_project: Path, registry: ProjectRegistry
+):
+    session = prepare_project_initialization(basic_project, registry=registry)
+    revised = AnalysisResponse(
+        status=ProviderStatus.SUCCESS,
+        provider_name="fake",
+        analysis=_original_analysis(),
+    )
+    analyzer = _FakeAnalyzer(revised)
+
+    result = run_reconciliation_with_fallback(
+        session, _original_analysis(), _one_answer(), analyzers=[analyzer]
+    )
+
+    assert result.success is True
+    assert len(analyzer.received_reconciliation_requests) == 1
+    assert analyzer.received_reconciliation_requests[0].snapshot is session.snapshot
+    assert analyzer.received_reconciliation_requests[0].human_answers == _one_answer()
+
+
+def test_run_reconciliation_with_fallback_falls_back_across_chain(
+    basic_project: Path, registry: ProjectRegistry
+):
+    session = prepare_project_initialization(basic_project, registry=registry)
+    failing = _FakeAnalyzer(AnalysisResponse(status=ProviderStatus.UNAVAILABLE, provider_name="claude"))
+    failing.name = "claude"
+    succeeding = _FakeAnalyzer(
+        AnalysisResponse(status=ProviderStatus.SUCCESS, provider_name="codex", analysis=_original_analysis())
+    )
+    succeeding.name = "codex"
+
+    result = run_reconciliation_with_fallback(
+        session, _original_analysis(), _one_answer(), analyzers=[failing, succeeding]
+    )
+
+    assert result.success is True
+    assert result.provider_name == "codex"
+
+
+def test_run_reconciliation_with_fallback_does_not_create_orch_dir_or_register(
+    basic_project: Path, registry: ProjectRegistry
+):
+    session = prepare_project_initialization(basic_project, registry=registry)
+    analyzer = _FakeAnalyzer(AnalysisResponse(status=ProviderStatus.UNAVAILABLE))
+
+    run_reconciliation_with_fallback(session, _original_analysis(), _one_answer(), analyzers=[analyzer])
+
+    assert not (basic_project / ".orch").exists()
+    assert registry.list_projects() == []
+
+
+def test_run_reconciliation_with_fallback_never_falls_back_to_stale_analysis_on_failure(
+    basic_project: Path, registry: ProjectRegistry
+):
+    session = prepare_project_initialization(basic_project, registry=registry)
+    analyzer = _FakeAnalyzer(AnalysisResponse(status=ProviderStatus.FAILED))
+
+    result = run_reconciliation_with_fallback(
+        session, _original_analysis(), _one_answer(), analyzers=[analyzer]
+    )
+
+    assert result.success is False
+    assert result.analysis is None  # never silently reuses the original analysis
+
+
+# ---------------------------------------------------------------------------
+# reorder_analyzers_preferring: generic, name-based reordering used to make
+# reconciliation prefer whichever provider won the initial analysis.
+# ---------------------------------------------------------------------------
+
+
+class _NamedAnalyzer(ProjectAnalyzer):
+    """Minimal `ProjectAnalyzer` stand-in that only exists to carry a name.
+
+    Deliberately uses names that are neither "claude" nor "codex" for the
+    genericity tests -- `reorder_analyzers_preferring` must not special-case
+    any specific provider identity.
+    """
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def check_availability(self) -> ProviderAvailability:
+        return ProviderAvailability(True)
+
+    def analyze(self, request: AnalysisRequest) -> AnalysisResponse:
+        raise AssertionError("not exercised by these tests")
+
+    def reconcile(self, request: ReconciliationRequest) -> AnalysisResponse:
+        raise AssertionError("not exercised by these tests")
+
+
+def test_reorder_analyzers_preferring_moves_named_provider_to_front():
+    a, b, c = _NamedAnalyzer("provider-a"), _NamedAnalyzer("provider-b"), _NamedAnalyzer("provider-c")
+    reordered = reorder_analyzers_preferring([a, b, c], "provider-c")
+    assert [x.name for x in reordered] == ["provider-c", "provider-a", "provider-b"]
+
+
+def test_reorder_analyzers_preferring_preserves_relative_order_of_the_rest():
+    a, b, c, d = (
+        _NamedAnalyzer("w"),
+        _NamedAnalyzer("x"),
+        _NamedAnalyzer("y"),
+        _NamedAnalyzer("z"),
+    )
+    reordered = reorder_analyzers_preferring([a, b, c, d], "y")
+    assert [x.name for x in reordered] == ["y", "w", "x", "z"]
+
+
+def test_reorder_analyzers_preferring_is_noop_when_preferred_not_present():
+    a, b = _NamedAnalyzer("provider-a"), _NamedAnalyzer("provider-b")
+    reordered = reorder_analyzers_preferring([a, b], "provider-nonexistent")
+    assert [x.name for x in reordered] == ["provider-a", "provider-b"]
+
+
+def test_reorder_analyzers_preferring_is_noop_when_preferred_is_none_or_empty():
+    a, b = _NamedAnalyzer("provider-a"), _NamedAnalyzer("provider-b")
+    assert [x.name for x in reorder_analyzers_preferring([a, b], None)] == ["provider-a", "provider-b"]
+    assert [x.name for x in reorder_analyzers_preferring([a, b], "")] == ["provider-a", "provider-b"]
+
+
+def test_reorder_analyzers_preferring_already_first_is_unchanged():
+    a, b = _NamedAnalyzer("provider-a"), _NamedAnalyzer("provider-b")
+    reordered = reorder_analyzers_preferring([a, b], "provider-a")
+    assert [x.name for x in reordered] == ["provider-a", "provider-b"]
+
+
+# ---------------------------------------------------------------------------
+# run_reconciliation_with_fallback(preferred_provider_name=...): the initial
+# winning provider is tried FIRST for reconciliation, ahead of the normal
+# configured primary, with normal fallback/retry if it fails.
+# ---------------------------------------------------------------------------
+
+
+class _ScriptedReconcileAnalyzer(ProjectAnalyzer):
+    """Like `_FakeAnalyzer`, but scripted with one response per call and a
+    shared call-order list, for tests that need to observe WHICH provider
+    the router tried first after reordering.
+    """
+
+    def __init__(self, name: str, responses: list[AnalysisResponse], call_order: list[str]) -> None:
+        self.name = name
+        self._responses = list(responses)
+        self._call_order = call_order
+        self.call_count = 0
+
+    def check_availability(self) -> ProviderAvailability:
+        return ProviderAvailability(True)
+
+    def analyze(self, request: AnalysisRequest) -> AnalysisResponse:
+        raise AssertionError("analyze() should never be called during reconciliation")
+
+    def reconcile(self, request: ReconciliationRequest) -> AnalysisResponse:
+        self.call_count += 1
+        self._call_order.append(self.name)
+        if not self._responses:
+            raise AssertionError(f"{self.name} called more times than scripted")
+        return self._responses.pop(0)
+
+
+def test_reconciliation_prefers_the_fallback_winner_first_not_the_configured_primary(
+    basic_project: Path, registry: ProjectRegistry
+):
+    """Task's core example: configured = [claude, codex], initial winner =
+    codex (claude failed during first-pass analysis) => reconciliation
+    order must be [codex, claude], not the normally-configured [claude,
+    codex].
+    """
+    session = prepare_project_initialization(basic_project, registry=registry)
+    call_order: list[str] = []
+    claude = _ScriptedReconcileAnalyzer(
+        "claude", [AnalysisResponse(status=ProviderStatus.SUCCESS, analysis=_original_analysis())], call_order
+    )
+    codex = _ScriptedReconcileAnalyzer(
+        "codex", [AnalysisResponse(status=ProviderStatus.SUCCESS, analysis=_original_analysis())], call_order
+    )
+
+    result = run_reconciliation_with_fallback(
+        session,
+        _original_analysis(),
+        _one_answer(),
+        analyzers=[claude, codex],  # normal configured order
+        preferred_provider_name="codex",  # codex won the initial analysis
+    )
+
+    assert result.success is True
+    assert result.provider_name == "codex"
+    assert call_order == ["codex"]  # codex tried first; claude never called
+    assert claude.call_count == 0
+
+
+def test_reconciliation_falls_back_when_preferred_winner_fails_during_reconciliation(
+    basic_project: Path, registry: ProjectRegistry
+):
+    """If the initial winner is no longer available/fails during
+    reconciliation, normal fallback to the remaining configured provider(s)
+    applies -- exactly like any other failure.
+    """
+    session = prepare_project_initialization(basic_project, registry=registry)
+    call_order: list[str] = []
+    claude = _ScriptedReconcileAnalyzer(
+        "claude", [AnalysisResponse(status=ProviderStatus.SUCCESS, analysis=_original_analysis())], call_order
+    )
+    codex = _ScriptedReconcileAnalyzer("codex", [AnalysisResponse(status=ProviderStatus.UNAVAILABLE)], call_order)
+
+    result = run_reconciliation_with_fallback(
+        session,
+        _original_analysis(),
+        _one_answer(),
+        analyzers=[claude, codex],
+        preferred_provider_name="codex",
+    )
+
+    assert result.success is True
+    assert result.provider_name == "claude"
+    assert call_order == ["codex", "claude"]
+
+
+def test_reconciliation_retry_policy_still_applies_after_reordering(
+    basic_project: Path, registry: ProjectRegistry
+):
+    """Preferring the initial winner must not disturb the existing
+    INVALID_RESPONSE retry-once-before-fallback rule.
+    """
+    session = prepare_project_initialization(basic_project, registry=registry)
+    call_order: list[str] = []
+    claude = _ScriptedReconcileAnalyzer("claude", [], call_order)
+    codex = _ScriptedReconcileAnalyzer(
+        "codex",
+        [
+            AnalysisResponse(status=ProviderStatus.INVALID_RESPONSE),
+            AnalysisResponse(status=ProviderStatus.SUCCESS, analysis=_original_analysis()),
+        ],
+        call_order,
+    )
+
+    result = run_reconciliation_with_fallback(
+        session,
+        _original_analysis(),
+        _one_answer(),
+        analyzers=[claude, codex],
+        preferred_provider_name="codex",
+    )
+
+    assert result.success is True
+    assert result.provider_name == "codex"
+    assert codex.call_count == 2  # 1 original + 1 retry, both on the preferred provider
+    assert claude.call_count == 0  # never fell through -- the retry succeeded
+
+
+def test_reconciliation_preferred_provider_not_in_chain_falls_through_unchanged(
+    basic_project: Path, registry: ProjectRegistry
+):
+    """A preferred name that isn't in the configured chain at all (e.g. a
+    provider that has since been removed from config) must not error --
+    normal configured order is used unchanged.
+    """
+    session = prepare_project_initialization(basic_project, registry=registry)
+    call_order: list[str] = []
+    claude = _ScriptedReconcileAnalyzer(
+        "claude", [AnalysisResponse(status=ProviderStatus.SUCCESS, analysis=_original_analysis())], call_order
+    )
+
+    result = run_reconciliation_with_fallback(
+        session,
+        _original_analysis(),
+        _one_answer(),
+        analyzers=[claude],
+        preferred_provider_name="some-removed-provider",
+    )
+
+    assert result.success is True
+    assert call_order == ["claude"]
+
+
+# ---------------------------------------------------------------------------
+# Billing safety must survive reordering: moving Codex to the front of the
+# reconciliation chain must not weaken or bypass its subscription/billing
+# preflight -- the real CodexAnalyzer is used here (with a fake subprocess
+# runner), not a test double, so this exercises the actual gate.
+# ---------------------------------------------------------------------------
+
+
+def test_billing_safety_preserved_when_codex_is_reordered_to_the_front(
+    basic_project: Path, registry: ProjectRegistry
+):
+    import json
+    import subprocess
+
+    from orch.providers.codex import CodexAnalyzer
+
+    class _DoctorOnlyRunner:
+        """A fake subprocess runner for a real `CodexAnalyzer` that answers
+        the `doctor` preflight with a fully "safe" (chatgpt auth, no stored
+        API key, openai provider) report, and asserts `exec` is never
+        reached -- exactly what must happen when billing source cannot be
+        confirmed under the strict (`allow_paid_fallback=False`) default.
+        """
+
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        def __call__(self, command, **kwargs):
+            self.calls.append(command)
+            assert command[1] == "doctor", "exec must never be invoked when billing is uncertain"
+            doctor_report = {
+                "checks": {
+                    "auth.credentials": {
+                        "details": {"stored auth mode": "chatgpt", "stored API key": "false"}
+                    },
+                    "config.load": {"details": {"model provider": "openai"}},
+                }
+            }
+            return subprocess.CompletedProcess(
+                args=[], returncode=0, stdout=json.dumps(doctor_report), stderr=""
+            )
+
+    session = prepare_project_initialization(basic_project, registry=registry)
+    doctor_runner = _DoctorOnlyRunner()
+    real_codex = CodexAnalyzer(
+        which=lambda name: "C:/fake/codex.exe",
+        runner=doctor_runner,
+        subscription_only=True,
+        allow_paid_fallback=False,  # Orch's real, strict default
+    )
+    call_order: list[str] = []
+    fake_claude = _ScriptedReconcileAnalyzer(
+        "claude", [AnalysisResponse(status=ProviderStatus.SUCCESS, analysis=_original_analysis())], call_order
+    )
+
+    # Normal configured order is [claude, codex], but codex "won" the
+    # initial analysis, so it is preferred first for reconciliation.
+    result = run_reconciliation_with_fallback(
+        session,
+        _original_analysis(),
+        _one_answer(),
+        analyzers=[fake_claude, real_codex],
+        preferred_provider_name="codex",
+    )
+
+    # Codex was tried first (per the preference), refused due to
+    # unconfirmed billing source, and never called `exec` -- then Claude
+    # succeeded as the normal fallback.
+    assert len(doctor_runner.calls) == 1
+    assert doctor_runner.calls[0][1] == "doctor"
+    assert result.success is True
+    assert result.provider_name == "claude"
+    codex_attempt = next(a for a in result.attempts if a.provider_name == "codex")
+    assert codex_attempt.status == ProviderStatus.BILLING_UNCERTAIN

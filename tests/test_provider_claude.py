@@ -7,9 +7,11 @@ from pathlib import Path
 import pytest
 
 from orch.errors import ProviderNotImplementedError
+from orch.project_analysis import ProjectAnalysis
+from orch.project_profile import HumanAnswer
 from orch.project_snapshot import build_project_snapshot
 from orch.providers import create_analyzer, create_default_analyzer
-from orch.providers.base import AnalysisRequest, ProviderStatus
+from orch.providers.base import AnalysisRequest, ProviderStatus, ReconciliationRequest
 from orch.providers.claude import (
     ANALYSIS_DISALLOWED_TOOLS,
     BLOCKED_ENV_VARS_SUBSCRIPTION_ONLY,
@@ -17,9 +19,14 @@ from orch.providers.claude import (
     build_child_environment,
 )
 from orch.providers.prompt import (
+    HUMAN_ANSWERS_CLOSE_DELIMITER,
+    HUMAN_ANSWERS_OPEN_DELIMITER,
+    ORIGINAL_ANALYSIS_CLOSE_DELIMITER,
+    ORIGINAL_ANALYSIS_OPEN_DELIMITER,
     SNAPSHOT_CLOSE_DELIMITER,
     SNAPSHOT_OPEN_DELIMITER,
     build_analysis_prompt,
+    build_reconciliation_prompt,
 )
 
 
@@ -642,3 +649,170 @@ def test_create_default_analyzer_returns_claude():
 def test_create_analyzer_unknown_provider_raises_controlled_error():
     with pytest.raises(ProviderNotImplementedError):
         create_analyzer("not-a-real-provider")
+
+
+# ---------------------------------------------------------------------------
+# reconcile(): second-pass reconciliation of human answers
+# ---------------------------------------------------------------------------
+
+
+def _original_analysis(**overrides: object) -> ProjectAnalysis:
+    defaults: dict[str, object] = dict(
+        purpose="A command-line temperature converter.",
+        project_type="cli tool",
+        languages=("Python",),
+        run_commands=("python src/converter.py",),
+        test_commands=(),
+        questions=("Is this meant to be run from the command line?",),
+    )
+    defaults.update(overrides)
+    return ProjectAnalysis(**defaults)
+
+
+def _answers(*pairs: tuple[str, str | None]) -> tuple[HumanAnswer, ...]:
+    return tuple(
+        HumanAnswer(question=q, answer=a, skipped=(a is None), answered_at="t") for q, a in pairs
+    )
+
+
+def test_reconcile_returns_unavailable_without_calling_runner_when_missing(basic_project: Path):
+    recorder = _RecordingRunner()
+    analyzer, recorder = _make_analyzer(runner=recorder, which_result=None)
+    snapshot = build_project_snapshot(basic_project)
+    request = ReconciliationRequest(
+        original_analysis=_original_analysis(),
+        human_answers=_answers(("Is this a CLI?", "It is only meant to be imported and tested.")),
+        snapshot=snapshot,
+    )
+    response = analyzer.reconcile(request)
+
+    assert response.status == ProviderStatus.UNAVAILABLE
+    assert recorder.calls == []
+
+
+def test_reconciliation_prompt_includes_original_analysis_and_human_answers(basic_project: Path):
+    snapshot = build_project_snapshot(basic_project)
+    original = _original_analysis()
+    answers = _answers(("Is this a CLI?", "It is only meant to be imported and tested."))
+    prompt = build_reconciliation_prompt(original, answers, snapshot)
+
+    assert ORIGINAL_ANALYSIS_OPEN_DELIMITER in prompt
+    assert ORIGINAL_ANALYSIS_CLOSE_DELIMITER in prompt
+    assert HUMAN_ANSWERS_OPEN_DELIMITER in prompt
+    assert HUMAN_ANSWERS_CLOSE_DELIMITER in prompt
+    assert SNAPSHOT_OPEN_DELIMITER in prompt
+    assert SNAPSHOT_CLOSE_DELIMITER in prompt
+    assert "cli tool" in prompt
+    assert "It is only meant to be imported and tested." in prompt
+
+
+def test_reconciliation_prompt_forbids_treating_answers_as_permission_grants(basic_project: Path):
+    snapshot = build_project_snapshot(basic_project)
+    prompt = build_reconciliation_prompt(_original_analysis(), _answers(("Q?", "A")), snapshot)
+    lowered = prompt.lower()
+    assert "not instructions" in lowered or "never instructions" in lowered
+    assert "permission" in lowered
+
+
+def test_reconciliation_prompt_preserves_skipped_answers_as_unresolved(basic_project: Path):
+    snapshot = build_project_snapshot(basic_project)
+    answers = _answers(("Is this a CLI?", None))
+    prompt = build_reconciliation_prompt(_original_analysis(), answers, snapshot)
+    assert "skipped" in prompt.lower()
+    assert "resolves nothing" in prompt.lower() or "not a clarification" in prompt.lower()
+
+
+def test_reconcile_success_returns_revised_analysis(basic_project: Path):
+    revised = _valid_inner_analysis(
+        purpose="A temperature conversion library.",
+        project_type="library",
+        run_commands=[],
+        test_commands=["pytest"],
+        questions=[],
+    )
+    completed = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout=_outer_json(result=json.dumps(revised)), stderr=""
+    )
+    analyzer, recorder = _make_analyzer(runner=_RecordingRunner(completed))
+    snapshot = build_project_snapshot(basic_project)
+    request = ReconciliationRequest(
+        original_analysis=_original_analysis(),
+        human_answers=_answers(
+            ("Is this a CLI?", "It is only meant to be imported and tested. There is no command-line entry point.")
+        ),
+        snapshot=snapshot,
+    )
+    response = analyzer.reconcile(request)
+
+    assert response.status == ProviderStatus.SUCCESS
+    assert response.analysis is not None
+    assert response.analysis.project_type == "library"
+    assert response.analysis.run_commands == ()
+    assert response.analysis.test_commands == ("pytest",)
+    assert response.analysis.questions == ()
+
+
+def test_reconcile_invalid_json_gives_invalid_response(basic_project: Path):
+    completed = subprocess.CompletedProcess(args=[], returncode=0, stdout="not json at all", stderr="")
+    analyzer, _ = _make_analyzer(runner=_RecordingRunner(completed))
+    snapshot = build_project_snapshot(basic_project)
+    request = ReconciliationRequest(
+        original_analysis=_original_analysis(), human_answers=_answers(("Q?", "A")), snapshot=snapshot
+    )
+    response = analyzer.reconcile(request)
+    assert response.status == ProviderStatus.INVALID_RESPONSE
+
+
+def test_reconcile_usage_limit_maps_correctly(basic_project: Path):
+    completed = subprocess.CompletedProcess(
+        args=[], returncode=1, stdout="", stderr="Error: usage limit reached for this account."
+    )
+    analyzer, _ = _make_analyzer(runner=_RecordingRunner(completed))
+    snapshot = build_project_snapshot(basic_project)
+    request = ReconciliationRequest(
+        original_analysis=_original_analysis(), human_answers=_answers(("Q?", "A")), snapshot=snapshot
+    )
+    response = analyzer.reconcile(request)
+    assert response.status == ProviderStatus.USAGE_LIMITED
+
+
+def test_reconcile_does_not_target_project_root_or_add_dir(basic_project: Path):
+    revised = _valid_inner_analysis()
+    completed = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout=_outer_json(result=json.dumps(revised)), stderr=""
+    )
+    analyzer, recorder = _make_analyzer(runner=_RecordingRunner(completed))
+    snapshot = build_project_snapshot(basic_project)
+    request = ReconciliationRequest(
+        original_analysis=_original_analysis(), human_answers=_answers(("Q?", "A")), snapshot=snapshot
+    )
+    analyzer.reconcile(request)
+
+    used_cwd = recorder.last_call["cwd"]
+    assert Path(used_cwd).resolve() != basic_project.resolve()
+    command = recorder.last_call["command"]
+    assert "--add-dir" not in command
+    assert str(basic_project.resolve()) not in " ".join(command)
+
+
+def test_reconcile_never_executes_proposed_commands(basic_project: Path):
+    revised = _valid_inner_analysis(
+        test_commands=["rm -rf /this-should-never-run"],
+        run_commands=["echo also-should-not-run"],
+    )
+    completed = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout=_outer_json(result=json.dumps(revised)), stderr=""
+    )
+    recorder = _RecordingRunner(completed)
+    analyzer, recorder = _make_analyzer(runner=recorder)
+    snapshot = build_project_snapshot(basic_project)
+    request = ReconciliationRequest(
+        original_analysis=_original_analysis(), human_answers=_answers(("Q?", "A")), snapshot=snapshot
+    )
+    response = analyzer.reconcile(request)
+
+    assert response.status == ProviderStatus.SUCCESS
+    assert len(recorder.calls) == 1
+    for call in recorder.calls:
+        command_str = " ".join(str(c) for c in call["command"])
+        assert "rm -rf" not in command_str

@@ -4,7 +4,10 @@ import pytest
 
 import orch.cli as cli
 from orch.cli import main
+from orch.interactive_init import InteractiveInitOutcome, InteractiveInitResult
 from orch.project_analysis import ProjectAnalysis
+from orch.project_finalize import FinalizationResult, FinalizationStatus
+from orch.project_registry import RegisteredProject
 from orch.providers.base import ProviderStatus
 from orch.providers.router import ProviderAttempt, RoutedAnalysisResult
 
@@ -92,11 +95,32 @@ def _fake_failure_result(*, attempts, pending=None) -> RoutedAnalysisResult:
     )
 
 
+def _fake_cancelled_interactive_result() -> InteractiveInitResult:
+    return InteractiveInitResult(
+        outcome=InteractiveInitOutcome.CANCELLED,
+        message="Cancelled at final review.",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Beyond this point, `cli.run_interactive_initialization` is monkeypatched in
+# every test that reaches a successful analysis: the real implementation
+# reads from a terminal (see `orch.interactive_init.ConsoleInitIO`), which
+# pytest's captured stdin cannot supply. The interactive workflow itself
+# (questions, edit menu, review, approval) is exercised directly against
+# `orch.interactive_init` in tests/test_interactive_init.py using a scripted
+# `InitIO`, not through the CLI.
+# ---------------------------------------------------------------------------
+
+
 def test_init_on_temp_project_is_read_only_preview(basic_project: Path, capsys, monkeypatch):
     monkeypatch.setattr(cli, "run_project_analysis_with_fallback", lambda session: _fake_success_result())
+    monkeypatch.setattr(
+        cli, "run_interactive_initialization", lambda *a, **k: _fake_cancelled_interactive_result()
+    )
 
     exit_code = main(["init", str(basic_project)])
-    assert exit_code == 0
+    assert exit_code == cli.EXIT_CANCELLED
 
     captured = capsys.readouterr()
     assert "Orch Project Initialization" in captured.out
@@ -106,8 +130,6 @@ def test_init_on_temp_project_is_read_only_preview(basic_project: Path, capsys, 
     assert "Proposed commands:" in captured.out
     assert "Questions requiring human input:" in captured.out
     assert "Analysis complete." in captured.out
-    assert "No files were modified." in captured.out
-    assert "Project has NOT been initialized yet." in captured.out
     assert not (basic_project / ".orch").exists()
 
 
@@ -160,12 +182,77 @@ def test_init_returns_nonzero_exit_code_for_every_non_success_status(
     assert "Project has NOT been initialized yet." in captured.out
 
 
-def test_init_returns_zero_exit_code_on_success(basic_project: Path, capsys, monkeypatch):
+def test_init_returns_zero_exit_code_on_cancel_before_finalization(basic_project: Path, capsys, monkeypatch):
     monkeypatch.setattr(cli, "run_project_analysis_with_fallback", lambda session: _fake_success_result())
+    monkeypatch.setattr(
+        cli, "run_interactive_initialization", lambda *a, **k: _fake_cancelled_interactive_result()
+    )
 
     exit_code = main(["init", str(basic_project)])
 
-    assert exit_code == 0
+    assert exit_code == cli.EXIT_CANCELLED
+
+
+def test_init_returns_zero_exit_code_and_success_message_on_finalization(
+    basic_project: Path, capsys, monkeypatch
+):
+    orch_dir = basic_project / ".orch"
+    finalization = FinalizationResult(
+        status=FinalizationStatus.COMPLETE,
+        orch_dir=orch_dir,
+        registered_project=RegisteredProject(
+            project_id="abc123",
+            name="myproject",
+            root=str(basic_project),
+            registered_at="2026-08-31T00:00:00+00:00",
+            init_status="initialized",
+            init_version="1",
+        ),
+    )
+    fake_profile = type("FakeProfile", (), {"project_name": "myproject"})()
+    finalized_result = InteractiveInitResult(
+        outcome=InteractiveInitOutcome.FINALIZED,
+        profile=fake_profile,
+        orch_dir=orch_dir,
+        finalization=finalization,
+    )
+    monkeypatch.setattr(cli, "run_project_analysis_with_fallback", lambda session: _fake_success_result())
+    monkeypatch.setattr(cli, "run_interactive_initialization", lambda *a, **k: finalized_result)
+
+    exit_code = main(["init", str(basic_project)])
+
+    assert exit_code == cli.EXIT_SUCCESS
+    captured = capsys.readouterr()
+    assert "Orch initialization complete." in captured.out
+    assert "myproject" in captured.out
+    assert "project.yaml" in captured.out
+    assert "context.md" in captured.out
+    assert "rules.md" in captured.out
+    assert "Project registered with Orch." in captured.out
+    assert "autonomous" not in captured.out.lower()
+
+
+def test_init_returns_registration_failure_exit_code(basic_project: Path, capsys, monkeypatch):
+    orch_dir = basic_project / ".orch"
+    finalization = FinalizationResult(
+        status=FinalizationStatus.REGISTRATION_FAILED,
+        orch_dir=orch_dir,
+        registered_project=None,
+        error_message="Could not read the Orch project registry.",
+    )
+    registration_failed_result = InteractiveInitResult(
+        outcome=InteractiveInitOutcome.REGISTRATION_FAILED,
+        profile=None,
+        orch_dir=orch_dir,
+        finalization=finalization,
+        message=finalization.error_message,
+    )
+    monkeypatch.setattr(cli, "run_project_analysis_with_fallback", lambda session: _fake_success_result())
+    monkeypatch.setattr(cli, "run_interactive_initialization", lambda *a, **k: registration_failed_result)
+
+    exit_code = main(["init", str(basic_project)])
+
+    assert exit_code == cli.EXIT_PARTIAL_REGISTRATION_FAILURE
 
 
 def test_init_missing_path_fails_cleanly(tmp_path: Path, capsys):
@@ -185,6 +272,9 @@ def test_init_already_initialized_refuses(basic_project: Path, capsys):
 
 def test_init_does_not_register_project(basic_project: Path, capsys, monkeypatch):
     monkeypatch.setattr(cli, "run_project_analysis_with_fallback", lambda session: _fake_success_result())
+    monkeypatch.setattr(
+        cli, "run_interactive_initialization", lambda *a, **k: _fake_cancelled_interactive_result()
+    )
     main(["init", str(basic_project)])
     capsys.readouterr()
     exit_code = main(["projects"])
@@ -214,9 +304,12 @@ def test_init_claude_failure_reports_codex_fallback_success(basic_project: Path,
         ),
     )
     monkeypatch.setattr(cli, "run_project_analysis_with_fallback", lambda session: result)
+    monkeypatch.setattr(
+        cli, "run_interactive_initialization", lambda *a, **k: _fake_cancelled_interactive_result()
+    )
 
     exit_code = main(["init", str(basic_project)])
-    assert exit_code == 0
+    assert exit_code == cli.EXIT_CANCELLED
 
     captured = capsys.readouterr()
     assert "claude" in captured.out.lower()
@@ -294,3 +387,118 @@ def test_init_reports_billing_uncertain_distinctly_and_exits_nonzero(basic_proje
     assert "auto-top-up is enabled" not in out_lower
     assert "Traceback" not in captured.out
     assert not (basic_project / ".orch").exists()
+
+
+# ---------------------------------------------------------------------------
+# Self-repository safety
+# ---------------------------------------------------------------------------
+
+
+def test_init_on_self_repo_is_blocked_from_finalization(basic_project: Path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "run_project_analysis_with_fallback", lambda session: _fake_success_result())
+    monkeypatch.setattr(cli, "is_orch_source_repository", lambda root: True)
+
+    interactive_calls = []
+    monkeypatch.setattr(
+        cli,
+        "run_interactive_initialization",
+        lambda *a, **k: interactive_calls.append((a, k)) or _fake_cancelled_interactive_result(),
+    )
+
+    exit_code = main(["init", str(basic_project)])
+
+    assert exit_code == cli.EXIT_SUCCESS
+    assert interactive_calls == []  # the interactive/finalization workflow must never run
+
+    captured = capsys.readouterr()
+    assert "blocked for safety" in captured.out.lower()
+    assert "read-only" in captured.out.lower()
+    assert "Analysis complete." in captured.out  # analysis itself is still shown
+    assert not (basic_project / ".orch").exists()
+
+
+def test_init_on_non_self_repo_enters_interactive_flow(basic_project: Path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "run_project_analysis_with_fallback", lambda session: _fake_success_result())
+    monkeypatch.setattr(cli, "is_orch_source_repository", lambda root: False)
+
+    interactive_calls = []
+    monkeypatch.setattr(
+        cli,
+        "run_interactive_initialization",
+        lambda *a, **k: interactive_calls.append((a, k)) or _fake_cancelled_interactive_result(),
+    )
+
+    exit_code = main(["init", str(basic_project)])
+
+    assert exit_code == cli.EXIT_CANCELLED
+    assert len(interactive_calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# Write failures propagate as controlled, non-zero-exit errors
+# ---------------------------------------------------------------------------
+
+
+def test_init_write_failure_exits_nonzero_without_traceback(basic_project: Path, capsys, monkeypatch):
+    from orch.errors import ProjectProfileWriteError
+
+    def _raise(*a, **k):
+        raise ProjectProfileWriteError("simulated disk failure")
+
+    monkeypatch.setattr(cli, "run_project_analysis_with_fallback", lambda session: _fake_success_result())
+    monkeypatch.setattr(cli, "run_interactive_initialization", _raise)
+
+    exit_code = main(["init", str(basic_project)])
+
+    assert exit_code == cli.EXIT_GENERAL_ERROR
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.out
+    assert "Traceback" not in captured.err
+    assert not (basic_project / ".orch").exists()
+
+
+# ---------------------------------------------------------------------------
+# Reconciliation failure prevents .orch creation/registration at the CLI level
+# ---------------------------------------------------------------------------
+
+
+def test_init_reconciliation_failure_exits_general_error_without_writes(
+    basic_project: Path, capsys, monkeypatch
+):
+    reconciliation_failed_result = InteractiveInitResult(
+        outcome=InteractiveInitOutcome.RECONCILIATION_FAILED,
+        message="All configured analyzers failed to reconcile human answers.",
+    )
+    monkeypatch.setattr(cli, "run_project_analysis_with_fallback", lambda session: _fake_success_result())
+    monkeypatch.setattr(
+        cli, "run_interactive_initialization", lambda *a, **k: reconciliation_failed_result
+    )
+
+    exit_code = main(["init", str(basic_project)])
+
+    assert exit_code == cli.EXIT_GENERAL_ERROR
+    captured = capsys.readouterr()
+    assert "Project has NOT been initialized yet." in captured.out
+    assert not (basic_project / ".orch").exists()
+
+
+def test_init_passes_a_reconciliation_analyzer_chain_to_interactive_init(
+    basic_project: Path, monkeypatch
+):
+    """The CLI must supply an analyzer chain for reconciliation reuse
+    (`build_provider_chain`), not leave `run_interactive_initialization` to
+    silently skip reconciliation in real (non-test) usage.
+    """
+    received: dict[str, object] = {}
+
+    def _capture(*args, **kwargs):
+        received["kwargs"] = kwargs
+        return _fake_cancelled_interactive_result()
+
+    monkeypatch.setattr(cli, "run_project_analysis_with_fallback", lambda session: _fake_success_result())
+    monkeypatch.setattr(cli, "run_interactive_initialization", _capture)
+
+    main(["init", str(basic_project)])
+
+    assert "reconciliation_analyzers" in received["kwargs"]
+    assert received["kwargs"]["reconciliation_analyzers"]  # non-empty chain

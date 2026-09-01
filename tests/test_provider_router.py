@@ -11,6 +11,7 @@ from orch.providers.base import (
     ProjectAnalyzer,
     ProviderAvailability,
     ProviderStatus,
+    ReconciliationRequest,
 )
 from orch.providers.router import AnalyzerRouter, ProviderAttempt, RetryPolicy, RoutedAnalysisResult
 
@@ -30,7 +31,13 @@ def _analysis(purpose: str = "Purpose."):
 
 
 class _ScriptedAnalyzer(ProjectAnalyzer):
-    """A test double that returns a scripted sequence of responses, one per call."""
+    """A test double that returns a scripted sequence of responses, one per call.
+
+    `analyze` and `reconcile` share the same scripted queue and call
+    counter: the router's retry/fallback logic (under test here) is
+    identical for both request types, so tests only need to script one
+    generic sequence regardless of which method the router ends up calling.
+    """
 
     def __init__(self, name: str, responses: list[AnalysisResponse]) -> None:
         self.name = name
@@ -40,11 +47,17 @@ class _ScriptedAnalyzer(ProjectAnalyzer):
     def check_availability(self) -> ProviderAvailability:
         return ProviderAvailability(True)
 
-    def analyze(self, request: AnalysisRequest) -> AnalysisResponse:
+    def _next_response(self) -> AnalysisResponse:
         self.call_count += 1
         if not self._responses:
             raise AssertionError(f"{self.name} called more times than scripted")
         return self._responses.pop(0)
+
+    def analyze(self, request: AnalysisRequest) -> AnalysisResponse:
+        return self._next_response()
+
+    def reconcile(self, request: ReconciliationRequest) -> AnalysisResponse:
+        return self._next_response()
 
 
 def _resp(status: ProviderStatus, *, provider_name: str = "", analysis=None) -> AnalysisResponse:
@@ -306,3 +319,100 @@ def test_router_never_constructs_providers_itself(request_obj: AnalysisRequest):
 def test_router_requires_at_least_one_analyzer():
     with pytest.raises(ValueError):
         AnalyzerRouter([])
+
+
+# ---------------------------------------------------------------------------
+# run_reconciliation(): the same selection/failover policy, reused rather
+# than duplicated, for the second-pass reconciliation request.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def reconciliation_request_obj(basic_project: Path) -> ReconciliationRequest:
+    from orch.project_profile import HumanAnswer
+
+    snapshot = build_project_snapshot(basic_project)
+    return ReconciliationRequest(
+        original_analysis=_analysis(),
+        human_answers=(HumanAnswer(question="Q?", answer="A", skipped=False, answered_at="t"),),
+        snapshot=snapshot,
+    )
+
+
+def test_reconciliation_primary_success_short_circuits_fallback(
+    reconciliation_request_obj: ReconciliationRequest,
+):
+    claude = _ScriptedAnalyzer("claude", [_resp(ProviderStatus.SUCCESS, analysis=_analysis("Revised."))])
+    codex = _ScriptedAnalyzer("codex", [])
+    router = AnalyzerRouter([claude, codex])
+
+    result = router.run_reconciliation(reconciliation_request_obj)
+
+    assert result.success is True
+    assert result.provider_name == "claude"
+    assert result.analysis.purpose == "Revised."
+    assert codex.call_count == 0
+
+
+def test_reconciliation_falls_back_to_codex_on_claude_failure(
+    reconciliation_request_obj: ReconciliationRequest,
+):
+    claude = _ScriptedAnalyzer("claude", [_resp(ProviderStatus.UNAVAILABLE)])
+    codex = _ScriptedAnalyzer("codex", [_resp(ProviderStatus.SUCCESS, analysis=_analysis("Codex revised."))])
+    router = AnalyzerRouter([claude, codex])
+
+    result = router.run_reconciliation(reconciliation_request_obj)
+
+    assert result.success is True
+    assert result.provider_name == "codex"
+    assert result.analysis.purpose == "Codex revised."
+
+
+def test_reconciliation_billing_uncertain_never_retried_and_returns_pending(
+    reconciliation_request_obj: ReconciliationRequest,
+):
+    claude = _ScriptedAnalyzer("claude", [_resp(ProviderStatus.UNAVAILABLE)])
+    codex = _ScriptedAnalyzer("codex", [_resp(ProviderStatus.BILLING_UNCERTAIN)])
+    router = AnalyzerRouter([claude, codex])
+
+    result = router.run_reconciliation(reconciliation_request_obj)
+
+    assert codex.call_count == 1  # no retry attempted
+    assert result.success is False
+    assert result.analysis is None
+    assert result.provider_name is None
+    assert result.pending is not None
+
+
+def test_reconciliation_invalid_response_is_retried_once_then_succeeds(
+    reconciliation_request_obj: ReconciliationRequest,
+):
+    claude = _ScriptedAnalyzer(
+        "claude",
+        [_resp(ProviderStatus.INVALID_RESPONSE), _resp(ProviderStatus.SUCCESS, analysis=_analysis())],
+    )
+    router = AnalyzerRouter([claude])
+
+    result = router.run_reconciliation(reconciliation_request_obj)
+
+    assert claude.call_count == 2
+    assert result.success is True
+
+
+def test_reconciliation_all_providers_failing_returns_no_stale_fallback(
+    reconciliation_request_obj: ReconciliationRequest,
+):
+    """Task requirement: a failed reconciliation must never fall back to the
+    stale, unreconciled original analysis. The router itself has no concept
+    of "original_analysis" to fall back to -- `result.analysis` is simply
+    `None` on failure, exactly like a failed first-pass `run()`.
+    """
+    claude = _ScriptedAnalyzer("claude", [_resp(ProviderStatus.FAILED)])
+    codex = _ScriptedAnalyzer("codex", [_resp(ProviderStatus.FAILED)])
+    router = AnalyzerRouter([claude, codex])
+
+    result = router.run_reconciliation(reconciliation_request_obj)
+
+    assert result.success is False
+    assert result.analysis is None
+    assert "reconcile" in result.message.lower()

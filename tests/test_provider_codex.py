@@ -6,9 +6,11 @@ from pathlib import Path
 
 import pytest
 
+from orch.project_analysis import ProjectAnalysis
+from orch.project_profile import HumanAnswer
 from orch.project_snapshot import build_project_snapshot
 from orch.providers import create_analyzer
-from orch.providers.base import AnalysisRequest, ProviderStatus
+from orch.providers.base import AnalysisRequest, ProviderStatus, ReconciliationRequest
 from orch.providers.codex import (
     BLOCKED_ENV_VARS_SUBSCRIPTION_ONLY,
     CodexAnalyzer,
@@ -884,3 +886,162 @@ def test_no_project_files_modified(basic_project: Path):
 def test_create_analyzer_codex_returns_codex_analyzer():
     analyzer = create_analyzer("codex")
     assert isinstance(analyzer, CodexAnalyzer)
+
+
+# ---------------------------------------------------------------------------
+# reconcile(): shares analyze()'s entire transport, including every
+# subscription/billing safeguard -- reconciliation must never be a way to
+# skip the doctor preflight or the billing-source gate.
+# ---------------------------------------------------------------------------
+
+
+def _original_analysis(**overrides: object) -> ProjectAnalysis:
+    defaults: dict[str, object] = dict(
+        purpose="A command-line temperature converter.",
+        project_type="cli tool",
+        languages=("Python",),
+        run_commands=("python src/converter.py",),
+        test_commands=(),
+        questions=("Is this meant to be run from the command line?",),
+    )
+    defaults.update(overrides)
+    return ProjectAnalysis(**defaults)
+
+
+def _answers(*pairs: tuple[str, str | None]) -> tuple[HumanAnswer, ...]:
+    return tuple(
+        HumanAnswer(question=q, answer=a, skipped=(a is None), answered_at="t") for q, a in pairs
+    )
+
+
+def _reconciliation_request(snapshot) -> ReconciliationRequest:
+    return ReconciliationRequest(
+        original_analysis=_original_analysis(),
+        human_answers=_answers(
+            ("Is this a CLI?", "It is only meant to be imported and tested. There is no command-line entry point.")
+        ),
+        snapshot=snapshot,
+    )
+
+
+def test_reconcile_returns_unavailable_without_calling_runner_when_missing(basic_project: Path):
+    recorder = _CodexRunner(exec_result=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""))
+    analyzer, recorder = _make_analyzer(runner=recorder, which_result=None)
+    snapshot = build_project_snapshot(basic_project)
+    response = analyzer.reconcile(_reconciliation_request(snapshot))
+
+    assert response.status == ProviderStatus.UNAVAILABLE
+    assert recorder.calls == []
+
+
+def test_reconcile_stored_api_key_auth_mode_refused(basic_project: Path):
+    """Reconciliation must go through the exact same subscription-safety
+    preflight as analyze() -- an API-key-mode Codex is refused for
+    reconciliation too, not just first-pass analysis.
+    """
+    recorder = _CodexRunner(
+        doctor_result=_doctor_completed(auth_mode="apikey", stored_api_key="true"),
+        exec_result=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
+    )
+    analyzer, recorder = _make_analyzer(runner=recorder)
+    snapshot = build_project_snapshot(basic_project)
+    response = analyzer.reconcile(_reconciliation_request(snapshot))
+
+    assert response.status == ProviderStatus.AUTH_REQUIRED
+    assert len(recorder.calls) == 1  # exec never called
+
+
+def test_reconcile_chatgpt_auth_alone_is_not_proof_of_included_usage(basic_project: Path):
+    """The billing-source gate (strict `allow_paid_fallback=False` default)
+    applies identically to reconciliation: a fully "safe" doctor report
+    still cannot confirm the next request draws on included allowance, so
+    reconciliation must be refused exactly like analyze() is.
+    """
+    recorder = _CodexRunner(doctor_result=_doctor_completed())
+    analyzer, recorder = _make_analyzer(runner=recorder, allow_paid_fallback=False)
+    snapshot = build_project_snapshot(basic_project)
+    response = analyzer.reconcile(_reconciliation_request(snapshot))
+
+    assert response.status == ProviderStatus.BILLING_UNCERTAIN
+    assert "included" in response.message.lower()
+
+
+def test_reconcile_strict_mode_never_calls_exec_when_billing_uncertain(basic_project: Path):
+    recorder = _CodexRunner(doctor_result=_doctor_completed())
+    analyzer, recorder = _make_analyzer(runner=recorder, allow_paid_fallback=False)
+    snapshot = build_project_snapshot(basic_project)
+    analyzer.reconcile(_reconciliation_request(snapshot))
+
+    assert len(recorder.calls) == 1
+    assert recorder.calls[0]["command"][1] == "doctor"
+    with pytest.raises(StopIteration):
+        recorder.exec_call
+
+
+def test_reconcile_allow_paid_fallback_true_bypasses_billing_gate(basic_project: Path):
+    revised = _valid_inner_analysis(
+        purpose="A temperature conversion library.",
+        project_type="library",
+        run_commands=[],
+        test_commands=["pytest"],
+        questions=[],
+    )
+    analyzer, recorder = _make_analyzer(runner=_success_runner(revised), allow_paid_fallback=True)
+    snapshot = build_project_snapshot(basic_project)
+    response = analyzer.reconcile(_reconciliation_request(snapshot))
+
+    assert response.status == ProviderStatus.SUCCESS
+    assert len(recorder.calls) == 2
+    assert response.analysis is not None
+    assert response.analysis.project_type == "library"
+    assert response.analysis.run_commands == ()
+    assert response.analysis.test_commands == ("pytest",)
+
+
+def test_reconcile_billing_uncertain_does_not_strip_parent_environment(basic_project: Path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-should-survive-in-parent")
+    import os
+
+    before = dict(os.environ)
+    recorder = _CodexRunner(doctor_result=_doctor_completed())
+    analyzer, recorder = _make_analyzer(runner=recorder, allow_paid_fallback=False)
+    snapshot = build_project_snapshot(basic_project)
+    response = analyzer.reconcile(_reconciliation_request(snapshot))
+
+    assert response.status == ProviderStatus.BILLING_UNCERTAIN
+    assert dict(os.environ) == before
+
+
+def test_reconcile_subscription_safety_check_skipped_when_not_subscription_only(basic_project: Path):
+    exec_result = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+    recorder = _CodexRunner(exec_result=exec_result, final_message=json.dumps(_valid_inner_analysis()))
+    analyzer, recorder = _make_analyzer(runner=recorder, subscription_only=False)
+    snapshot = build_project_snapshot(basic_project)
+    response = analyzer.reconcile(_reconciliation_request(snapshot))
+
+    assert response.status == ProviderStatus.SUCCESS
+    assert len(recorder.calls) == 1
+    assert recorder.calls[0]["command"][1] == "exec"
+
+
+def test_reconcile_invalid_final_message_json_gives_invalid_response(basic_project: Path):
+    recorder = _CodexRunner(
+        exec_result=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
+        final_message="not valid json { {",
+    )
+    analyzer, recorder = _make_analyzer(runner=recorder)
+    snapshot = build_project_snapshot(basic_project)
+    response = analyzer.reconcile(_reconciliation_request(snapshot))
+    assert response.status == ProviderStatus.INVALID_RESPONSE
+
+
+def test_reconcile_prompt_sent_via_stdin_not_argv(basic_project: Path):
+    analyzer, recorder = _make_analyzer(runner=_success_runner())
+    snapshot = build_project_snapshot(basic_project)
+    analyzer.reconcile(_reconciliation_request(snapshot))
+
+    exec_call = recorder.exec_call
+    stdin_payload = str(exec_call.get("input", ""))
+    assert "It is only meant to be imported and tested" in stdin_payload
+    for arg in exec_call["command"]:
+        assert "It is only meant to be imported and tested" not in str(arg)

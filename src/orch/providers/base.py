@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from orch.project_analysis import ProjectAnalysis
+from orch.project_profile import HumanAnswer
 from orch.project_snapshot import ProjectSnapshot
 
 
@@ -70,6 +71,28 @@ class AnalysisRequest:
 
 
 @dataclass(frozen=True)
+class ReconciliationRequest:
+    """Input to a provider's second-pass reconciliation of human answers.
+
+    Produced after a successful initial analysis and a completed human
+    question round (see `orch.interactive_init`). Mirrors `AnalysisRequest`'s
+    snapshot-only project-content boundary: `snapshot` is the only
+    project-derived input a provider may use here either -- reconciliation
+    must never re-read the target project independently. `original_analysis`
+    is the AI's first-pass structured analysis; `human_answers` are the
+    structured, human-provided factual clarifications gathered from the
+    questionnaire. Both are Orch-controlled/human-provided structured data,
+    not untrusted project content -- see `orch.providers.prompt` for how the
+    reconciliation prompt keeps that boundary explicit anyway.
+    """
+
+    original_analysis: ProjectAnalysis
+    human_answers: tuple[HumanAnswer, ...]
+    snapshot: ProjectSnapshot
+    timeout_seconds: float = 120.0
+
+
+@dataclass(frozen=True)
 class AnalysisResponse:
     """The outcome of a provider analysis attempt.
 
@@ -114,3 +137,16 @@ class ProjectAnalyzer(ABC):
     @abstractmethod
     def analyze(self, request: AnalysisRequest) -> AnalysisResponse:
         """Run a single analysis attempt against `request.snapshot`."""
+
+    @abstractmethod
+    def reconcile(self, request: ReconciliationRequest) -> AnalysisResponse:
+        """Run a single reconciliation attempt, revising the original analysis.
+
+        Implementations must incorporate `request.human_answers` as
+        authoritative project facts (never as permission grants -- see
+        `orch.providers.prompt.build_reconciliation_prompt`) and return an
+        `AnalysisResponse` using the same `ProjectAnalysis` schema `analyze`
+        uses. Like `analyze`, this must never execute anything in the target
+        project and must only use `request.snapshot` -- never read the
+        target project from disk independently.
+        """

@@ -56,3 +56,12 @@ class InvalidAnalysisResponseError(ProviderError):
 
 class ConfigError(OrchError):
     """Orch's runtime configuration (config/global.yaml or an injected override) is invalid."""
+
+
+class ProjectProfileWriteError(OrchError):
+    """Writing a finalized project profile's `.orch/` directory failed.
+
+    Raised only for the write phase itself (see `orch.project_finalize`).
+    When this is raised, no `.orch/` directory was left behind and the
+    project was not registered.
+    """

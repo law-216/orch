@@ -177,8 +177,9 @@ from orch.providers.base import (
     ProjectAnalyzer,
     ProviderAvailability,
     ProviderStatus,
+    ReconciliationRequest,
 )
-from orch.providers.prompt import build_analysis_prompt
+from orch.providers.prompt import build_analysis_prompt, build_reconciliation_prompt
 
 DEFAULT_EXECUTABLE_NAME = "codex"
 DEFAULT_TIMEOUT_SECONDS = 120.0
@@ -428,7 +429,10 @@ class CodexAnalyzer(ProjectAnalyzer):
 
     Subprocess execution is injectable via `runner` and executable
     resolution via `which`, so tests never need a real Codex installation
-    or a real subprocess call.
+    or a real subprocess call. `reconcile` (see `ProjectAnalyzer`) shares
+    `analyze`'s entire transport, including the subscription/billing
+    safety preflight (`_run_doctor_check`) -- reconciliation is never
+    permitted to skip or weaken those checks.
     """
 
     name = "codex"
@@ -516,6 +520,45 @@ class CodexAnalyzer(ProjectAnalyzer):
                 diagnostic=str(exc),
             )
 
+        return self._run_prompt(prompt, scratch_prefix="orch-codex-analysis-")
+
+    def reconcile(self, request: ReconciliationRequest) -> AnalysisResponse:
+        availability = self.check_availability()
+        if not availability.available:
+            return AnalysisResponse(
+                status=ProviderStatus.UNAVAILABLE,
+                provider_name=self.name,
+                message=(
+                    f"Codex provider is unavailable: {availability.reason or 'not installed.'}"
+                ),
+            )
+
+        try:
+            prompt = build_reconciliation_prompt(
+                request.original_analysis,
+                request.human_answers,
+                request.snapshot,
+                max_snapshot_bytes=self.max_snapshot_bytes,
+            )
+        except SnapshotTooLargeForAnalysisError as exc:
+            return AnalysisResponse(
+                status=ProviderStatus.FAILED,
+                provider_name=self.name,
+                message="Project snapshot is too large to send for AI reconciliation.",
+                diagnostic=str(exc),
+            )
+
+        return self._run_prompt(prompt, scratch_prefix="orch-codex-reconciliation-")
+
+    def _run_prompt(self, prompt: str, *, scratch_prefix: str) -> AnalysisResponse:
+        """Shared transport for both `analyze` and `reconcile`: run the
+        subscription-safety preflight (in subscription-only mode), then the
+        `codex exec` call, in a disposable scratch directory. Only the
+        prompt content and scratch-directory prefix differ between the two
+        callers -- both keep every safeguard in `_run_doctor_check` (auth
+        mode, stored-API-key, model-provider, and billing-source checks),
+        exactly as `analyze` always has.
+        """
         executable = self._resolve_executable()
         assert executable is not None  # already checked by check_availability() above
         child_env = build_child_environment(
@@ -524,7 +567,7 @@ class CodexAnalyzer(ProjectAnalyzer):
 
         # Codex is launched in a disposable scratch directory, never the
         # target project root -- see module docstring "ISOLATION".
-        scratch_dir = tempfile.mkdtemp(prefix="orch-codex-analysis-")
+        scratch_dir = tempfile.mkdtemp(prefix=scratch_prefix)
         try:
             if self.subscription_only:
                 safety_response = self._run_doctor_check(executable, scratch_dir, child_env)

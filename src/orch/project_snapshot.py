@@ -168,6 +168,8 @@ class FileCategory(str, Enum):
     DOCUMENTATION = "documentation"
     AI_INSTRUCTIONS = "ai_instructions"
     BUILD_CONFIG = "build_config"
+    SOURCE = "source"
+    TEST = "test"
 
 
 @dataclass(frozen=True)
@@ -461,6 +463,35 @@ def _classify_dirs(dirs: list[str]) -> tuple[list[str], list[str]]:
     return source, test
 
 
+def _is_under_dir(relpath: str, dir_rel: str) -> bool:
+    return relpath == dir_rel or relpath.startswith(f"{dir_rel}/")
+
+
+def _select_dir_files(
+    dir_paths: list[str],
+    files: list[_FileTuple],
+) -> list[_FileTuple]:
+    """Select every discovered file that lives under any of `dir_paths`.
+
+    Selection is generic and extension-agnostic: it relies on directory
+    identification (already language/framework agnostic) rather than a
+    per-language filename whitelist. Binary/secret/junk filtering already
+    happened during the scan; further filtering (binary-by-content,
+    size, budget) happens uniformly in `_capture_content`. Results are
+    ordered shallowest-first, then alphabetically, so files closer to a
+    source/test directory's root -- typically the most representative,
+    e.g. likely entry points -- are preferred when a large project's
+    candidates exceed the capture budget.
+    """
+    if not dir_paths:
+        return []
+    selected = [
+        item for item in files if any(_is_under_dir(item[0], d) for d in dir_paths)
+    ]
+    selected.sort(key=lambda item: (item[0].count("/"), item[0]))
+    return selected
+
+
 # ---------------------------------------------------------------------------
 # Content capture
 # ---------------------------------------------------------------------------
@@ -519,7 +550,18 @@ def _build_candidates(
     doc_files: list[_FileTuple],
     ai_files: list[_FileTuple],
     build_files: list[_FileTuple],
+    source_files: list[_FileTuple],
+    test_files: list[_FileTuple],
 ) -> list[tuple[str, Path, int, FileCategory]]:
+    """Assemble content-capture candidates in priority order.
+
+    Order matters: `_capture_content` walks candidates in this order and
+    stops admitting new files once a budget (count or total bytes) is
+    exhausted, so higher-signal categories are listed first. Within
+    source/test files, `_select_dir_files` has already ordered
+    shallowest-first so representative/entry-point-like files are
+    preferred over deeply-nested ones when a large project doesn't fit.
+    """
     candidates: list[tuple[str, Path, int, FileCategory]] = []
     for relpath, abspath, size in doc_files:
         candidates.append((relpath, abspath, size, FileCategory.DOCUMENTATION))
@@ -527,6 +569,10 @@ def _build_candidates(
         candidates.append((relpath, abspath, size, FileCategory.AI_INSTRUCTIONS))
     for relpath, abspath, size in build_files:
         candidates.append((relpath, abspath, size, FileCategory.BUILD_CONFIG))
+    for relpath, abspath, size in source_files:
+        candidates.append((relpath, abspath, size, FileCategory.SOURCE))
+    for relpath, abspath, size in test_files:
+        candidates.append((relpath, abspath, size, FileCategory.TEST))
     return candidates
 
 
@@ -630,7 +676,13 @@ def build_project_snapshot(
     doc_files, ai_files, build_files = _classify_files(state.files)
     source_dirs, test_dirs = _classify_dirs(state.dirs)
 
-    candidates = _build_candidates(doc_files, ai_files, build_files)
+    test_files = _select_dir_files(test_dirs, state.files)
+    test_file_paths = {relpath for relpath, _, _ in test_files}
+    source_files = [
+        item for item in _select_dir_files(source_dirs, state.files) if item[0] not in test_file_paths
+    ]
+
+    candidates = _build_candidates(doc_files, ai_files, build_files, source_files, test_files)
     captured_files, skipped_files, total_bytes, content_truncated = _capture_content(candidates, limits)
 
     git_info = _collect_git_info(root)

@@ -1,14 +1,19 @@
 """Generic, provider-agnostic analyzer selection/failover.
 
-`AnalyzerRouter` runs a project-analysis `AnalysisRequest` through an
+`AnalyzerRouter` runs a project-analysis `AnalysisRequest` (via `run`) or a
+second-pass `ReconciliationRequest` (via `run_reconciliation`) through an
 ordered list of `ProjectAnalyzer`s (primary first, then fallbacks),
 applying a small, generic `RetryPolicy` to each provider before moving on
-to the next. It knows nothing about Claude, Codex, or any other specific
-provider name, or about any project type -- it only reasons about the
-generic `ProviderStatus` values each provider returns. Which analyzer
-instances make up the chain, and in what order, is decided by callers
-(typically built from `orch.config.load_config` + `orch.providers.PROVIDERS`
--- see `orch.project_init`), not by this module.
+to the next. Both entry points share one internal chain-walking
+implementation (`_run_chain`) -- reconciliation gets the exact same
+selection/failover policy as first-pass analysis, not a second,
+independently maintained copy of it. This module knows nothing about
+Claude, Codex, or any other specific provider name, or about any project
+type -- it only reasons about the generic `ProviderStatus` values each
+provider returns. Which analyzer instances make up the chain, and in what
+order, is decided by callers (typically built from
+`orch.config.load_config` + `orch.providers.PROVIDERS` -- see
+`orch.project_init`), not by this module.
 
 Orch's current policy (see `config/global.yaml` and this phase's design
 notes), expressed generically here rather than hard-coded:
@@ -30,9 +35,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from collections.abc import Callable
+
 from orch.pending_analysis import PendingAnalysis
 from orch.project_analysis import ProjectAnalysis
-from orch.providers.base import AnalysisRequest, ProjectAnalyzer, ProviderStatus
+from orch.providers.base import (
+    AnalysisRequest,
+    AnalysisResponse,
+    ProjectAnalyzer,
+    ProviderStatus,
+    ReconciliationRequest,
+)
 
 DEFAULT_RETRYABLE_STATUSES: frozenset[ProviderStatus] = frozenset({ProviderStatus.INVALID_RESPONSE})
 
@@ -99,10 +112,44 @@ class AnalyzerRouter:
         self._on_usage_limit_policy = on_usage_limit_policy
 
     def run(self, request: AnalysisRequest) -> RoutedAnalysisResult:
+        """Run a first-pass `AnalysisRequest` through the configured chain."""
+        return self._run_chain(
+            project_root=request.snapshot.project_root,
+            project_name=request.snapshot.project_name,
+            attempt=lambda analyzer: analyzer.analyze(request),
+            failure_message="All configured analyzers failed to produce a project analysis.",
+        )
+
+    def run_reconciliation(self, request: ReconciliationRequest) -> RoutedAnalysisResult:
+        """Run a `ReconciliationRequest` through the same chain/retry/fallback logic.
+
+        Generic reuse of `run`'s selection/failover policy for the second,
+        reconciliation pass -- this module still knows nothing about
+        Claude, Codex, or any specific provider; only `analyzer.reconcile`
+        is called instead of `analyzer.analyze`. Callers must never fall
+        back to `request.original_analysis` when this returns
+        `success=False` -- a failed reconciliation must block finalization,
+        not silently reuse the stale, unreconciled analysis.
+        """
+        return self._run_chain(
+            project_root=request.snapshot.project_root,
+            project_name=request.snapshot.project_name,
+            attempt=lambda analyzer: analyzer.reconcile(request),
+            failure_message="All configured analyzers failed to reconcile human answers.",
+        )
+
+    def _run_chain(
+        self,
+        *,
+        project_root: str,
+        project_name: str,
+        attempt: Callable[[ProjectAnalyzer], AnalysisResponse],
+        failure_message: str,
+    ) -> RoutedAnalysisResult:
         attempts: list[ProviderAttempt] = []
 
         for analyzer in self._analyzers:
-            response = analyzer.analyze(request)
+            response = attempt(analyzer)
             attempts.append(self._record(analyzer.name, 1, response))
             if response.is_success:
                 return RoutedAnalysisResult(
@@ -120,7 +167,7 @@ class AnalyzerRouter:
                 and retries_used < self._retry_policy.max_retries_per_provider
             ):
                 retries_used += 1
-                response = analyzer.analyze(request)
+                response = attempt(analyzer)
                 attempts.append(self._record(analyzer.name, 1 + retries_used, response))
                 if response.is_success:
                     return RoutedAnalysisResult(
@@ -135,8 +182,8 @@ class AnalyzerRouter:
             # to the next analyzer in the chain, if any.
 
         pending = PendingAnalysis.from_attempts(
-            project_root=request.snapshot.project_root,
-            project_name=request.snapshot.project_name,
+            project_root=project_root,
+            project_name=project_name,
             attempts=attempts,
             on_usage_limit_policy=self._on_usage_limit_policy,
         )
@@ -146,7 +193,7 @@ class AnalyzerRouter:
             analysis=None,
             attempts=tuple(attempts),
             pending=pending,
-            message="All configured analyzers failed to produce a project analysis.",
+            message=failure_message,
         )
 
     @staticmethod

@@ -51,8 +51,9 @@ from orch.providers.base import (
     ProjectAnalyzer,
     ProviderAvailability,
     ProviderStatus,
+    ReconciliationRequest,
 )
-from orch.providers.prompt import build_analysis_prompt
+from orch.providers.prompt import build_analysis_prompt, build_reconciliation_prompt
 
 DEFAULT_EXECUTABLE_NAME = "claude"
 DEFAULT_TIMEOUT_SECONDS = 120.0
@@ -242,6 +243,42 @@ class ClaudeCodeAnalyzer(ProjectAnalyzer):
                 diagnostic=str(exc),
             )
 
+        return self._run_prompt(prompt, scratch_prefix="orch-claude-analysis-")
+
+    def reconcile(self, request: ReconciliationRequest) -> AnalysisResponse:
+        availability = self.check_availability()
+        if not availability.available:
+            return AnalysisResponse(
+                status=ProviderStatus.UNAVAILABLE,
+                provider_name=self.name,
+                message=(
+                    "Claude Code provider is unavailable: "
+                    f"{availability.reason or 'not installed.'}"
+                ),
+            )
+
+        try:
+            prompt = build_reconciliation_prompt(
+                request.original_analysis,
+                request.human_answers,
+                request.snapshot,
+                max_snapshot_bytes=self.max_snapshot_bytes,
+            )
+        except SnapshotTooLargeForAnalysisError as exc:
+            return AnalysisResponse(
+                status=ProviderStatus.FAILED,
+                provider_name=self.name,
+                message="Project snapshot is too large to send for AI reconciliation.",
+                diagnostic=str(exc),
+            )
+
+        return self._run_prompt(prompt, scratch_prefix="orch-claude-reconciliation-")
+
+    def _run_prompt(self, prompt: str, *, scratch_prefix: str) -> AnalysisResponse:
+        """Shared transport for both `analyze` and `reconcile`: build the
+        command, run it in a disposable scratch directory, and interpret the
+        result. Only the prompt content differs between the two callers.
+        """
         executable = self._resolve_executable()
         assert executable is not None  # already checked by check_availability() above
         command = self._build_command(prompt, executable)
@@ -252,7 +289,7 @@ class ClaudeCodeAnalyzer(ProjectAnalyzer):
         # Claude is launched in a disposable scratch directory, never the
         # target project root, and the target path is never passed via
         # --add-dir -- see module docstring "Isolation for this analysis mode".
-        scratch_dir = tempfile.mkdtemp(prefix="orch-claude-analysis-")
+        scratch_dir = tempfile.mkdtemp(prefix=scratch_prefix)
         try:
             outcome = self._run_subprocess(command, scratch_dir, child_env)
         finally:
