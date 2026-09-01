@@ -169,8 +169,10 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from orch.billing import BillingCategory
+from orch.change_set import ChangeSet
 from orch.errors import (
     InvalidAnalysisResponseError,
+    InvalidChangeSetError,
     InvalidPlanResponseError,
     SnapshotTooLargeForAnalysisError,
 )
@@ -186,7 +188,13 @@ from orch.providers.base import (
     ProviderStatus,
     ReconciliationRequest,
 )
-from orch.providers.prompt import build_analysis_prompt, build_planning_prompt, build_reconciliation_prompt
+from orch.providers.change_generation import ChangeGenerationRequest, ChangeGenerationResponse
+from orch.providers.prompt import (
+    build_analysis_prompt,
+    build_change_generation_prompt,
+    build_planning_prompt,
+    build_reconciliation_prompt,
+)
 
 DEFAULT_EXECUTABLE_NAME = "codex"
 DEFAULT_TIMEOUT_SECONDS = 120.0
@@ -625,6 +633,148 @@ class CodexAnalyzer(ProjectAnalyzer):
             return self._interpret_exec_plan_result(outcome, output_last_message_path, goal=request.goal)
         finally:
             shutil.rmtree(scratch_dir, ignore_errors=True)
+
+    def generate_change_set(self, request: ChangeGenerationRequest) -> ChangeGenerationResponse:
+        """Single, strictly-scoped change-generation attempt for ONE mutating
+        `PlanStep` (see `orch.providers.change_generation`). Shares `plan()`'s
+        entire transport, including the subscription/billing safety
+        preflight (`_run_doctor_check`) -- change generation is never
+        permitted to skip or weaken those checks.
+        """
+        availability = self.check_availability()
+        if not availability.available:
+            return ChangeGenerationResponse(
+                status=ProviderStatus.UNAVAILABLE,
+                provider_name=self.name,
+                message=(
+                    f"Codex provider is unavailable: {availability.reason or 'not installed.'}"
+                ),
+            )
+
+        prompt = build_change_generation_prompt(request)
+        executable = self._resolve_executable()
+        assert executable is not None  # already checked by check_availability() above
+        child_env = build_child_environment(
+            subscription_only=self.subscription_only, base_env=self._env_provider()
+        )
+
+        scratch_dir = tempfile.mkdtemp(prefix="orch-codex-changegen-")
+        try:
+            if self.subscription_only:
+                safety_response = self._run_doctor_check(executable, scratch_dir, child_env)
+                if safety_response is not None:
+                    return ChangeGenerationResponse(
+                        status=safety_response.status,
+                        provider_name=safety_response.provider_name,
+                        session_id=safety_response.session_id,
+                        message=safety_response.message,
+                        diagnostic=safety_response.diagnostic,
+                    )
+
+            output_last_message_path = str(Path(scratch_dir) / "orch-codex-output.txt")
+            command = self._build_exec_command(executable, output_last_message_path)
+            outcome = self._run_exec_subprocess(command, scratch_dir, child_env, prompt)
+            if isinstance(outcome, AnalysisResponse):
+                return ChangeGenerationResponse(
+                    status=outcome.status,
+                    provider_name=outcome.provider_name,
+                    session_id=outcome.session_id,
+                    message=outcome.message,
+                    diagnostic=outcome.diagnostic,
+                )
+            return self._interpret_exec_change_generation_result(outcome, output_last_message_path)
+        finally:
+            shutil.rmtree(scratch_dir, ignore_errors=True)
+
+    def _interpret_exec_change_generation_result(
+        self, result: subprocess.CompletedProcess[str], output_last_message_path: str
+    ) -> ChangeGenerationResponse:
+        """Mirrors `_interpret_exec_plan_result` exactly, but parses a
+        `ChangeSet` instead of a `ProjectPlan`.
+        """
+        combined = f"{result.stdout}\n{result.stderr}"
+
+        if result.returncode != 0:
+            if _looks_like_usage_limit(combined):
+                return ChangeGenerationResponse(
+                    status=ProviderStatus.USAGE_LIMITED,
+                    provider_name=self.name,
+                    message="Codex appears to be usage-limited right now.",
+                    diagnostic=combined[:2000],
+                )
+            if _looks_like_auth_required(combined):
+                return ChangeGenerationResponse(
+                    status=ProviderStatus.AUTH_REQUIRED,
+                    provider_name=self.name,
+                    message="Codex requires authentication (try `codex login`).",
+                    diagnostic=combined[:2000],
+                )
+            return ChangeGenerationResponse(
+                status=ProviderStatus.FAILED,
+                provider_name=self.name,
+                message="Codex exited with an error during change generation.",
+                diagnostic=combined[:2000],
+            )
+
+        session_id = _extract_session_id_from_jsonl(result.stdout)
+
+        output_path = Path(output_last_message_path)
+        if not output_path.exists():
+            return ChangeGenerationResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                session_id=session_id,
+                message="Codex did not produce a final output message.",
+                diagnostic=combined[:2000],
+            )
+
+        try:
+            raw_message = output_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return ChangeGenerationResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                session_id=session_id,
+                message=f"Codex's output message file could not be read: {exc}",
+            )
+
+        if not raw_message.strip():
+            return ChangeGenerationResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                session_id=session_id,
+                message="Codex's final output message was empty.",
+            )
+
+        inner_text = _strip_markdown_fence(raw_message)
+        try:
+            inner = json.loads(inner_text)
+        except json.JSONDecodeError:
+            return ChangeGenerationResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                session_id=session_id,
+                message="Codex's change-set result was not valid JSON.",
+                diagnostic=raw_message[:2000],
+            )
+
+        try:
+            change_set = ChangeSet.from_dict(inner)
+        except InvalidChangeSetError as exc:
+            return ChangeGenerationResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                session_id=session_id,
+                message=f"Codex's change-set response had missing or invalid fields: {exc}",
+            )
+
+        return ChangeGenerationResponse(
+            status=ProviderStatus.SUCCESS,
+            provider_name=self.name,
+            change_set=change_set,
+            session_id=session_id,
+            message="Change set generated.",
+        )
 
     def _run_prompt(self, prompt: str, *, scratch_prefix: str) -> AnalysisResponse:
         """Shared transport for both `analyze` and `reconcile`: run the

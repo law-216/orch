@@ -231,17 +231,15 @@ from inside this checkout, for example), the read-only local snapshot and
 AI analysis still run -- useful for testing the analyzer against Orch's own
 code -- but `orch init` stops there: it never asks initialization
 questions, never creates `.orch/`, and never registers Orch as a managed
-project. Future autonomous *execution* commands (e.g. `orch start` — not
-implemented yet) must likewise refuse by default when the target project
-is Orch's own running source checkout. `src/orch/self_repository.py`
-provides the reusable `is_orch_source_repository()` check both `orch init`
-and those future commands rely on: it identifies Orch's own source tree by
-confirming a nearby `pyproject.toml` genuinely describes the code currently
-running (never by hard-coding a username or an absolute developer-machine
-path), and returns `False` rather than guessing when that can't be
-confidently determined. An explicit opt-in flag for intentional
-self-hosting is future work, to be added alongside the autonomous
-execution command it protects.
+project. `orch start` (see "Execution foundation" below) likewise refuses
+by default when the target project is Orch's own running source checkout.
+`src/orch/self_repository.py` provides the reusable
+`is_orch_source_repository()` check both `orch init` and `orch start` rely
+on: it identifies Orch's own source tree by confirming a nearby
+`pyproject.toml` genuinely describes the code currently running (never by
+hard-coding a username or an absolute developer-machine path), and returns
+`False` rather than guessing when that can't be confidently determined. An
+explicit opt-in flag for intentional self-hosting is future work.
 
 ## The `.orch/` project profile
 
@@ -344,20 +342,19 @@ automatic classification.
 
 A successful plan is saved to
 `.orch/state/plans/<plan-id>.json` (already gitignored, like everything
-under `.orch/state/`) with enough metadata for a future execution engine:
-the goal, timestamp, provider used, the structured plan, Orch's permission
+under `.orch/state/`) with enough metadata for execution: the goal,
+timestamp, provider used, the structured plan, Orch's permission
 classifications, and a deterministic content fingerprint of the snapshot
-it was built from (`src/orch/snapshot_fingerprint.py`) -- the foundation
-for a future `orch start` to detect that a project has changed since it
-was planned, before ever acting on a saved plan (`orch start` itself is
-not implemented yet). If every configured provider fails, no plan is
-saved, and Orch says so plainly.
+it was built from (`src/orch/snapshot_fingerprint.py`) -- what `orch
+start` (see below) compares against a fresh fingerprint to detect that a
+project has changed since it was planned, before ever acting on a saved
+plan. If every configured provider fails, no plan is saved, and Orch says
+so plainly.
 
-### Execution foundation (internal, not user-facing yet)
+### Execution foundation
 
-Beneath `orch plan`, Orch now also has the read-only contracts, state
-model, and eligibility checks a future `orch start` will build on --
-still with no executor and no command in this milestone: strict
+Beneath `orch start` (below), Orch has the read-only contracts, state
+model, and eligibility checks its first executor is built on: strict
 `.orch/state/plans/` loading and discovery, version-aware across both
 schema v1 and v2 (`src/orch/plan_loader.py`); `ExecutionPreflight`
 (`src/orch/execution_preflight.py`), which compares a saved plan's
@@ -371,9 +368,14 @@ re-planning under v2 is the only way to clear it), while a v2 plan's
 command-bearing steps are already structurally guaranteed safe by strict
 parsing -- the one thing preflight still has to check for v2 is whether
 each `command_spec.cwd` actually resolves inside the current project root
-(catching a symlink/junction escape a syntax-only check can't see).
-Every blocker is exposed as a structured `PreflightBlockerCode` (e.g.
-`REPLAN_REQUIRED_COMMAND_SCHEMA`, `COMMAND_CWD_ESCAPES_PROJECT`) alongside
+(catching a symlink/junction escape a syntax-only check can't see); and
+fails closed if the plan has any unresolved `questions` left over from
+planning -- Orch never decides those on the human's behalf, so the only
+way to clear this blocker is to answer them and re-plan (this is separate
+from, and does not apply to, the plan's own free-text `assumptions`/
+`uncertainties`, which never block execution). Every blocker is exposed as
+a structured `PreflightBlockerCode` (e.g. `REPLAN_REQUIRED_COMMAND_SCHEMA`,
+`COMMAND_CWD_ESCAPES_PROJECT`, `UNRESOLVED_PLAN_QUESTIONS`) alongside
 friendly text, so a future GUI never has to parse English to know what to
 show. A `RunRecord`/`RunStepState` state machine with centralized
 valid-transition tables (`src/orch/run_model.py`), only ever built from an
@@ -384,25 +386,83 @@ derived, tokenized, or reinterpreted) and persisted under
 structured `ApprovalRequest` model for a future human-in-the-loop GUI
 (`src/orch/approval_model.py`); and a `ChangeSet`/`FileChange` contract
 and deterministic validator (`src/orch/change_set.py`,
-`src/orch/change_set_validator.py`) for a future constrained
-change-generation capability. None of this is wired up to the CLI, and no
-command, test, build, or file write happens because of any of it -- see
-"Not yet implemented" below.
+`src/orch/change_set_validator.py`) that every mutation `orch start`
+applies must pass first.
+
+### `orch start` -- Orch's first controlled executor
+
+```
+orch start PLAN_ID
+orch start PATH PLAN_ID
+```
+
+Executes a previously-saved plan (see `orch plan` above) -- the first
+Orch command that can actually change a project or run a command
+(`src/orch/executor.py`). It is deliberately narrow:
+
+- **Schema**: only a `ProjectPlan` schema v2 plan can start; a v1 plan is
+  always refused (re-plan it first).
+- **Unresolved questions block execution**: a plan with any outstanding
+  `questions` from planning is refused before anything runs -- Orch never
+  answers them on the human's behalf; answer them and re-plan first.
+- **Supported actions only**: `read_file`, `create_file`, `edit_file`,
+  `delete_file`, `run_tests`, `run_build`, `run_linter`. A plan containing
+  `run_command`, `install_dependency`, or any other action type (git
+  operations, deployment, financial actions, etc.) is refused before any
+  mutation -- never silently skipped or reinterpreted as a shell command.
+  These are deliberately deferred to a later milestone.
+- **No interactive approval yet**: if any step currently resolves to
+  `HUMAN_APPROVAL_REQUIRED` under Orch's permission policy, `orch start`
+  refuses outright (`APPROVAL_FLOW_NOT_IMPLEMENTED`) rather than
+  auto-approving it or asking once and proceeding anyway.
+- **Self-modification blocked**: `orch start` refuses to execute against
+  Orch's own source repository, exactly like `orch init`'s equivalent
+  safeguard.
+- **The AI never writes a file or runs a command.** For a mutating step,
+  Claude (then Codex as fallback, same subscription-only/billing-safety
+  policy as `orch plan`) is asked for a strictly-scoped `ChangeSet` --
+  bounded, read-only file context in, a `ChangeSet` JSON object out, no
+  filesystem/command tool access (`src/orch/providers/change_generation.py`).
+  Orch validates it (`orch.change_set_validator`) before writing anything,
+  backs up every affected file's exact original bytes under
+  `.orch/state/run-artifacts/<run_id>/backups/`, and only then applies it
+  atomically (`src/orch/file_application.py`). A command step's
+  `CommandSpec` was already produced and validated at planning time --
+  `orch start` executes it directly and exclusively via `subprocess`,
+  always `shell=False`, argv as a literal list, never a shell string
+  (`src/orch/command_execution.py`).
+- **Rollback on failure/cancellation**: if a later step fails (validation,
+  a failed apply, a non-zero/timed-out command) or the run is
+  cancelled (Ctrl-C), every file Orch itself changed during that run is
+  restored to its exact original bytes, in reverse order, before `orch
+  start` returns. Rollback only ever undoes Orch's own successful
+  mutations -- it never overwrites a file an external process changed
+  concurrently, and it cannot undo an arbitrary side effect of a command
+  a test/build step itself ran.
+- **Time-of-check/time-of-use safety**: the project's fingerprint is
+  re-checked immediately before every mutating or command step (not just
+  once at the start) against an "expected" fingerprint that Orch's own
+  successful edits advance -- an external change between two steps stops
+  the run before the next step touches anything.
+- **Subprocesses are not sandboxed.** `shell=False` and a revalidated,
+  in-project working directory prevent shell-injection and cwd-escape --
+  they do not confine what the launched process itself can do with the
+  current user's OS permissions. This milestone is for projects a human
+  has chosen to run on their own machine, not an isolation boundary.
 
 ## Not yet implemented
 
-`orch init` completes project onboarding and `orch plan` (see above)
-creates read-only task plans, but Orch does not yet autonomously act on a
-registered project. In particular, none of the following exist yet:
-`orch start`, an autonomous project-manager loop, coding workers, a shell
-execution engine for autonomous work, persistent Claude/Codex coding
-sessions, automatic test/build execution on managed projects, Git
+`orch init` completes project onboarding, `orch plan` creates read-only
+task plans, and `orch start` executes a narrow, automatic-only subset of
+one (see above) -- but Orch does not yet autonomously manage a project
+end to end. In particular, none of the following exist yet: interactive
+human-approval/resume for a plan containing an approval-required step,
+`run_command`/`install_dependency` execution, an autonomous
+project-manager loop, coding workers, persistent Claude/Codex coding
+sessions, an autonomous repair/retry loop after a failed run, Git
 commit/push automation, `orch reinit`, a background provider scheduler, a
-web dashboard, VM management, deployment, or any financial or trading
-actions. Neither `orch init` nor `orch plan` ever executes a command
-proposed by an analysis or a plan -- every proposed command remains a
-proposal reviewed (and, for `orch init`, optionally edited) by a human,
-not something Orch has run.
+web dashboard, VM/container sandboxing for command execution, deployment,
+or any financial or trading actions.
 
 ## Requirements
 

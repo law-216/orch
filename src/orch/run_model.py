@@ -133,31 +133,84 @@ class RollbackStatus(str, Enum):
     FAILED = "failed"
 
 
+class FileApplicationStatus(str, Enum):
+    """Where one `FileChangeRecord` sits in `orch.file_application`'s
+    prepare-then-apply sequence -- independent of `RollbackStatus`, which
+    only becomes meaningful once a record reaches `APPLIED` and is later
+    undone.
+
+    `PREPARED`: backed up (exact original bytes saved, `pre_change_hash`
+    computed) but NOT YET written -- this is the durable state a
+    `RunRecord` is saved with BEFORE any project file is touched (see
+    `orch.executor`'s "DURABLE JOURNAL" and `orch.file_application`'s
+    module docstring). A record can remain `PREPARED` forever if a LATER
+    change in the same `ChangeSet` fails first (see `apply_prepared_change_set`)
+    -- its backup still exists on disk but was never needed.
+
+    `APPLIED`: the write/delete actually completed -- `after_hash` is set
+    (except for a `delete`, which has none).
+
+    `FAILED`: the final immediate-pre-write safety check (see
+    `orch.file_application`'s "FINAL FILE-WRITE RACE") or the write/delete
+    itself failed -- this file was NEVER mutated.
+    """
+
+    PREPARED = "prepared"
+    APPLIED = "applied"
+    FAILED = "failed"
+
+
 _FILE_CHANGE_RECORD_KEYS: frozenset[str] = frozenset(
-    {"relative_path", "operation", "pre_change_hash", "backup_location", "rollback_status"}
+    {
+        "relative_path",
+        "operation",
+        "existed_before",
+        "pre_change_hash",
+        "backup_location",
+        "after_hash",
+        "application_status",
+        "rollback_status",
+    }
 )
 
 
 @dataclass(frozen=True)
 class FileChangeRecord:
-    """A record of one file a future executor changed, for future rollback.
+    """A record of one file `orch.file_application` changed, for rollback.
 
-    Nothing in this milestone populates `pre_change_hash`/`backup_location`
-    with real data, or performs any rollback -- see module docstring.
+    `existed_before` distinguishes a file that already existed (an
+    `edit`/`delete`, with `pre_change_hash`/`backup_location` set from an
+    exact-byte backup) from one Orch itself created (a `create`, where
+    `pre_change_hash`/`backup_location` are `None` -- there is nothing to
+    back up, and rollback is simply removing the file). `after_hash` is
+    set once the change has actually been written to disk (`None` for a
+    `delete`, and `None` for any record still `PREPARED`/`FAILED` -- see
+    `FileApplicationStatus`). `application_status` and `rollback_status`
+    are deliberately separate fields: a record only ever becomes eligible
+    for a MEANINGFUL `rollback_status` once it reaches `APPLIED` --
+    rolling back a `PREPARED` (never written) or `FAILED` (never written)
+    record would be a no-op that could misleadingly look like recovery
+    action was taken.
     """
 
     relative_path: str
     operation: str
+    existed_before: bool = False
     pre_change_hash: str | None = None
     backup_location: str | None = None
+    after_hash: str | None = None
+    application_status: FileApplicationStatus = FileApplicationStatus.PREPARED
     rollback_status: RollbackStatus = RollbackStatus.NOT_APPLICABLE
 
     def to_dict(self) -> dict[str, object]:
         return {
             "relative_path": self.relative_path,
             "operation": self.operation,
+            "existed_before": self.existed_before,
             "pre_change_hash": self.pre_change_hash,
             "backup_location": self.backup_location,
+            "after_hash": self.after_hash,
+            "application_status": self.application_status.value,
             "rollback_status": self.rollback_status.value,
         }
 
@@ -174,21 +227,143 @@ class FileChangeRecord:
         operation = data.get("operation")
         if not isinstance(operation, str) or not operation:
             raise RunStateCorruptionError("File change record is missing a non-empty 'operation'.")
+        existed_before = data.get("existed_before", False)
+        if not isinstance(existed_before, bool):
+            raise RunStateCorruptionError("File change record field 'existed_before' must be a boolean.")
         pre_change_hash = data.get("pre_change_hash")
         if pre_change_hash is not None and not isinstance(pre_change_hash, str):
             raise RunStateCorruptionError("File change record field 'pre_change_hash' must be a string or null.")
         backup_location = data.get("backup_location")
         if backup_location is not None and not isinstance(backup_location, str):
             raise RunStateCorruptionError("File change record field 'backup_location' must be a string or null.")
+        after_hash = data.get("after_hash")
+        if after_hash is not None and not isinstance(after_hash, str):
+            raise RunStateCorruptionError("File change record field 'after_hash' must be a string or null.")
+        raw_application_status = data.get("application_status", FileApplicationStatus.PREPARED.value)
+        if raw_application_status not in {s.value for s in FileApplicationStatus}:
+            raise RunStateCorruptionError(
+                f"File change record has an unrecognized application_status {raw_application_status!r}."
+            )
         raw_rollback_status = data.get("rollback_status", RollbackStatus.NOT_APPLICABLE.value)
         if raw_rollback_status not in {s.value for s in RollbackStatus}:
             raise RunStateCorruptionError(f"File change record has an unrecognized rollback_status {raw_rollback_status!r}.")
         return FileChangeRecord(
             relative_path=relative_path,
             operation=operation,
+            existed_before=existed_before,
             pre_change_hash=pre_change_hash,
             backup_location=backup_location,
+            after_hash=after_hash,
+            application_status=FileApplicationStatus(raw_application_status),
             rollback_status=RollbackStatus(raw_rollback_status),
+        )
+
+
+_MAX_CAPTURED_COMMAND_OUTPUT_CHARS = 200_000
+
+_COMMAND_RESULT_KEYS: frozenset[str] = frozenset(
+    {
+        "argv",
+        "cwd",
+        "return_code",
+        "started_at",
+        "completed_at",
+        "stdout",
+        "stderr",
+        "timed_out",
+        "stdout_truncated",
+        "stderr_truncated",
+    }
+)
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    """The structured, bounded result of one `orch.command_execution.execute_command_spec`
+    call -- durable enough for a future GUI to show test/build output.
+
+    `stdout`/`stderr` are bounded to `_MAX_CAPTURED_COMMAND_OUTPUT_CHARS`;
+    `stdout_truncated`/`stderr_truncated` record when that bound was hit,
+    so a truncated capture is never mistaken for the process's complete
+    output. `return_code` is `None` exactly when `timed_out` is True (the
+    process was killed rather than exiting normally).
+    """
+
+    argv: tuple[str, ...]
+    cwd: str
+    return_code: int | None
+    started_at: str
+    completed_at: str
+    stdout: str = ""
+    stderr: str = ""
+    timed_out: bool = False
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "argv": list(self.argv),
+            "cwd": self.cwd,
+            "return_code": self.return_code,
+            "started_at": self.started_at,
+            "completed_at": self.completed_at,
+            "stdout": self.stdout,
+            "stderr": self.stderr,
+            "timed_out": self.timed_out,
+            "stdout_truncated": self.stdout_truncated,
+            "stderr_truncated": self.stderr_truncated,
+        }
+
+    @staticmethod
+    def from_dict(data: object) -> "CommandResult":
+        if not isinstance(data, dict):
+            raise RunStateCorruptionError(f"Malformed command result: {data!r}")
+        unexpected = sorted(set(data.keys()) - _COMMAND_RESULT_KEYS)
+        if unexpected:
+            raise RunStateCorruptionError(f"Unexpected field(s) in command result: {', '.join(unexpected)}.")
+
+        raw_argv = data.get("argv")
+        if not isinstance(raw_argv, list) or not raw_argv or not all(isinstance(a, str) for a in raw_argv):
+            raise RunStateCorruptionError("Command result field 'argv' must be a non-empty list of strings.")
+        cwd = data.get("cwd")
+        if not isinstance(cwd, str) or not cwd:
+            raise RunStateCorruptionError("Command result is missing a non-empty 'cwd'.")
+        return_code = data.get("return_code")
+        if return_code is not None and not isinstance(return_code, int):
+            raise RunStateCorruptionError("Command result field 'return_code' must be an integer or null.")
+        started_at = data.get("started_at")
+        if not isinstance(started_at, str) or not started_at:
+            raise RunStateCorruptionError("Command result is missing a non-empty 'started_at'.")
+        completed_at = data.get("completed_at")
+        if not isinstance(completed_at, str) or not completed_at:
+            raise RunStateCorruptionError("Command result is missing a non-empty 'completed_at'.")
+        stdout = data.get("stdout", "")
+        if not isinstance(stdout, str):
+            raise RunStateCorruptionError("Command result field 'stdout' must be a string.")
+        stderr = data.get("stderr", "")
+        if not isinstance(stderr, str):
+            raise RunStateCorruptionError("Command result field 'stderr' must be a string.")
+        timed_out = data.get("timed_out", False)
+        if not isinstance(timed_out, bool):
+            raise RunStateCorruptionError("Command result field 'timed_out' must be a boolean.")
+        stdout_truncated = data.get("stdout_truncated", False)
+        if not isinstance(stdout_truncated, bool):
+            raise RunStateCorruptionError("Command result field 'stdout_truncated' must be a boolean.")
+        stderr_truncated = data.get("stderr_truncated", False)
+        if not isinstance(stderr_truncated, bool):
+            raise RunStateCorruptionError("Command result field 'stderr_truncated' must be a boolean.")
+
+        return CommandResult(
+            argv=tuple(raw_argv),
+            cwd=cwd,
+            return_code=return_code,
+            started_at=started_at,
+            completed_at=completed_at,
+            stdout=stdout,
+            stderr=stderr,
+            timed_out=timed_out,
+            stdout_truncated=stdout_truncated,
+            stderr_truncated=stderr_truncated,
         )
 
 
@@ -202,6 +377,7 @@ _RUN_STEP_STATE_KEYS: frozenset[str] = frozenset(
         "approval_id",
         "command_spec",
         "command_requires_replan",
+        "command_result",
         "file_changes",
     }
 )
@@ -232,6 +408,7 @@ class RunStepState:
     approval_id: str | None = None
     command_spec: CommandSpec | None = None
     command_requires_replan: bool = False
+    command_result: CommandResult | None = None
     file_changes: tuple[FileChangeRecord, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
@@ -244,6 +421,7 @@ class RunStepState:
             "approval_id": self.approval_id,
             "command_spec": self.command_spec.to_dict() if self.command_spec is not None else None,
             "command_requires_replan": self.command_requires_replan,
+            "command_result": self.command_result.to_dict() if self.command_result is not None else None,
             "file_changes": [f.to_dict() for f in self.file_changes],
         }
 
@@ -286,6 +464,16 @@ class RunStepState:
                 f"Run step state '{step_id}' field 'command_requires_replan' must be a boolean."
             )
 
+        raw_command_result = data.get("command_result")
+        command_result: CommandResult | None = None
+        if raw_command_result is not None:
+            try:
+                command_result = CommandResult.from_dict(raw_command_result)
+            except RunStateCorruptionError as exc:
+                raise RunStateCorruptionError(
+                    f"Run step state '{step_id}' has a malformed command_result: {exc}"
+                ) from exc
+
         raw_file_changes = data.get("file_changes", [])
         if not isinstance(raw_file_changes, list):
             raise RunStateCorruptionError(f"Run step state '{step_id}' field 'file_changes' must be a list.")
@@ -300,6 +488,7 @@ class RunStepState:
             approval_id=_optional_string("approval_id"),
             command_spec=command_spec,
             command_requires_replan=command_requires_replan,
+            command_result=command_result,
             file_changes=file_changes,
         )
 

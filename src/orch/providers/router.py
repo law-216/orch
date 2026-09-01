@@ -37,6 +37,7 @@ from datetime import datetime, timezone
 
 from collections.abc import Callable
 
+from orch.change_set import ChangeSet
 from orch.pending_analysis import PendingAnalysis
 from orch.plan_model import ProjectPlan
 from orch.project_analysis import ProjectAnalysis
@@ -49,6 +50,7 @@ from orch.providers.base import (
     ProviderStatus,
     ReconciliationRequest,
 )
+from orch.providers.change_generation import ChangeGenerationRequest, ChangeGenerationResponse
 
 DEFAULT_RETRYABLE_STATUSES: frozenset[ProviderStatus] = frozenset({ProviderStatus.INVALID_RESPONSE})
 
@@ -123,6 +125,31 @@ class RoutedPlanResult:
 
 
 @dataclass(frozen=True)
+class RoutedChangeGenerationResult:
+    """The outcome of running a `ChangeGenerationRequest` through an `AnalyzerRouter`.
+
+    Mirrors `RoutedPlanResult` exactly, but for `ChangeSet`. A provider
+    failure here must never be treated as a usable change -- callers (see
+    `orch.executor`) check `success` before ever calling
+    `orch.change_set_validator.validate_change_set`/
+    `orch.file_application.apply_change_set` with `.change_set`.
+    """
+
+    success: bool
+    provider_name: str | None
+    change_set: ChangeSet | None
+    attempts: tuple[ProviderAttempt, ...]
+    pending: PendingAnalysis | None
+    message: str = ""
+
+    @property
+    def status(self) -> ProviderStatus:
+        if self.success:
+            return ProviderStatus.SUCCESS
+        return self.attempts[-1].status if self.attempts else ProviderStatus.FAILED
+
+
+@dataclass(frozen=True)
 class _ChainOutcome:
     """Internal, response-type-agnostic result of walking the analyzer chain once.
 
@@ -136,7 +163,7 @@ class _ChainOutcome:
 
     success: bool
     provider_name: str | None
-    response: AnalysisResponse | PlanResponse | None
+    response: AnalysisResponse | PlanResponse | ChangeGenerationResponse | None
     attempts: tuple[ProviderAttempt, ...]
     pending: PendingAnalysis | None
     message: str
@@ -228,13 +255,43 @@ class AnalyzerRouter:
             message=outcome.message,
         )
 
+    def run_change_generation(self, request: ChangeGenerationRequest) -> RoutedChangeGenerationResult:
+        """Run a `ChangeGenerationRequest` through the same chain/retry/fallback logic.
+
+        Generic reuse of `run`'s selection/failover policy for a single
+        mutating plan step's change proposal -- only
+        `analyzer.generate_change_set` is called instead of
+        `analyzer.analyze`/`.plan`. Analyzers passed to this router for
+        change generation must implement `generate_change_set` (see
+        `orch.providers.change_generation`); this is checked only by
+        duck-typing at call time, exactly like every other `_run_chain`
+        caller. A failed/exhausted chain never fabricates a change set:
+        callers (see `orch.executor`) must check
+        `RoutedChangeGenerationResult.success` before using `.change_set`.
+        """
+        outcome = self._run_chain(
+            project_root="",
+            project_name="",
+            work_type="change_generation",
+            attempt=lambda analyzer: analyzer.generate_change_set(request),
+            failure_message="All configured analyzers failed to generate a change set.",
+        )
+        return RoutedChangeGenerationResult(
+            success=outcome.success,
+            provider_name=outcome.provider_name,
+            change_set=outcome.response.change_set if outcome.response is not None else None,
+            attempts=outcome.attempts,
+            pending=outcome.pending,
+            message=outcome.message,
+        )
+
     def _run_chain(
         self,
         *,
         project_root: str,
         project_name: str,
         work_type: str,
-        attempt: Callable[[ProjectAnalyzer], AnalysisResponse | PlanResponse],
+        attempt: Callable[[ProjectAnalyzer], AnalysisResponse | PlanResponse | ChangeGenerationResponse],
         failure_message: str,
     ) -> _ChainOutcome:
         attempts: list[ProviderAttempt] = []

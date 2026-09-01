@@ -51,8 +51,22 @@ unmodified `PermissionEngine`, never anything an AI claimed. The only
 write is a plan-state JSON file under the target project's already
 gitignored `.orch/state/plans/`. `orch plan` never edits, creates, or
 deletes a project file, never runs a proposed command, and never pushes,
-deploys, or performs a financial action -- there is no execution engine
-yet (`orch start` is future work).
+deploys, or performs a financial action.
+
+`orch start PLAN_ID` (or `orch start PATH PLAN_ID`) executes a
+PREVIOUSLY-SAVED, execution-eligible plan (see `orch.executor`) -- Orch's
+first milestone that can actually mutate a project or run a command.
+It is deliberately narrow: only `read_file`/`create_file`/`edit_file`/
+`delete_file`/`run_tests`/`run_build`/`run_linter` steps are supported,
+every step must already resolve to AUTOMATIC (no interactive
+approve/resume exists yet), and the plan must be schema v2. The AI
+provider only ever proposes a `ChangeSet` for a mutating step (see
+`orch.providers.change_generation`) -- Orch alone validates and applies
+it (`orch.change_set_validator`, `orch.file_application`) and Orch alone
+executes a command step's structured `CommandSpec`
+(`orch.command_execution`, always `shell=False`). A failure or
+cancellation rolls back every file Orch itself changed during that run,
+in reverse order, before `orch start` returns.
 """
 
 from __future__ import annotations
@@ -63,8 +77,11 @@ from pathlib import Path
 
 from orch import __version__
 from orch.errors import OrchError, ProjectNotInitializedError
+from orch.executor import StartEligibility, StartOutcome, start_run
 from orch.interactive_init import InteractiveInitOutcome, InteractiveInitResult, run_interactive_initialization
 from orch.pending_analysis import save_pending_analysis
+from orch.plan_loader import load_plan
+from orch.plan_model import ProjectPlan
 from orch.plan_permissions import render_plan_preview
 from orch.project_analysis import ProjectAnalysis
 from orch.project_finalize import FinalizationResult
@@ -74,10 +91,13 @@ from orch.project_init import (
     prepare_project_initialization,
     run_project_analysis_with_fallback,
 )
+from orch.project_loader import load_initialized_project
 from orch.project_planning import PlanningSession, finalize_plan, prepare_planning_session, run_planning_with_fallback
 from orch.project_registry import ProjectRegistry
 from orch.providers.base import ProviderStatus
 from orch.providers.router import ProviderAttempt, RoutedAnalysisResult, RoutedPlanResult
+from orch.run_model import CommandResult, RunRecord, RunStatus, StepStatus
+from orch.run_summary import FileChangeOutcome, RunFileChangeSummary, summarize_file_changes
 from orch.self_repository import is_orch_source_repository
 from orch.state import PlanStateWriteError, save_plan
 
@@ -85,6 +105,16 @@ EXIT_SUCCESS = 0
 EXIT_GENERAL_ERROR = 1
 EXIT_CANCELLED = 2
 EXIT_PARTIAL_REGISTRATION_FAILURE = 3
+
+# `orch start`'s own exit codes -- distinguished per this milestone's
+# requirement to tell apart a controlled pre-mutation refusal, an
+# execution failure (with rollback), a user cancellation (with rollback),
+# and the (hopefully rare) case where rollback itself could not fully
+# complete. Never a bare/exception-dependent process exit code.
+EXIT_START_REFUSED = 10
+EXIT_START_EXECUTION_FAILED = 11
+EXIT_START_CANCELLED = 12
+EXIT_START_ROLLBACK_FAILED = 13
 
 
 def _yes_no(value: bool) -> str:
@@ -404,6 +434,217 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     return EXIT_SUCCESS
 
 
+_STEP_STATUS_MARKS = {
+    StepStatus.SUCCEEDED: "x",
+    StepStatus.FAILED: "FAILED",
+    StepStatus.CANCELLED: "CANCELLED",
+    StepStatus.RUNNING: "...",
+    StepStatus.PENDING: " ",
+    StepStatus.SKIPPED: "skipped",
+    StepStatus.WAITING_FOR_APPROVAL: "?",
+}
+
+
+_MAX_COMMAND_DIAGNOSTIC_CHARS = 2000
+_MAX_COMMAND_DIAGNOSTIC_LINES = 40
+
+
+def _tail_text(text: str, *, max_lines: int = _MAX_COMMAND_DIAGNOSTIC_LINES, max_chars: int = _MAX_COMMAND_DIAGNOSTIC_CHARS) -> tuple[str, bool]:
+    """Return `(tail, was_cut)` -- the last `max_lines`/`max_chars` of `text`.
+
+    Bounded independently of `CommandResult.stdout_truncated`/`stderr_truncated`
+    (which already bound CAPTURE at the process level -- see
+    `orch.command_execution`): this is a SECOND, display-only bound, so a
+    command that produced a merely large-but-fully-captured amount of
+    output still never dumps all of it into the CLI.
+    """
+    lines = text.splitlines()
+    cut = len(lines) > max_lines
+    if cut:
+        lines = lines[-max_lines:]
+    tail = "\n".join(lines)
+    if len(tail) > max_chars:
+        tail = tail[-max_chars:]
+        cut = True
+    return tail, cut
+
+
+def _render_command_failure_diagnostic(result: CommandResult) -> list[str]:
+    """A bounded, readable tail of a failed/timed-out command's OWN captured
+    output -- built only from `CommandResult.stdout`/`stderr` (already
+    bounded at capture time -- see `orch.command_execution`'s
+    `MAX_CAPTURED_OUTPUT_CHARS`), never anything requiring a caller to open
+    the saved `RunRecord` JSON by hand. Prefers stdout (where a test
+    runner's own failure summary -- e.g. pytest's -- normally lands);
+    falls back to stderr only when stdout is empty. Returns an empty list
+    when the command produced no captured output at all (nothing to show).
+    """
+    text = result.stdout.strip() or result.stderr.strip()
+    if not text:
+        return []
+    tail, was_cut = _tail_text(text)
+    lines = ["Command output:"]
+    lines.extend(f"  {line}" for line in tail.splitlines())
+    if was_cut or result.stdout_truncated or result.stderr_truncated:
+        lines.append("  ... (output truncated)")
+    return lines
+
+
+def _render_changes_section(summary: RunFileChangeSummary) -> list[str]:
+    """Render the "Changes:" block for a non-successful run -- see
+    `orch.run_summary.summarize_file_changes`. Never claims a restoration
+    succeeded unless `summary.outcome` itself says so; a future GUI can
+    branch on `summary.outcome` directly instead of parsing this text.
+    """
+    if summary.outcome == FileChangeOutcome.NO_CHANGES:
+        return ["Changes:", "  No project files were modified."]
+
+    if summary.outcome == FileChangeOutcome.RESTORED:
+        return [
+            "Changes:",
+            "  ✓ Project changes were restored",
+            "",
+            "Files restored:",
+            *(f"  - {path}" for path in summary.restored_paths),
+        ]
+
+    if summary.outcome == FileChangeOutcome.RESTORATION_INCOMPLETE:
+        return [
+            "Changes:",
+            "  ✗ Automatic restoration was incomplete",
+            "",
+            "Manual attention required:",
+            *(f"  - {path}" for path in summary.manual_attention_paths),
+        ]
+
+    # RETAINED: applied changes with no rollback ever attempted for them.
+    # Not reachable from today's executor on a FAILED/CANCELLED run (it
+    # always rolls back everything it applied -- see
+    # `orch.executor._rollback_and_merge`), but rendered honestly rather
+    # than assumed impossible.
+    return [
+        "Changes:",
+        "  Project files were modified; changes were not rolled back.",
+        "",
+        "Files changed:",
+        *(f"  - {path}" for path in summary.changed_paths),
+    ]
+
+
+def _render_start_refusal(eligibility: StartEligibility) -> str:
+    lines = ["Orch Run", "", "This plan cannot be started yet:"]
+    lines.extend(f"  - {refusal.message}" for refusal in eligibility.refusals)
+    lines.append("")
+    lines.append("No files were modified. No command was executed.")
+    return "\n".join(lines)
+
+
+def _render_run_result(run: RunRecord, plan: ProjectPlan | None) -> str:
+    titles = {step.step_id: step.title for step in plan.steps} if plan is not None else {}
+
+    lines = ["Orch Run", ""]
+    lines.append("Plan:")
+    lines.append(f"  {run.goal}")
+    lines.append("")
+
+    lines.append("Steps:")
+    for step in run.steps:
+        mark = _STEP_STATUS_MARKS.get(step.status, "?")
+        title = titles.get(step.step_id, step.step_id)
+        lines.append(f"  [{mark}] {title}")
+    lines.append("")
+
+    if run.status == RunStatus.SUCCEEDED:
+        lines.append("Run completed successfully.")
+    elif run.status == RunStatus.CANCELLED:
+        lines.append("Run was cancelled.")
+    else:
+        lines.append("Run failed.")
+    lines.append("")
+
+    command_steps = [step for step in run.steps if step.command_result is not None]
+    failed_command_results: list[CommandResult] = []
+    if command_steps:
+        lines.append("Verification:")
+        for step in command_steps:
+            result = step.command_result
+            assert result is not None
+            verdict = "passed" if (not result.timed_out and result.return_code == 0) else "failed"
+            lines.append(f"  {' '.join(result.argv)} -- {verdict}")
+            if verdict == "failed":
+                failed_command_results.append(result)
+        lines.append("")
+
+    summary = summarize_file_changes(run)
+    if run.status == RunStatus.SUCCEEDED:
+        # Preferred, unchanged wording for a successful run -- see this
+        # milestone's UX fix notes: only the FAILED/CANCELLED final-state
+        # wording below was ambiguous after a successful rollback.
+        lines.append("Files changed:")
+        if summary.changed_paths:
+            lines.extend(f"  - {path}" for path in summary.changed_paths)
+        else:
+            lines.append("  (none)")
+        lines.append("")
+    else:
+        lines.extend(_render_changes_section(summary))
+        lines.append("")
+
+    if run.error_message:
+        lines.append("Details:")
+        lines.append(f"  {run.error_message}")
+        lines.append("")
+
+    for result in failed_command_results:
+        diagnostic = _render_command_failure_diagnostic(result)
+        if diagnostic:
+            lines.extend(diagnostic)
+            lines.append("")
+
+    lines.append("Run ID:")
+    lines.append(f"  {run.run_id}")
+    return "\n".join(lines)
+
+
+def _cmd_start(args: argparse.Namespace) -> int:
+    if args.plan_id is None:
+        target = Path.cwd()
+        plan_id = args.path_or_plan_id
+    else:
+        target = Path(args.path_or_plan_id)
+        plan_id = args.plan_id
+
+    try:
+        outcome: StartOutcome = start_run(target, plan_id)
+    except OrchError as exc:
+        print(f"Orch could not start this plan: {exc}", file=sys.stderr)
+        return EXIT_START_REFUSED
+
+    if not outcome.started:
+        print(_render_start_refusal(outcome.eligibility))
+        return EXIT_START_REFUSED
+
+    run = outcome.run
+    assert run is not None
+
+    plan: ProjectPlan | None = None
+    try:
+        loaded = load_initialized_project(target)
+        plan = load_plan(loaded.orch_dir, plan_id).plan
+    except OrchError:
+        pass  # Display-only lookup; the run itself already completed either way.
+
+    print(_render_run_result(run, plan))
+
+    if run.status == RunStatus.SUCCEEDED:
+        return EXIT_SUCCESS
+    if summarize_file_changes(run).outcome == FileChangeOutcome.RESTORATION_INCOMPLETE:
+        return EXIT_START_ROLLBACK_FAILED
+    if run.status == RunStatus.CANCELLED:
+        return EXIT_START_CANCELLED
+    return EXIT_START_EXECUTION_FAILED
+
+
 def _cmd_projects(args: argparse.Namespace) -> int:
     registry = ProjectRegistry()
     try:
@@ -464,6 +705,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="The task goal (quoted), when the first argument was a project path instead.",
     )
     plan_parser.set_defaults(func=_cmd_plan)
+
+    start_parser = subparsers.add_parser(
+        "start",
+        help="Execute a saved, execution-eligible task plan (narrow first-milestone executor).",
+    )
+    start_parser.add_argument(
+        "path_or_plan_id",
+        help="The saved plan ID to execute, or a project path when a second PLAN_ID argument is also given.",
+    )
+    start_parser.add_argument(
+        "plan_id",
+        nargs="?",
+        default=None,
+        help="The saved plan ID to execute, when the first argument was a project path instead.",
+    )
+    start_parser.set_defaults(func=_cmd_start)
 
     return parser
 

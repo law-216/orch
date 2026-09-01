@@ -917,3 +917,364 @@ def test_plan_cli_no_coverage_note_for_a_complete_fingerprint(initialized_projec
     assert exit_code == cli.EXIT_SUCCESS
     captured = capsys.readouterr()
     assert "could not be fully scanned" not in captured.out
+
+
+# ---------------------------------------------------------------------------
+# `orch start` -- thin CLI adapter over `orch.executor`
+# ---------------------------------------------------------------------------
+
+
+def _fingerprint():
+    from orch.snapshot_fingerprint import SnapshotFingerprint
+
+    return SnapshotFingerprint(tree_digest="a" * 64, profile_digest="b" * 64, coverage_complete=True)
+
+
+def _run_record(*, status, step_statuses: dict[str, "object"], error_message: str = "", file_changes=None, command_result=None):
+    from orch.run_model import RunRecord, RunStatus, RunStepState
+
+    steps = tuple(
+        RunStepState(
+            step_id=step_id,
+            status=step_status,
+            file_changes=(file_changes.get(step_id, ()) if file_changes else ()),
+            command_result=(command_result.get(step_id) if command_result else None),
+        )
+        for step_id, step_status in step_statuses.items()
+    )
+    return RunRecord(
+        run_id="run-abc123",
+        schema_version=1,
+        plan_id="plan-1",
+        project_name="myproject",
+        project_root="C:/fake/myproject",
+        goal="Replace the placeholder tests with real converter tests",
+        created_at="2026-01-01T00:00:00+00:00",
+        started_at="2026-01-01T00:00:01+00:00",
+        completed_at="2026-01-01T00:00:02+00:00",
+        status=status,
+        steps=steps,
+        current_step_id=None,
+        fingerprint_at_start=_fingerprint(),
+        error_message=error_message,
+    )
+
+
+def _start_outcome(*, started: bool, run=None, refusals=()):
+    from orch.executor import StartEligibility, StartOutcome
+
+    return StartOutcome(started=started, eligibility=StartEligibility(preflight=None, refusals=refusals), run=run)
+
+
+def test_start_two_arg_form_path_then_plan_id(initialized_project: Path, monkeypatch):
+    from orch.run_model import RunStatus
+
+    received: dict[str, object] = {}
+
+    def _fake_start_run(target, plan_id, **kwargs):
+        received["target"] = target
+        received["plan_id"] = plan_id
+        run = _run_record(status=RunStatus.SUCCEEDED, step_statuses={})
+        return _start_outcome(started=True, run=run)
+
+    monkeypatch.setattr(cli, "start_run", _fake_start_run)
+
+    exit_code = main(["start", str(initialized_project), "my-plan-id"])
+
+    assert exit_code == cli.EXIT_SUCCESS
+    assert str(received["target"]) == str(initialized_project)
+    assert received["plan_id"] == "my-plan-id"
+
+
+def test_start_one_arg_form_uses_cwd(initialized_project: Path, monkeypatch):
+    from orch.run_model import RunStatus
+
+    monkeypatch.chdir(initialized_project)
+    monkeypatch.setattr(
+        cli, "start_run", lambda target, plan_id, **k: _start_outcome(started=True, run=_run_record(status=RunStatus.SUCCEEDED, step_statuses={}))
+    )
+
+    exit_code = main(["start", "my-plan-id"])
+
+    assert exit_code == cli.EXIT_SUCCESS
+
+
+def test_start_refusal_exits_with_start_refused_code_and_no_traceback(initialized_project: Path, capsys, monkeypatch):
+    from orch.executor import StartRefusal, StartRefusalCode
+
+    monkeypatch.setattr(
+        cli,
+        "start_run",
+        lambda target, plan_id, **k: _start_outcome(
+            started=False,
+            refusals=(StartRefusal(StartRefusalCode.PLAN_SCHEMA_NOT_V2, "This plan was created under an older schema."),),
+        ),
+    )
+
+    exit_code = main(["start", str(initialized_project), "some-plan-id"])
+
+    assert exit_code == cli.EXIT_START_REFUSED
+    captured = capsys.readouterr()
+    assert "cannot be started" in captured.out.lower()
+    assert "no files were modified" in captured.out.lower()
+    assert "no command was executed" in captured.out.lower()
+    assert "Traceback" not in captured.out
+
+
+def test_start_success_reports_success_exit_code_and_files_changed(initialized_project: Path, capsys, monkeypatch):
+    from orch.run_model import CommandResult, FileApplicationStatus, FileChangeRecord, RollbackStatus, RunStatus, StepStatus
+
+    run = _run_record(
+        status=RunStatus.SUCCEEDED,
+        step_statuses={"s1": StepStatus.SUCCEEDED, "s2": StepStatus.SUCCEEDED, "s3": StepStatus.SUCCEEDED},
+        file_changes={
+            "s2": (
+                FileChangeRecord(
+                    relative_path="tests/test_converter.py",
+                    operation="edit",
+                    existed_before=True,
+                    pre_change_hash="a" * 64,
+                    backup_location="C:/fake/.orch/state/run-artifacts/run-abc123/backups/s2/x",
+                    after_hash="c" * 64,
+                    application_status=FileApplicationStatus.APPLIED,
+                    rollback_status=RollbackStatus.NOT_APPLICABLE,
+                ),
+            )
+        },
+        command_result={
+            "s3": CommandResult(
+                argv=("pytest",), cwd=".", return_code=0, started_at="t1", completed_at="t2", stdout="1 passed", stderr=""
+            )
+        },
+    )
+    monkeypatch.setattr(cli, "start_run", lambda target, plan_id, **k: _start_outcome(started=True, run=run))
+
+    exit_code = main(["start", str(initialized_project), "plan-1"])
+
+    assert exit_code == cli.EXIT_SUCCESS
+    captured = capsys.readouterr()
+    assert "Run completed successfully" in captured.out
+    assert "tests/test_converter.py" in captured.out
+    assert "pytest -- passed" in captured.out
+    assert "run-abc123" in captured.out
+    assert "Traceback" not in captured.out
+
+
+def test_start_execution_failure_reports_failed_exit_code(initialized_project: Path, capsys, monkeypatch):
+    from orch.run_model import RunStatus, StepStatus
+
+    run = _run_record(
+        status=RunStatus.FAILED,
+        step_statuses={"s1": StepStatus.SUCCEEDED, "s2": StepStatus.FAILED},
+        error_message="Command exited with code 1.",
+    )
+    monkeypatch.setattr(cli, "start_run", lambda target, plan_id, **k: _start_outcome(started=True, run=run))
+
+    exit_code = main(["start", str(initialized_project), "plan-1"])
+
+    assert exit_code == cli.EXIT_START_EXECUTION_FAILED
+    captured = capsys.readouterr()
+    assert "Run failed" in captured.out
+    assert "Command exited with code 1" in captured.out
+
+
+def test_start_cancellation_reports_cancelled_exit_code(initialized_project: Path, capsys, monkeypatch):
+    from orch.run_model import RunStatus, StepStatus
+
+    run = _run_record(
+        status=RunStatus.CANCELLED,
+        step_statuses={"s1": StepStatus.SUCCEEDED, "s2": StepStatus.CANCELLED},
+        error_message="Run cancelled by user.",
+    )
+    monkeypatch.setattr(cli, "start_run", lambda target, plan_id, **k: _start_outcome(started=True, run=run))
+
+    exit_code = main(["start", str(initialized_project), "plan-1"])
+
+    assert exit_code == cli.EXIT_START_CANCELLED
+    captured = capsys.readouterr()
+    assert "Run was cancelled" in captured.out
+
+
+def test_start_rollback_failure_reports_distinct_exit_code(initialized_project: Path, capsys, monkeypatch):
+    from orch.run_model import FileApplicationStatus, FileChangeRecord, RollbackStatus, RunStatus, StepStatus
+
+    run = _run_record(
+        status=RunStatus.FAILED,
+        step_statuses={"s1": StepStatus.SUCCEEDED, "s2": StepStatus.FAILED},
+        error_message="Command failed. ROLLBACK INCOMPLETE.",
+        file_changes={
+            "s2": (
+                FileChangeRecord(
+                    relative_path="tests/test_converter.py",
+                    operation="edit",
+                    existed_before=True,
+                    application_status=FileApplicationStatus.APPLIED,
+                    rollback_status=RollbackStatus.FAILED,
+                ),
+            )
+        },
+    )
+    monkeypatch.setattr(cli, "start_run", lambda target, plan_id, **k: _start_outcome(started=True, run=run))
+
+    exit_code = main(["start", str(initialized_project), "plan-1"])
+
+    assert exit_code == cli.EXIT_START_ROLLBACK_FAILED
+    captured = capsys.readouterr()
+    out_lower = captured.out.lower()
+    assert "automatic restoration was incomplete" in out_lower
+    assert "manual attention required" in out_lower
+    assert "tests/test_converter.py" in captured.out
+
+
+def test_start_failed_run_with_successful_rollback_reports_restored(
+    initialized_project: Path, capsys, monkeypatch
+):
+    """After a successful rollback, the CLI must say the project was
+    restored -- never leave "Files changed:" standing, which would
+    misleadingly imply the failed run left the project modified.
+    """
+    from orch.run_model import FileApplicationStatus, FileChangeRecord, RollbackStatus, RunStatus, StepStatus
+
+    run = _run_record(
+        status=RunStatus.FAILED,
+        step_statuses={"s1": StepStatus.SUCCEEDED, "s2": StepStatus.FAILED},
+        error_message="Command failed.",
+        file_changes={
+            "s1": (
+                FileChangeRecord(
+                    relative_path="tests/test_converter.py",
+                    operation="edit",
+                    existed_before=True,
+                    application_status=FileApplicationStatus.APPLIED,
+                    rollback_status=RollbackStatus.COMPLETED,
+                ),
+            )
+        },
+    )
+    monkeypatch.setattr(cli, "start_run", lambda target, plan_id, **k: _start_outcome(started=True, run=run))
+
+    exit_code = main(["start", str(initialized_project), "plan-1"])
+
+    assert exit_code == cli.EXIT_START_EXECUTION_FAILED
+    captured = capsys.readouterr()
+    out_lower = captured.out.lower()
+    assert "project changes were restored" in out_lower
+    assert "files restored" in out_lower
+    assert "tests/test_converter.py" in captured.out
+    assert "files changed:" not in out_lower
+    assert "restoration was incomplete" not in out_lower
+
+
+def test_start_failed_run_with_no_mutation_reports_no_files_modified(
+    initialized_project: Path, capsys, monkeypatch
+):
+    from orch.run_model import RunStatus, StepStatus
+
+    run = _run_record(
+        status=RunStatus.FAILED,
+        step_statuses={"s1": StepStatus.SUCCEEDED, "s3": StepStatus.FAILED},
+        error_message="Command exited with code 1.",
+    )
+    monkeypatch.setattr(cli, "start_run", lambda target, plan_id, **k: _start_outcome(started=True, run=run))
+
+    exit_code = main(["start", str(initialized_project), "plan-1"])
+
+    assert exit_code == cli.EXIT_START_EXECUTION_FAILED
+    captured = capsys.readouterr()
+    out_lower = captured.out.lower()
+    assert "no project files were modified" in out_lower
+    assert "files restored" not in out_lower
+    assert "manual attention required" not in out_lower
+
+
+def test_start_command_failure_surfaces_bounded_stdout_diagnostic(
+    initialized_project: Path, capsys, monkeypatch
+):
+    """Regression test for the real smoke-test run: a failing pytest
+    invocation's actual diagnostic (in `CommandResult.stdout`) must reach
+    the CLI without requiring the user to open the saved RunRecord JSON.
+    """
+    from orch.run_model import CommandResult, RunStatus, StepStatus
+
+    stdout = (
+        "collecting...\n"
+        "ImportError while importing test module 'tests/test_converter.py'.\n"
+        "ModuleNotFoundError: No module named 'src'\n"
+        "1 error in 0.12s\n"
+    )
+    run = _run_record(
+        status=RunStatus.FAILED,
+        step_statuses={"s1": StepStatus.SUCCEEDED, "s3": StepStatus.FAILED},
+        error_message="Command ['pytest'] exited with code 2.",
+        command_result={
+            "s3": CommandResult(
+                argv=("pytest",),
+                cwd=".",
+                return_code=2,
+                started_at="t1",
+                completed_at="t2",
+                stdout=stdout,
+                stderr="",
+            )
+        },
+    )
+    monkeypatch.setattr(cli, "start_run", lambda target, plan_id, **k: _start_outcome(started=True, run=run))
+
+    exit_code = main(["start", str(initialized_project), "plan-1"])
+
+    assert exit_code == cli.EXIT_START_EXECUTION_FAILED
+    captured = capsys.readouterr()
+    assert "ModuleNotFoundError: No module named 'src'" in captured.out
+    assert "Command ['pytest'] exited with code 2." in captured.out
+    assert "Traceback" not in captured.out
+
+
+def test_start_command_failure_diagnostic_is_bounded(initialized_project: Path, capsys, monkeypatch):
+    """A runaway amount of captured stdout must never be dumped whole into
+    the CLI -- only a bounded tail, with truncation clearly marked.
+    """
+    from orch.run_model import CommandResult, RunStatus, StepStatus
+
+    huge_stdout = "\n".join(f"line {i}" for i in range(5000))
+    run = _run_record(
+        status=RunStatus.FAILED,
+        step_statuses={"s3": StepStatus.FAILED},
+        error_message="Command ['pytest'] exited with code 1.",
+        command_result={
+            "s3": CommandResult(
+                argv=("pytest",),
+                cwd=".",
+                return_code=1,
+                started_at="t1",
+                completed_at="t2",
+                stdout=huge_stdout,
+                stderr="",
+            )
+        },
+    )
+    monkeypatch.setattr(cli, "start_run", lambda target, plan_id, **k: _start_outcome(started=True, run=run))
+
+    exit_code = main(["start", str(initialized_project), "plan-1"])
+
+    assert exit_code == cli.EXIT_START_EXECUTION_FAILED
+    captured = capsys.readouterr()
+    assert len(captured.out) < len(huge_stdout)
+    assert "line 4999" in captured.out  # the tail (most recent output) is kept
+    assert "line 0" not in captured.out  # the head is dropped
+    assert "truncated" in captured.out.lower()
+
+
+def test_start_never_raises_orch_error_as_traceback(initialized_project: Path, capsys, monkeypatch):
+    from orch.errors import PlanNotFoundError
+
+    def _raise(target, plan_id, **k):
+        raise PlanNotFoundError(f"No saved plan with ID '{plan_id}'.")
+
+    monkeypatch.setattr(cli, "start_run", _raise)
+
+    exit_code = main(["start", str(initialized_project), "missing-plan"])
+
+    assert exit_code == cli.EXIT_START_REFUSED
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.out
+    assert "Traceback" not in captured.err

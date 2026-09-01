@@ -43,8 +43,10 @@ import subprocess
 import tempfile
 from collections.abc import Callable, Mapping
 
+from orch.change_set import ChangeSet
 from orch.errors import (
     InvalidAnalysisResponseError,
+    InvalidChangeSetError,
     InvalidPlanResponseError,
     SnapshotTooLargeForAnalysisError,
 )
@@ -60,7 +62,13 @@ from orch.providers.base import (
     ProviderStatus,
     ReconciliationRequest,
 )
-from orch.providers.prompt import build_analysis_prompt, build_planning_prompt, build_reconciliation_prompt
+from orch.providers.change_generation import ChangeGenerationRequest, ChangeGenerationResponse
+from orch.providers.prompt import (
+    build_analysis_prompt,
+    build_change_generation_prompt,
+    build_planning_prompt,
+    build_reconciliation_prompt,
+)
 
 DEFAULT_EXECUTABLE_NAME = "claude"
 DEFAULT_TIMEOUT_SECONDS = 120.0
@@ -340,6 +348,168 @@ class ClaudeCodeAnalyzer(ProjectAnalyzer):
         if isinstance(outcome, AnalysisResponse):
             return _as_plan_response(outcome)
         return self._interpret_plan_result(outcome, goal=request.goal)
+
+    def generate_change_set(self, request: ChangeGenerationRequest) -> ChangeGenerationResponse:
+        """Run a single, strictly-scoped change-generation attempt for ONE
+        mutating `PlanStep` (see `orch.providers.change_generation`).
+
+        Mirrors `plan()`'s transport exactly -- same isolation (disposable
+        scratch cwd, no `--add-dir`, subscription-only env stripping), same
+        JSON-parsing pipeline -- but the response is parsed via
+        `orch.change_set.ChangeSet.from_dict`'s strict schema instead of
+        `orch.plan_model.parse_project_plan`. Never gives this (or any)
+        provider filesystem or command access -- see module docstring.
+        """
+        availability = self.check_availability()
+        if not availability.available:
+            return ChangeGenerationResponse(
+                status=ProviderStatus.UNAVAILABLE,
+                provider_name=self.name,
+                message=(
+                    "Claude Code provider is unavailable: "
+                    f"{availability.reason or 'not installed.'}"
+                ),
+            )
+
+        prompt = build_change_generation_prompt(request)
+        executable = self._resolve_executable()
+        assert executable is not None  # already checked by check_availability() above
+        command = self._build_command(prompt, executable)
+        child_env = build_child_environment(
+            subscription_only=self.subscription_only, base_env=self._env_provider()
+        )
+
+        scratch_dir = tempfile.mkdtemp(prefix="orch-claude-changegen-")
+        try:
+            outcome = self._run_subprocess(command, scratch_dir, child_env)
+        finally:
+            shutil.rmtree(scratch_dir, ignore_errors=True)
+
+        if isinstance(outcome, AnalysisResponse):
+            return ChangeGenerationResponse(
+                status=outcome.status,
+                provider_name=outcome.provider_name,
+                session_id=outcome.session_id,
+                message=outcome.message,
+                diagnostic=outcome.diagnostic,
+            )
+        return self._interpret_change_generation_result(outcome)
+
+    def _interpret_change_generation_result(
+        self, result: subprocess.CompletedProcess[str]
+    ) -> ChangeGenerationResponse:
+        """Mirrors `_interpret_plan_result` exactly, but parses a `ChangeSet`
+        instead of a `ProjectPlan`.
+        """
+        combined = f"{result.stdout}\n{result.stderr}"
+
+        if result.returncode != 0:
+            if _looks_like_usage_limit(combined):
+                return ChangeGenerationResponse(
+                    status=ProviderStatus.USAGE_LIMITED,
+                    provider_name=self.name,
+                    message="Claude Code appears to be usage-limited right now.",
+                    diagnostic=combined[:2000],
+                )
+            if _looks_like_auth_required(combined):
+                return ChangeGenerationResponse(
+                    status=ProviderStatus.AUTH_REQUIRED,
+                    provider_name=self.name,
+                    message="Claude Code requires authentication (try `claude login`).",
+                    diagnostic=combined[:2000],
+                )
+            return ChangeGenerationResponse(
+                status=ProviderStatus.FAILED,
+                provider_name=self.name,
+                message="Claude Code exited with an error during change generation.",
+                diagnostic=combined[:2000],
+            )
+
+        try:
+            outer = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return ChangeGenerationResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                message="Claude Code did not return valid JSON output.",
+                diagnostic=result.stdout[:2000],
+            )
+
+        if not isinstance(outer, dict):
+            return ChangeGenerationResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                message="Claude Code's output JSON was not an object.",
+                diagnostic=result.stdout[:2000],
+            )
+
+        session_id_raw = outer.get("session_id")
+        session_id = str(session_id_raw) if session_id_raw is not None else None
+
+        if outer.get("is_error") is True:
+            text = str(outer.get("result", ""))
+            if _looks_like_usage_limit(text):
+                return ChangeGenerationResponse(
+                    status=ProviderStatus.USAGE_LIMITED,
+                    provider_name=self.name,
+                    session_id=session_id,
+                    message="Claude Code appears to be usage-limited right now.",
+                    diagnostic=text[:2000],
+                )
+            if _looks_like_auth_required(text):
+                return ChangeGenerationResponse(
+                    status=ProviderStatus.AUTH_REQUIRED,
+                    provider_name=self.name,
+                    session_id=session_id,
+                    message="Claude Code requires authentication (try `claude login`).",
+                    diagnostic=text[:2000],
+                )
+            return ChangeGenerationResponse(
+                status=ProviderStatus.FAILED,
+                provider_name=self.name,
+                session_id=session_id,
+                message="Claude reported an error during change generation.",
+                diagnostic=text[:2000],
+            )
+
+        raw_result = outer.get("result")
+        if not isinstance(raw_result, str) or not raw_result.strip():
+            return ChangeGenerationResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                session_id=session_id,
+                message="Claude Code's response did not include a change-set result.",
+            )
+
+        inner_text = _strip_markdown_fence(raw_result)
+        try:
+            inner = json.loads(inner_text)
+        except json.JSONDecodeError:
+            return ChangeGenerationResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                session_id=session_id,
+                message="Claude's change-set result was not valid JSON.",
+                diagnostic=raw_result[:2000],
+            )
+
+        try:
+            change_set = ChangeSet.from_dict(inner)
+        except InvalidChangeSetError as exc:
+            return ChangeGenerationResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                session_id=session_id,
+                message=f"Claude's change-set response had missing or invalid fields: {exc}",
+            )
+
+        return ChangeGenerationResponse(
+            status=ProviderStatus.SUCCESS,
+            provider_name=self.name,
+            change_set=change_set,
+            session_id=session_id,
+            message="Change set generated.",
+        )
 
     def _run_prompt(self, prompt: str, *, scratch_prefix: str) -> AnalysisResponse:
         """Shared transport for both `analyze` and `reconcile`: build the

@@ -663,3 +663,73 @@ def test_v2_plan_permissions_all_automatic_and_command_ready_together(
     assert preflight.fingerprint_comparison == FingerprintComparison.MATCH
     assert preflight.eligible is True
     assert preflight.blockers == ()
+
+
+# ---------------------------------------------------------------------------
+# Unresolved plan questions -> blocked (fail closed; never auto-decided)
+# ---------------------------------------------------------------------------
+
+
+def _valid_plan_data_with_questions(questions: list[str]) -> dict:
+    data = _valid_plan_data()
+    data["questions"] = questions
+    return data
+
+
+def _build_persisted_plan_with_questions(project_root: Path, registry: ProjectRegistry, *, questions: list[str]):
+    _initialize(project_root, registry)
+    session = prepare_planning_session(project_root, "Replace the placeholder tests.")
+    plan = parse_project_plan(_valid_plan_data_with_questions(questions), goal=session.goal)
+    analyzer = _ScriptedPlanAnalyzer(
+        "claude", [PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")]
+    )
+    routed = run_planning_with_fallback(session, analyzers=[analyzer])
+    _, persisted = finalize_plan(session, routed)
+    return persisted
+
+
+def test_unresolved_questions_block_eligibility(project_root: Path, registry: ProjectRegistry):
+    persisted = _build_persisted_plan_with_questions(
+        project_root, registry, questions=["Should floats use pytest.approx?"]
+    )
+
+    preflight = compute_execution_preflight(persisted, project_root)
+
+    assert preflight.eligible is False
+    assert preflight.questions_block_execution is True
+    assert any(b.code == PreflightBlockerCode.UNRESOLVED_PLAN_QUESTIONS for b in preflight.blockers)
+    assert any("unresolved question" in r.lower() for r in preflight.blocking_reasons)
+
+
+def test_no_questions_does_not_block_eligibility(project_root: Path, registry: ProjectRegistry):
+    persisted = _build_persisted_plan_with_questions(project_root, registry, questions=[])
+
+    preflight = compute_execution_preflight(persisted, project_root)
+
+    assert preflight.questions_block_execution is False
+    assert preflight.eligible is True
+    assert not any(b.code == PreflightBlockerCode.UNRESOLVED_PLAN_QUESTIONS for b in preflight.blockers)
+
+
+def test_assumptions_and_uncertainties_never_block_eligibility(project_root: Path, registry: ProjectRegistry):
+    """Only explicit `questions` fail closed -- `assumptions`/`uncertainties`
+    are the plan's other free-text fields and must never be treated the
+    same way (see `orch.execution_preflight`'s "UNRESOLVED PLAN QUESTIONS"
+    docstring).
+    """
+    data = _valid_plan_data()
+    data["assumptions"] = ["Assumes pytest is already installed."]
+    data["uncertainties"] = ["Unclear if a build backend is configured."]
+    _initialize(project_root, registry)
+    session = prepare_planning_session(project_root, "Replace the placeholder tests.")
+    plan = parse_project_plan(data, goal=session.goal)
+    analyzer = _ScriptedPlanAnalyzer(
+        "claude", [PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")]
+    )
+    routed = run_planning_with_fallback(session, analyzers=[analyzer])
+    _, persisted = finalize_plan(session, routed)
+
+    preflight = compute_execution_preflight(persisted, project_root)
+
+    assert preflight.eligible is True
+    assert preflight.questions_block_execution is False

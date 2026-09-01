@@ -41,6 +41,21 @@ independent of, and in addition to, whatever `PermissionEngine` decided:
 Orch cannot yet verify a step complies with a human-defined rule, so it
 never treats "no code path currently checks this" as "safe to proceed."
 
+UNRESOLVED PLAN QUESTIONS: a non-empty `ProjectPlan.questions` means the
+provider itself flagged something as needing a human answer before this
+plan could proceed confidently (see `orch.plan_model.PLAN_FIELD_SPECS`'s
+"questions" field). Executing anyway would mean Orch silently deciding
+those questions FOR the human -- exactly backwards from this product's
+"automate execution, escalate consequential decisions" philosophy. This
+always blocks eligibility, regardless of how automatic every step's
+permission classification is; the only way to clear it is to re-plan
+(typically after answering the question(s) via a refined goal) so the
+resulting plan has no outstanding questions. Orch never answers a
+question on the human's behalf, and never treats `assumptions`/
+`uncertainties` (the plan's OTHER free-text fields) the same way --
+only explicit `questions` fail closed here, see `ExecutionPreflight`'s
+docstring for why those two are deliberately not conflated.
+
 FINGERPRINT: `MATCH` is required for eligibility; `CHANGED` and `UNKNOWN`
 both block, exactly like `orch.snapshot_fingerprint.compare_snapshot_fingerprints`
 documents (`UNKNOWN` is never treated as safe).
@@ -146,6 +161,7 @@ class PreflightBlockerCode(str, Enum):
     STEP_DENIED = "step_denied"
     REPLAN_REQUIRED_COMMAND_SCHEMA = "replan_required_command_schema"
     COMMAND_CWD_ESCAPES_PROJECT = "command_cwd_escapes_project"
+    UNRESOLVED_PLAN_QUESTIONS = "unresolved_plan_questions"
 
 
 @dataclass(frozen=True)
@@ -255,6 +271,7 @@ class ExecutionPreflight:
     current_fingerprint: SnapshotFingerprint
     project_identity_matches: bool
     project_rules: tuple[str, ...]
+    unresolved_questions: tuple[str, ...]
     current_permissions: tuple[PlanStepPermission, ...]
     command_replan_step_ids: tuple[str, ...]
     command_cwd_escape_step_ids: tuple[str, ...]
@@ -269,6 +286,14 @@ class ExecutionPreflight:
     @property
     def project_rules_block_execution(self) -> bool:
         return bool(self.project_rules)
+
+    @property
+    def questions_block_execution(self) -> bool:
+        """True when `ProjectPlan.questions` is non-empty -- see module
+        docstring "UNRESOLVED PLAN QUESTIONS". Deliberately independent of
+        `assumptions`/`uncertainties`, which never block eligibility.
+        """
+        return bool(self.unresolved_questions)
 
     @property
     def command_schema_blocks_execution(self) -> bool:
@@ -390,6 +415,15 @@ def compute_execution_preflight(
                 "yourself before proceeding.",
             )
         )
+    if persisted.plan.questions:
+        blockers.append(
+            PreflightBlocker(
+                PreflightBlockerCode.UNRESOLVED_PLAN_QUESTIONS,
+                f"This plan has {len(persisted.plan.questions)} unresolved question(s) needing human "
+                "clarification before it can proceed confidently. Answer them and re-plan before "
+                "executing -- Orch will not decide them automatically.",
+            )
+        )
     if denied_steps:
         step_ids = ", ".join(p.step_id for p in denied_steps)
         blockers.append(
@@ -423,6 +457,7 @@ def compute_execution_preflight(
         current_fingerprint=current_fingerprint,
         project_identity_matches=identity_matches,
         project_rules=project_rules,
+        unresolved_questions=persisted.plan.questions,
         current_permissions=current_permissions,
         command_replan_step_ids=command_replan_step_ids,
         command_cwd_escape_step_ids=command_cwd_escape_step_ids,
