@@ -8,7 +8,7 @@ import pytest
 
 from orch.errors import PlanNotFoundError, PlanStateCorruptionError
 from orch.plan_loader import get_most_recent_plan, list_plans, load_plan, parse_persisted_plan
-from orch.plan_model import parse_project_plan
+from orch.plan_model import parse_project_plan, parse_project_plan_v1
 from orch.plan_permissions import classify_plan_steps
 from orch.project_profile import build_project_profile
 from orch.project_snapshot import build_project_snapshot
@@ -25,6 +25,30 @@ def project_root(tmp_path: Path) -> Path:
 
 
 def _plan(goal: str = "Replace the placeholder tests."):
+    """A current (v2) plan -- the shape every fresh `orch plan` now saves."""
+    data = {
+        "summary": "Replace placeholder tests.",
+        "steps": [
+            {
+                "step_id": "s1",
+                "title": "Run pytest",
+                "description": "Run the test suite.",
+                "proposed_action_type": "run_tests",
+                "target_paths": [],
+                "command_spec": {"argv": ["pytest"], "cwd": ".", "purpose": "Run the test suite."},
+                "rationale": "",
+                "depends_on": [],
+            }
+        ],
+    }
+    return parse_project_plan(data, goal=goal)
+
+
+def _v1_plan(goal: str = "Replace the placeholder tests."):
+    """A historical (v1) plan -- the shape every plan saved before this
+    milestone has. See test_plan_loader.py's "V1 HISTORICAL COMPATIBILITY"
+    section below.
+    """
     data = {
         "summary": "Replace placeholder tests.",
         "steps": [
@@ -40,7 +64,7 @@ def _plan(goal: str = "Replace the placeholder tests."):
             }
         ],
     }
-    return parse_project_plan(data, goal=goal)
+    return parse_project_plan_v1(data, goal=goal)
 
 
 def _profile(project_root: Path, **overrides):
@@ -72,6 +96,22 @@ def _profile(project_root: Path, **overrides):
 
 def _persisted(project_root: Path, *, goal: str = "Replace the placeholder tests.", plan_id: str | None = None):
     plan = _plan(goal)
+    decisions = classify_plan_steps(plan, project_root)
+    fingerprint = compute_snapshot_fingerprint(build_project_snapshot(project_root), _profile(project_root))
+    return build_persisted_plan(
+        project_name="myproject",
+        project_root=str(project_root),
+        goal=goal,
+        provider_used="claude",
+        plan=plan,
+        permissions=decisions,
+        fingerprint=fingerprint,
+        plan_id=plan_id,
+    )
+
+
+def _persisted_v1(project_root: Path, *, goal: str = "Replace the placeholder tests.", plan_id: str | None = None):
+    plan = _v1_plan(goal)
     decisions = classify_plan_steps(plan, project_root)
     fingerprint = compute_snapshot_fingerprint(build_project_snapshot(project_root), _profile(project_root))
     return build_persisted_plan(
@@ -313,3 +353,134 @@ def test_list_plans_raises_on_corrupt_file_among_valid_ones(project_root: Path):
 
     with pytest.raises(PlanStateCorruptionError):
         list_plans(orch_dir)
+
+
+# ---------------------------------------------------------------------------
+# V1 HISTORICAL COMPATIBILITY: a plan saved under ProjectPlan schema v1
+# (proposed_command, no command_spec) must remain loadable for read-only
+# display, without being silently upgraded or mutated.
+# ---------------------------------------------------------------------------
+
+
+def test_v1_plan_loads_correctly_as_historical(project_root: Path):
+    orch_dir = project_root / ".orch"
+    persisted = _persisted_v1(project_root)
+    save_plan(orch_dir, persisted)
+
+    loaded = load_plan(orch_dir, persisted.plan_id)
+
+    assert loaded.plan.schema_version == 1
+    assert loaded.plan.steps[0].proposed_command == "pytest"
+    assert loaded.plan.steps[0].command_spec is None
+
+
+def test_v1_plan_is_never_upgraded_to_v2_on_load(project_root: Path):
+    """Loading a v1 plan must never mutate the saved JSON or silently
+    convert its proposed_command into a CommandSpec.
+    """
+    orch_dir = project_root / ".orch"
+    persisted = _persisted_v1(project_root)
+    path = save_plan(orch_dir, persisted)
+    before = path.read_text(encoding="utf-8")
+
+    loaded = load_plan(orch_dir, persisted.plan_id)
+
+    after = path.read_text(encoding="utf-8")
+    assert before == after
+    assert loaded.plan.schema_version == 1
+    assert loaded.plan.steps[0].command_spec is None
+
+
+def test_v1_and_v2_plans_coexist_in_the_same_plans_directory(project_root: Path):
+    orch_dir = project_root / ".orch"
+    v1 = dataclasses.replace(_persisted_v1(project_root, goal="v1 goal"), created_at="2026-01-01T00:00:00+00:00")
+    v2 = dataclasses.replace(_persisted(project_root, goal="v2 goal"), created_at="2026-01-02T00:00:00+00:00")
+    save_plan(orch_dir, v1)
+    save_plan(orch_dir, v2)
+
+    plans = list_plans(orch_dir)
+    assert [p.plan.schema_version for p in plans] == [1, 2]
+
+
+# ---------------------------------------------------------------------------
+# Historical permission cross-check hardening: a saved permission record
+# that could not possibly correspond to the saved plan is itself treated
+# as corruption -- see orch.plan_loader._cross_check_permissions_against_plan.
+# ---------------------------------------------------------------------------
+
+
+def test_parse_rejects_unrecognized_historical_action_type(project_root: Path):
+    persisted = _persisted(project_root)
+    data = persisted.to_dict()
+    data["permissions"][0]["action_type"] = "totally_fake_action"
+    with pytest.raises(PlanStateCorruptionError):
+        parse_persisted_plan(data)
+
+
+def test_parse_rejects_permission_referencing_unknown_step_id(project_root: Path):
+    persisted = _persisted(project_root)
+    data = persisted.to_dict()
+    data["permissions"][0]["step_id"] = "does-not-exist-in-plan"
+    with pytest.raises(PlanStateCorruptionError):
+        parse_persisted_plan(data)
+
+
+def test_parse_rejects_permission_action_type_mismatching_the_steps_actual_type(project_root: Path):
+    persisted = _persisted(project_root)
+    data = persisted.to_dict()
+    assert data["permissions"][0]["action_type"] == "run_tests"
+    data["permissions"][0]["action_type"] = "edit_file"
+    with pytest.raises(PlanStateCorruptionError):
+        parse_persisted_plan(data)
+
+
+def test_parse_rejects_duplicate_permission_records_for_the_same_step(project_root: Path):
+    persisted = _persisted(project_root)
+    data = persisted.to_dict()
+    data["permissions"].append(dict(data["permissions"][0]))
+    with pytest.raises(PlanStateCorruptionError):
+        parse_persisted_plan(data)
+
+
+def test_parse_rejects_permission_target_path_not_among_step_targets(project_root: Path):
+    plan_data = {
+        "summary": "Edit a file.",
+        "steps": [
+            {
+                "step_id": "s1",
+                "title": "Edit",
+                "description": "Edit a file.",
+                "proposed_action_type": "edit_file",
+                "target_paths": ["a.py"],
+                "command_spec": None,
+                "rationale": "",
+                "depends_on": [],
+            }
+        ],
+    }
+    plan = parse_project_plan(plan_data, goal="goal")
+    decisions = classify_plan_steps(plan, project_root)
+    fingerprint = compute_snapshot_fingerprint(build_project_snapshot(project_root), _profile(project_root))
+    persisted = build_persisted_plan(
+        project_name="myproject",
+        project_root=str(project_root),
+        goal="goal",
+        provider_used="claude",
+        plan=plan,
+        permissions=decisions,
+        fingerprint=fingerprint,
+    )
+    data = persisted.to_dict()
+    data["permissions"][0]["target_permissions"][0]["target_path"] = "not-a-planned-target.py"
+    with pytest.raises(PlanStateCorruptionError):
+        parse_persisted_plan(data)
+
+
+def test_permission_cross_check_still_allows_a_valid_matching_record(project_root: Path):
+    """Regression guard: the hardening above must not become so strict it
+    rejects an ordinary, correctly-saved plan.
+    """
+    persisted = _persisted(project_root)
+    data = persisted.to_dict()
+    parsed = parse_persisted_plan(data)  # must not raise
+    assert parsed.permissions[0].step_id == "s1"

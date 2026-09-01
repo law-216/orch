@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 from pathlib import Path
 
 import pytest
 
-from orch.execution_preflight import compute_execution_preflight, merge_permissions_stricter
+from orch.execution_preflight import PreflightBlockerCode, compute_execution_preflight, merge_permissions_stricter
 from orch.permissions import ActionType, PermissionEngine, PermissionOutcome
-from orch.plan_model import parse_project_plan
+from orch.plan_model import parse_project_plan, parse_project_plan_v1
 from orch.plan_permissions import PlanStepPermission, TargetPermission, classify_plan_steps
 from orch.project_finalize import finalize_project_initialization
 from orch.project_planning import finalize_plan, prepare_planning_session, run_planning_with_fallback
@@ -76,7 +77,7 @@ def _valid_plan_data() -> dict:
                 "description": "Read src/converter.py.",
                 "proposed_action_type": "read_file",
                 "target_paths": ["src/converter.py"],
-                "proposed_command": None,
+                "command_spec": None,
                 "rationale": "",
                 "depends_on": [],
             },
@@ -86,7 +87,7 @@ def _valid_plan_data() -> dict:
                 "description": "Edit tests/test_converter.py.",
                 "proposed_action_type": "edit_file",
                 "target_paths": ["tests/test_converter.py"],
-                "proposed_command": None,
+                "command_spec": None,
                 "rationale": "",
                 "depends_on": ["s1"],
             },
@@ -324,7 +325,7 @@ def test_pathless_step_classification_is_recomputed_and_merged(project_root: Pat
                     "description": "git push",
                     "proposed_action_type": "git_push",
                     "target_paths": [],
-                    "proposed_command": None,
+                    "command_spec": None,
                     "rationale": "",
                     "depends_on": [],
                 }
@@ -414,13 +415,13 @@ def test_merge_with_no_historical_counterpart_keeps_current():
 
 
 # ---------------------------------------------------------------------------
-# COMMAND SCHEMA SAFETY: a v1 command-bearing step blocks eligibility, even
-# when every other check (fingerprint, identity, project rules,
+# COMMAND SCHEMA SAFETY (v1): a v1 command-bearing step blocks eligibility,
+# even when every other check (fingerprint, identity, project rules,
 # permissions) passes cleanly.
 # ---------------------------------------------------------------------------
 
 
-def _plan_with_command_step(goal: str, command: str) -> dict:
+def _v1_plan_with_command_step(goal: str, command: str) -> dict:
     return {
         "summary": "Run the tests.",
         "steps": [
@@ -448,10 +449,10 @@ def _plan_with_command_step(goal: str, command: str) -> dict:
     }
 
 
-def _build_persisted_plan_with_command(project_root: Path, registry: ProjectRegistry, *, command: str):
+def _build_persisted_plan_with_v1_command(project_root: Path, registry: ProjectRegistry, *, command: str):
     _initialize(project_root, registry)
     session = prepare_planning_session(project_root, "Run the test suite.")
-    plan = parse_project_plan(_plan_with_command_step(session.goal, command), goal=session.goal)
+    plan = parse_project_plan_v1(_v1_plan_with_command_step(session.goal, command), goal=session.goal)
     analyzer = _ScriptedPlanAnalyzer(
         "claude", [PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")]
     )
@@ -468,13 +469,14 @@ def test_simple_looking_v1_command_still_blocks_eligibility(
     metacharacters) must never be treated as execution-ready -- simplicity
     of the string is not evidence it was ever validated as argv.
     """
-    persisted = _build_persisted_plan_with_command(project_root, registry, command=command)
+    persisted = _build_persisted_plan_with_v1_command(project_root, registry, command=command)
 
     preflight = compute_execution_preflight(persisted, project_root)
 
     assert preflight.eligible is False
     assert preflight.command_schema_blocks_execution is True
     assert preflight.command_replan_step_ids == ("s2",)
+    assert preflight.blockers[0].code == PreflightBlockerCode.REPLAN_REQUIRED_COMMAND_SCHEMA
 
 
 def test_shell_metacharacter_v1_command_is_treated_identically_to_simple_one(
@@ -497,8 +499,10 @@ def test_shell_metacharacter_v1_command_is_treated_identically_to_simple_one(
     (dangerous_root / "src" / "converter.py").write_text("x = 1\n", encoding="utf-8")
     dangerous_registry = ProjectRegistry(registry_path=tmp_path / "orch-home-dangerous" / "projects.json")
 
-    simple = _build_persisted_plan_with_command(simple_root, simple_registry, command="pytest")
-    dangerous = _build_persisted_plan_with_command(dangerous_root, dangerous_registry, command="pytest && rm -rf /")
+    simple = _build_persisted_plan_with_v1_command(simple_root, simple_registry, command="pytest")
+    dangerous = _build_persisted_plan_with_v1_command(
+        dangerous_root, dangerous_registry, command="pytest && rm -rf /"
+    )
 
     simple_preflight = compute_execution_preflight(simple, simple_root)
     dangerous_preflight = compute_execution_preflight(dangerous, dangerous_root)
@@ -511,7 +515,7 @@ def test_shell_metacharacter_v1_command_is_treated_identically_to_simple_one(
 def test_command_blocking_reason_names_replan_and_structured_schema(
     project_root: Path, registry: ProjectRegistry
 ):
-    persisted = _build_persisted_plan_with_command(project_root, registry, command="pytest")
+    persisted = _build_persisted_plan_with_v1_command(project_root, registry, command="pytest")
 
     preflight = compute_execution_preflight(persisted, project_root)
 
@@ -526,7 +530,7 @@ def test_permissions_can_still_be_all_automatic_while_command_blocks_eligibility
     """Permission classification and command-schema safety are independent
     checks -- a plan can pass permissions cleanly and still be ineligible.
     """
-    persisted = _build_persisted_plan_with_command(project_root, registry, command="pytest")
+    persisted = _build_persisted_plan_with_v1_command(project_root, registry, command="pytest")
 
     preflight = compute_execution_preflight(persisted, project_root)
 
@@ -547,3 +551,115 @@ def test_plan_with_no_command_bearing_steps_is_not_blocked_by_command_schema_saf
     assert preflight.command_replan_step_ids == ()
     assert preflight.command_schema_blocks_execution is False
     assert preflight.eligible is True
+
+
+# ---------------------------------------------------------------------------
+# COMMAND SCHEMA SAFETY (v2): a structurally-valid CommandSpec never blocks
+# eligibility by itself; only a cwd that fails to resolve inside the
+# project root does.
+# ---------------------------------------------------------------------------
+
+
+def _v2_plan_with_command_step(goal: str, *, cwd: str = ".") -> dict:
+    return {
+        "summary": "Run the tests.",
+        "steps": [
+            {
+                "step_id": "s1",
+                "title": "Inspect converter functions",
+                "description": "Read src/converter.py.",
+                "proposed_action_type": "read_file",
+                "target_paths": ["src/converter.py"],
+                "command_spec": None,
+                "rationale": "",
+                "depends_on": [],
+            },
+            {
+                "step_id": "s2",
+                "title": "Run pytest",
+                "description": "Run the test suite.",
+                "proposed_action_type": "run_tests",
+                "target_paths": [],
+                "command_spec": {"argv": ["pytest"], "cwd": cwd, "purpose": "Run the test suite."},
+                "rationale": "",
+                "depends_on": ["s1"],
+            },
+        ],
+    }
+
+
+def _build_persisted_plan_with_v2_command(project_root: Path, registry: ProjectRegistry, *, cwd: str = "."):
+    _initialize(project_root, registry)
+    session = prepare_planning_session(project_root, "Run the test suite.")
+    plan = parse_project_plan(_v2_plan_with_command_step(session.goal, cwd=cwd), goal=session.goal)
+    analyzer = _ScriptedPlanAnalyzer(
+        "claude", [PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")]
+    )
+    routed = run_planning_with_fallback(session, analyzers=[analyzer])
+    _, persisted = finalize_plan(session, routed)
+    return persisted
+
+
+def test_v2_command_bearing_step_with_safe_cwd_is_eligible(project_root: Path, registry: ProjectRegistry):
+    persisted = _build_persisted_plan_with_v2_command(project_root, registry, cwd=".")
+
+    preflight = compute_execution_preflight(persisted, project_root)
+
+    assert preflight.command_schema_blocks_execution is False
+    assert preflight.command_cwd_blocks_execution is False
+    assert preflight.command_cwd_escape_step_ids == ()
+    assert preflight.eligible is True
+    s2 = next(s for s in persisted.plan.steps if s.step_id == "s2")
+    assert s2.command_spec is not None
+    assert s2.command_spec.argv == ("pytest",)
+
+
+def test_v2_command_bearing_step_with_subdirectory_cwd_is_eligible(
+    project_root: Path, registry: ProjectRegistry
+):
+    (project_root / "src" / "subdir").mkdir(parents=True)
+    persisted = _build_persisted_plan_with_v2_command(project_root, registry, cwd="src")
+
+    preflight = compute_execution_preflight(persisted, project_root)
+
+    assert preflight.eligible is True
+
+
+@pytest.mark.skipif(os.name != "nt", reason="exercises a Windows directory junction specifically")
+def test_v2_command_cwd_escaping_via_junction_is_blocked(project_root: Path, registry: ProjectRegistry, tmp_path: Path):
+    """A CommandSpec.cwd that is syntactically project-relative (no
+    absolute path, no '..') can still escape the project at execution
+    time if a path component is a symlink/junction pointing elsewhere --
+    see orch.execution_preflight's "COMMAND SCHEMA SAFETY" and
+    orch.change_set_validator's identical defense.
+    """
+    import subprocess
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    junction = project_root / "redirected"
+    result = subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), str(outside)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+    persisted = _build_persisted_plan_with_v2_command(project_root, registry, cwd="redirected")
+
+    preflight = compute_execution_preflight(persisted, project_root)
+
+    assert preflight.command_cwd_blocks_execution is True
+    assert preflight.command_cwd_escape_step_ids == ("s2",)
+    assert preflight.eligible is False
+    assert preflight.blockers[0].code == PreflightBlockerCode.COMMAND_CWD_ESCAPES_PROJECT
+
+
+def test_v2_plan_permissions_all_automatic_and_command_ready_together(
+    project_root: Path, registry: ProjectRegistry
+):
+    persisted = _build_persisted_plan_with_v2_command(project_root, registry, cwd=".")
+
+    preflight = compute_execution_preflight(persisted, project_root)
+
+    assert all(p.outcome == PermissionOutcome.AUTOMATIC for p in preflight.current_permissions)
+    assert preflight.fingerprint_comparison == FingerprintComparison.MATCH
+    assert preflight.eligible is True
+    assert preflight.blockers == ()

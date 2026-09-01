@@ -466,7 +466,7 @@ def _plan(goal: str = "Do the thing."):
                 "description": "Do something.",
                 "proposed_action_type": "read_file",
                 "target_paths": [],
-                "proposed_command": None,
+                "command_spec": None,
                 "rationale": "",
                 "depends_on": [],
             }

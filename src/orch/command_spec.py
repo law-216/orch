@@ -12,31 +12,35 @@ hand such a string to `subprocess.run(..., shell=True)`. `CommandSpec.argv`
 is the alternative a future executor requires: `subprocess.run(argv,
 shell=False)`, so nothing is ever interpreted by a shell.
 
-SCHEMA-VERSION DECISION (ProjectPlan v1 vs. a future v2): this module
-deliberately provides NO function that converts a `PlanStep.proposed_command`
-string into a `CommandSpec` -- not even for a string that looks
-unambiguous (`"pytest"`, `"npm test"`, `"python -m pytest"`). A ProjectPlan
-schema v1 `proposed_command` was produced as human-readable planning text
-under a schema that never promised anything about tokenization; treating
-it as trusted argv would be an implicit, silent schema upgrade that never
-actually happened. This holds regardless of how simple or shell-metacharacter-free
-the string looks -- simplicity of a v1 string is not evidence it was ever
-validated as argv, so no special case exists for it here.
+SCHEMA-VERSION DECISION (ProjectPlan v1 vs. v2 -- see `orch.plan_model`'s
+"SCHEMA VERSIONING" for the full picture): this module deliberately
+provides NO function that converts a `PlanStep.proposed_command` string
+into a `CommandSpec` -- not even for a string that looks unambiguous
+(`"pytest"`, `"npm test"`, `"python -m pytest"`). A ProjectPlan schema v1
+`proposed_command` was produced as human-readable planning text under a
+schema that never promised anything about tokenization; treating it as
+trusted argv would be an implicit, silent schema upgrade that never
+actually happened. This holds regardless of how simple or
+shell-metacharacter-free the string looks -- simplicity of a v1 string is
+not evidence it was ever validated as argv, so no special case exists for
+it here, and this remains true even now that v2 exists:
 
-    v1 (current): `proposed_command` is a planning-only free-text
-        proposal. A step whose action requires running a command but only
-        has a v1 `proposed_command` is NOT execution-ready -- see
-        `orch.execution_preflight`, which blocks such a plan's eligibility
-        entirely (never discovered only later, after a `RunRecord` already
-        exists -- see `orch.run_creation`).
-    v2 (future, NOT implemented in this milestone): a provider would emit
-        a structured `CommandSpec` directly as part of the plan response,
-        and only THAT structured, validated `CommandSpec` would ever be
-        eligible for execution. `PLAN_SCHEMA_VERSION` would bump then, once
-        something actually produces the new field -- see
-        `orch.plan_model`'s module docstring. This milestone does not
-        implement that provider-facing schema change; `CommandSpec` exists
-        now purely as the target shape a v2 provider will need to satisfy.
+    v1 (historical, permanently read-only): `proposed_command` is a
+        planning-only free-text proposal. A step whose action requires
+        running a command but only has a v1 `proposed_command` is NOT
+        execution-ready -- see `orch.execution_preflight`, which blocks
+        such a plan's eligibility entirely (never discovered only later,
+        after a `RunRecord` already exists -- see `orch.run_creation`).
+        Re-planning under v2 is the only way to clear this; nothing ever
+        converts the old string.
+    v2 (current): a provider emits a structured `CommandSpec` directly, as
+        `PlanStep.command_spec`, as part of the plan response --
+        `orch.plan_model.parse_project_plan_v2` structurally validates it
+        (via `CommandSpec.from_dict`) and requires it exactly for the
+        action types in `orch.plan_model.COMMAND_BEARING_ACTION_TYPES`.
+        `orch.run_creation.create_run_from_plan` copies that already-validated
+        `CommandSpec` into a `RunRecord` verbatim -- no derivation, no
+        tokenization, no reinterpretation, ever.
 """
 
 from __future__ import annotations

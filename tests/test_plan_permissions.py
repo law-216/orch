@@ -5,7 +5,16 @@ from pathlib import Path
 import pytest
 
 from orch.permissions import ActionType, PermissionOutcome
-from orch.plan_model import ProjectPlan, parse_project_plan
+
+# classify_plan_steps/render_plan_preview are version-agnostic (they only
+# read proposed_action_type/target_paths/command_spec/proposed_command --
+# see orch.plan_permissions) -- these fixtures use v1-shaped plan data
+# throughout since that predates and is unaffected by ProjectPlan v2's
+# stricter step schema (e.g. its pathless "run_tests" steps below have no
+# command at all, which v1 permits but v2 would reject as missing a
+# required command_spec). See test_plan_permissions_v2.py for equivalent
+# coverage using v2/CommandSpec-bearing plans.
+from orch.plan_model import ProjectPlan, parse_project_plan_v1 as parse_project_plan
 from orch.plan_permissions import (
     TargetPermission,
     classify_plan_step,
@@ -685,3 +694,65 @@ def test_real_smoke_plan_regression(project_root: Path):
 
     # No project files were modified by classification/rendering.
     assert (project_root / "pyproject.toml").read_text(encoding="utf-8") == ""
+
+
+# ---------------------------------------------------------------------------
+# render_plan_preview: v2 command_spec display (structured argv, not raw
+# proposed_command) -- see orch.plan_permissions._format_command_spec_for_display.
+# ---------------------------------------------------------------------------
+
+
+def test_render_plan_preview_shows_v2_command_spec_but_never_runs_it(project_root: Path, monkeypatch):
+    from orch.plan_model import parse_project_plan_v2
+
+    monkeypatch.setattr(
+        __import__("subprocess"),
+        "run",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not execute")),
+    )
+    data = {
+        "summary": "Summary.",
+        "steps": [
+            {
+                "step_id": "s1",
+                "title": "Run pytest",
+                "description": "Run the test suite.",
+                "proposed_action_type": "run_tests",
+                "target_paths": [],
+                "command_spec": {"argv": ["pytest", "-q"], "cwd": ".", "purpose": "Run tests."},
+                "rationale": "",
+                "depends_on": [],
+            }
+        ],
+    }
+    plan = parse_project_plan_v2(data, goal="goal")
+    decisions = classify_plan_steps(plan, project_root)
+    text = render_plan_preview(plan, decisions)
+
+    assert "pytest -q" in text
+    assert "not executed" in text.lower()
+
+
+def test_render_plan_preview_quotes_v2_command_spec_arguments_with_spaces(project_root: Path):
+    from orch.plan_model import parse_project_plan_v2
+
+    data = {
+        "summary": "Summary.",
+        "steps": [
+            {
+                "step_id": "s1",
+                "title": "Commit",
+                "description": "Run a command with a spaced argument.",
+                "proposed_action_type": "run_command",
+                "target_paths": [],
+                "command_spec": {"argv": ["git", "commit", "-m", "fix bug"], "cwd": "."},
+                "rationale": "",
+                "depends_on": [],
+            }
+        ],
+    }
+    plan = parse_project_plan_v2(data, goal="goal")
+    decisions = classify_plan_steps(plan, project_root)
+    text = render_plan_preview(plan, decisions)
+
+    assert 'git commit -m "fix bug"' in text

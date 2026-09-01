@@ -860,7 +860,7 @@ def _valid_plan_payload(**overrides: object) -> dict[str, object]:
                 "description": "Read src/converter.py.",
                 "proposed_action_type": "read_file",
                 "target_paths": ["src/converter.py"],
-                "proposed_command": None,
+                "command_spec": None,
                 "rationale": "",
                 "depends_on": [],
             }
@@ -930,7 +930,7 @@ def test_plan_unknown_action_type_gives_invalid_response(basic_project: Path):
                 "description": "...",
                 "proposed_action_type": "launch_missiles",
                 "target_paths": [],
-                "proposed_command": None,
+                "command_spec": None,
                 "rationale": "",
                 "depends_on": [],
             }
@@ -959,6 +959,100 @@ def test_plan_ai_supplied_permission_field_gives_invalid_response(basic_project:
     """
     payload = _valid_plan_payload()
     payload["permission"] = "automatic"
+    completed = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout=_outer_json(result=json.dumps(payload)), stderr=""
+    )
+    analyzer, _ = _make_analyzer(runner=_RecordingRunner(completed))
+    snapshot = build_project_snapshot(basic_project)
+    request = PlanRequest(goal="goal", project=_profile(basic_project), snapshot=snapshot)
+
+    response = analyzer.plan(request)
+
+    assert response.status == ProviderStatus.INVALID_RESPONSE
+    assert response.plan is None
+
+
+def test_plan_v1_shaped_response_is_rejected_for_a_new_planning_request(basic_project: Path):
+    """A NEW planning call always validates against the CURRENT (v2)
+    schema -- a response shaped like the historical v1 schema (raw
+    proposed_command instead of a structured command_spec) is schema
+    drift, not a harmless legacy form, and must be retried/failed like any
+    other malformed response.
+    """
+    payload = _valid_plan_payload(
+        steps=[
+            {
+                "step_id": "s1",
+                "title": "Run tests",
+                "description": "...",
+                "proposed_action_type": "run_tests",
+                "target_paths": [],
+                "proposed_command": "pytest",
+                "rationale": "",
+                "depends_on": [],
+            }
+        ]
+    )
+    completed = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout=_outer_json(result=json.dumps(payload)), stderr=""
+    )
+    analyzer, _ = _make_analyzer(runner=_RecordingRunner(completed))
+    snapshot = build_project_snapshot(basic_project)
+    request = PlanRequest(goal="goal", project=_profile(basic_project), snapshot=snapshot)
+
+    response = analyzer.plan(request)
+
+    assert response.status == ProviderStatus.INVALID_RESPONSE
+    assert response.plan is None
+
+
+def test_plan_missing_required_command_spec_gives_invalid_response(basic_project: Path):
+    """A command-bearing step (run_tests, run_build, run_linter,
+    run_command, install_dependency) with no command_spec at all is
+    INVALID_RESPONSE -- Orch never falls back to guessing a command.
+    """
+    payload = _valid_plan_payload(
+        steps=[
+            {
+                "step_id": "s1",
+                "title": "Run tests",
+                "description": "...",
+                "proposed_action_type": "run_tests",
+                "target_paths": [],
+                "command_spec": None,
+                "rationale": "",
+                "depends_on": [],
+            }
+        ]
+    )
+    completed = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout=_outer_json(result=json.dumps(payload)), stderr=""
+    )
+    analyzer, _ = _make_analyzer(runner=_RecordingRunner(completed))
+    snapshot = build_project_snapshot(basic_project)
+    request = PlanRequest(goal="goal", project=_profile(basic_project), snapshot=snapshot)
+
+    response = analyzer.plan(request)
+
+    assert response.status == ProviderStatus.INVALID_RESPONSE
+    assert response.plan is None
+
+
+def test_plan_malformed_command_spec_gives_invalid_response(basic_project: Path):
+    payload = _valid_plan_payload(
+        steps=[
+            {
+                "step_id": "s1",
+                "title": "Run tests",
+                "description": "...",
+                "proposed_action_type": "run_tests",
+                "target_paths": [],
+                "command_spec": {"argv": [], "cwd": "."},
+                "rationale": "",
+                "depends_on": [],
+            }
+        ]
+    )
     completed = subprocess.CompletedProcess(
         args=[], returncode=0, stdout=_outer_json(result=json.dumps(payload)), stderr=""
     )
@@ -1013,7 +1107,7 @@ def test_plan_does_not_target_project_root_or_add_dir(basic_project: Path):
     assert str(basic_project.resolve()) not in " ".join(command)
 
 
-def test_plan_proposed_commands_are_never_executed(basic_project: Path):
+def test_plan_command_specs_are_never_executed(basic_project: Path):
     payload = _valid_plan_payload(
         steps=[
             {
@@ -1022,7 +1116,7 @@ def test_plan_proposed_commands_are_never_executed(basic_project: Path):
                 "description": "...",
                 "proposed_action_type": "run_tests",
                 "target_paths": [],
-                "proposed_command": "rm -rf /this-should-never-run",
+                "command_spec": {"argv": ["rm", "-rf", "/this-should-never-run"], "cwd": ".", "purpose": ""},
                 "rationale": "",
                 "depends_on": [],
             }
@@ -1039,6 +1133,7 @@ def test_plan_proposed_commands_are_never_executed(basic_project: Path):
     response = analyzer.plan(request)
 
     assert response.status == ProviderStatus.SUCCESS
+    assert response.plan.steps[0].command_spec.argv == ("rm", "-rf", "/this-should-never-run")
     assert len(recorder.calls) == 1
     for call in recorder.calls:
         command_str = " ".join(str(c) for c in call["command"])

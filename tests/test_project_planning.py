@@ -71,6 +71,11 @@ def _initialize(project_root: Path, registry: ProjectRegistry) -> None:
 
 
 def _valid_plan_data() -> dict:
+    """A current (v2) plan response -- see orch.plan_model's "SCHEMA
+    VERSIONING". This is what a real, successful analyzer plan() call
+    produces today (orch.plan_model.parse_project_plan is
+    parse_project_plan_v2).
+    """
     return {
         "summary": "Replace placeholder tests with real converter tests.",
         "steps": [
@@ -80,7 +85,7 @@ def _valid_plan_data() -> dict:
                 "description": "Read src/converter.py.",
                 "proposed_action_type": "read_file",
                 "target_paths": ["src/converter.py"],
-                "proposed_command": None,
+                "command_spec": None,
                 "rationale": "",
                 "depends_on": [],
             },
@@ -90,7 +95,7 @@ def _valid_plan_data() -> dict:
                 "description": "Edit tests/test_converter.py.",
                 "proposed_action_type": "edit_file",
                 "target_paths": ["tests/test_converter.py"],
-                "proposed_command": None,
+                "command_spec": None,
                 "rationale": "",
                 "depends_on": ["s1"],
             },
@@ -100,7 +105,7 @@ def _valid_plan_data() -> dict:
                 "description": "Run the test suite.",
                 "proposed_action_type": "run_tests",
                 "target_paths": [],
-                "proposed_command": "pytest",
+                "command_spec": {"argv": ["pytest"], "cwd": ".", "purpose": "Run the test suite."},
                 "rationale": "",
                 "depends_on": ["s2"],
             },
@@ -384,7 +389,7 @@ def test_project_rules_cannot_weaken_a_consequential_classification(
                 "description": "git push",
                 "proposed_action_type": "git_push",
                 "target_paths": [],
-                "proposed_command": None,
+                "command_spec": None,
                 "rationale": "",
                 "depends_on": [],
             },
@@ -394,7 +399,7 @@ def test_project_rules_cannot_weaken_a_consequential_classification(
                 "description": "deploy",
                 "proposed_action_type": "deploy",
                 "target_paths": [],
-                "proposed_command": None,
+                "command_spec": None,
                 "rationale": "",
                 "depends_on": [],
             },

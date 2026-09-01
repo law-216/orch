@@ -11,19 +11,23 @@ Every step starts `StepStatus.PENDING` and the run itself starts
 `RunStatus.READY` -- nothing has run yet, and nothing here is an executor
 (none exists yet).
 
-NO V1 COMMAND DERIVATION: this module never converts a `PlanStep.proposed_command`
-string into a `CommandSpec` -- see `orch.command_spec`'s "SCHEMA-VERSION
-DECISION" for why that conversion does not exist anywhere in this
-milestone. `RunStepState.command_spec` is therefore always `None` here;
-`command_requires_replan` is set directly from whether the step even has a
-`proposed_command`, purely as informational state on the created record.
-The actual GATE is `orch.execution_preflight.ExecutionPreflight`, which
-already refuses eligibility for any plan containing a command-bearing step
-(see its "COMMAND SCHEMA SAFETY" section) -- by the time a `RunRecord` is
-ever built here, `preflight.eligible` being True already means no step in
-`persisted.plan.steps` has a non-null `proposed_command`, so this
-computation is redundant defense-in-depth, not the primary safety
-mechanism.
+NO DERIVATION, NO TOKENIZATION, NO REINTERPRETATION: `RunStepState.command_spec`
+is populated ONLY by copying an already-validated v2
+`PlanStep.command_spec` verbatim -- never by converting a v1
+`PlanStep.proposed_command` string (see `orch.command_spec`'s
+"SCHEMA-VERSION DECISION" for why that conversion does not exist anywhere
+in this milestone). This is safe specifically because
+`orch.execution_preflight.ExecutionPreflight` already refuses eligibility
+for a v1 plan with any command-bearing step (see its "COMMAND SCHEMA
+SAFETY" section) -- by the time a `RunRecord` is ever built here,
+`preflight.eligible` being True already guarantees every
+`persisted.plan.steps[i].command_spec` (if any) came from a v2 plan and
+was already structurally validated by `orch.plan_model`'s strict v2
+parser, and every `command_spec.cwd` already resolves inside the current
+project root (also preflight-checked). `command_requires_replan` mirrors
+whether a v1 step has a `proposed_command` at all -- purely informational
+state, since (as above) a `RunRecord` is never actually built for such a
+plan.
 """
 
 from __future__ import annotations
@@ -49,17 +53,20 @@ def _utc_now_iso() -> str:
 def _build_step_state(step: PlanStep) -> RunStepState:
     """Build the initial, pending `RunStepState` for one `PlanStep`.
 
-    `command_spec` is always `None` -- see module docstring "NO V1 COMMAND
-    DERIVATION". `command_requires_replan` simply mirrors whether the step
-    has a (v1, planning-only) `proposed_command` at all; in practice this
-    is always `False` for any step in a `RunRecord` actually built here,
-    because `ExecutionPreflight` already blocks eligibility for a plan
-    with any command-bearing step before this function ever runs.
+    `command_spec` is copied directly from `step.command_spec` -- a v2
+    step's already-validated, structured `CommandSpec`, verbatim, with no
+    derivation of any kind. For a v1 step, `step.command_spec` is always
+    `None` by construction (see `orch.plan_model`), so this is a no-op for
+    v1; `command_requires_replan` mirrors whether the step has a (v1,
+    planning-only) `proposed_command` at all -- in practice always `False`
+    for any step in a `RunRecord` actually built here, because
+    `ExecutionPreflight` already blocks eligibility for a v1 plan with any
+    command-bearing step before this function ever runs.
     """
     return RunStepState(
         step_id=step.step_id,
         status=StepStatus.PENDING,
-        command_spec=None,
+        command_spec=step.command_spec,
         command_requires_replan=step.proposed_command is not None,
     )
 

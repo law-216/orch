@@ -11,9 +11,9 @@ Exercises the full foundation pipeline this milestone builds:
         -> RunRecord (READY, every step PENDING) -- only when eligible
         -> saved run state, reloaded strictly
 
-TWO fixtures are exercised:
+THREE fixtures are exercised:
 
-    1. The original plan, whose `run_tests` step carries a v1
+    1. A v1 historical plan, whose `run_tests` step carries a v1
        `proposed_command = "pytest"`. Planning, plan loading, the
        fingerprint, and permission classification are all still valid --
        but `ExecutionPreflight` must report the plan as NOT eligible,
@@ -21,11 +21,16 @@ TWO fixtures are exercised:
        execution-safe contract (see `orch.execution_preflight`'s "COMMAND
        SCHEMA SAFETY" and `orch.command_spec`'s "SCHEMA-VERSION DECISION").
        `create_run_from_plan` must refuse to build a `RunRecord` for it.
-    2. A second plan with no command-bearing steps at all, which remains
-       fully eligible and produces a READY `RunRecord` -- proving the
-       foundation machinery still works end-to-end once a real structured
-       command schema (a future ProjectPlan v2) exists to satisfy this
-       gate for command-bearing steps too.
+    2. A v1 plan with no command-bearing steps at all, which remains fully
+       eligible and produces a READY `RunRecord` -- proving the
+       foundation machinery itself is sound; only command-bearing v1
+       steps are blocked.
+    3. A CURRENT (v2) plan with a `run_tests` step carrying a structured
+       `CommandSpec(argv=["pytest"], cwd=".")` -- the scenario ProjectPlan
+       v2 exists to make execution-ready. This one clears EVERY
+       foundation-level check, including command-schema readiness, and
+       produces a genuine READY `RunRecord` whose step carries the
+       already-validated `CommandSpec` verbatim.
 
 No source or test file is ever modified, and no command (in particular
 `pytest`) is ever actually run -- everything past `orch plan` remains
@@ -39,9 +44,11 @@ from pathlib import Path
 
 import pytest
 
-from orch.execution_preflight import compute_execution_preflight
+from orch.errors import RunNotEligibleError
+from orch.execution_preflight import PreflightBlockerCode, compute_execution_preflight
 from orch.permissions import PermissionOutcome
 from orch.plan_loader import load_plan
+from orch.plan_model import parse_project_plan, parse_project_plan_v1
 from orch.project_finalize import finalize_project_initialization
 from orch.project_planning import finalize_plan, prepare_planning_session, run_planning_with_fallback
 from orch.project_profile import build_project_profile
@@ -56,8 +63,6 @@ from orch.providers.base import (
     ProviderStatus,
     ReconciliationRequest,
 )
-from orch.errors import RunNotEligibleError
-from orch.plan_model import parse_project_plan
 from orch.run_creation import create_run_from_plan
 from orch.run_loader import load_run
 from orch.run_model import RunStatus, StepStatus
@@ -130,7 +135,7 @@ class _ScriptedPlanAnalyzer(ProjectAnalyzer):
         return self._responses.pop(0)
 
 
-def _valid_plan_data() -> dict:
+def _v1_plan_data() -> dict:
     return {
         "summary": "Replace placeholder tests with real converter tests.",
         "steps": [
@@ -169,13 +174,65 @@ def _valid_plan_data() -> dict:
     }
 
 
-def _safe_plan_data() -> dict:
-    """The same fixture, minus the command-bearing `run_tests` step -- no
+def _v1_safe_plan_data() -> dict:
+    """The v1 fixture, minus the command-bearing `run_tests` step -- no
     step anywhere in this plan has a non-null `proposed_command`.
     """
-    data = _valid_plan_data()
+    data = _v1_plan_data()
     data["steps"] = [s for s in data["steps"] if s["proposed_action_type"] != "run_tests"]
     return data
+
+
+def _v2_plan_data() -> dict:
+    """The CURRENT (v2) temperature-converter plan: same scenario, with a
+    structured CommandSpec instead of a raw proposed_command string.
+    """
+    return {
+        "summary": "Replace placeholder tests with real converter tests.",
+        "steps": [
+            {
+                "step_id": "s1",
+                "title": "Inspect converter functions",
+                "description": "Read src/converter.py.",
+                "proposed_action_type": "read_file",
+                "target_paths": ["src/converter.py"],
+                "command_spec": None,
+                "rationale": "",
+                "depends_on": [],
+            },
+            {
+                "step_id": "s2",
+                "title": "Inspect existing tests",
+                "description": "Read tests/test_converter.py.",
+                "proposed_action_type": "read_file",
+                "target_paths": ["tests/test_converter.py"],
+                "command_spec": None,
+                "rationale": "",
+                "depends_on": [],
+            },
+            {
+                "step_id": "s3",
+                "title": "Replace placeholder tests",
+                "description": "Edit tests/test_converter.py.",
+                "proposed_action_type": "edit_file",
+                "target_paths": ["tests/test_converter.py"],
+                "command_spec": None,
+                "rationale": "",
+                "depends_on": ["s1", "s2"],
+            },
+            {
+                "step_id": "s4",
+                "title": "Run pytest",
+                "description": "Run the test suite.",
+                "proposed_action_type": "run_tests",
+                "target_paths": ["tests/test_converter.py"],
+                "command_spec": {"argv": ["pytest"], "cwd": ".", "purpose": "Run the project's pytest suite."},
+                "rationale": "",
+                "depends_on": ["s3"],
+            },
+        ],
+        "verification_strategy": "Run pytest and confirm all tests pass.",
+    }
 
 
 def test_v1_command_bearing_plan_is_not_execution_eligible(
@@ -185,9 +242,9 @@ def test_v1_command_bearing_plan_is_not_execution_eligible(
     classification are all still valid for this plan -- but its
     `run_tests` step carries a v1 `proposed_command = "pytest"`, which has
     no execution-safe contract. `ExecutionPreflight` must report the plan
-    ineligible, and `create_run_from_plan` must refuse it, rather than a
-    READY `RunRecord` being fabricated that a future GUI could offer to
-    "Start."
+    ineligible, with a structured code, and `create_run_from_plan` must
+    refuse it, rather than a READY `RunRecord` being fabricated that a
+    future GUI could offer to "Start."
     """
 
     def _boom(*args, **kwargs):
@@ -203,9 +260,9 @@ def test_v1_command_bearing_plan_is_not_execution_eligible(
     # --- orch init ---------------------------------------------------
     _initialize(project_root, registry)
 
-    # --- orch plan -----------------------------------------------------
+    # --- orch plan (v1, historical) ---------------------------------------
     session = prepare_planning_session(project_root, "Replace the placeholder tests with real converter tests.")
-    plan = parse_project_plan(_valid_plan_data(), goal=session.goal)
+    plan = parse_project_plan_v1(_v1_plan_data(), goal=session.goal)
     analyzer = _ScriptedPlanAnalyzer(
         "claude", [PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")]
     )
@@ -221,6 +278,7 @@ def test_v1_command_bearing_plan_is_not_execution_eligible(
     save_plan(orch_dir, persisted)
     reloaded_plan = load_plan(orch_dir, persisted.plan_id)
     assert reloaded_plan.plan_id == persisted.plan_id
+    assert reloaded_plan.plan.schema_version == 1
 
     # --- execution preflight --------------------------------------------
     preflight = compute_execution_preflight(reloaded_plan, project_root)
@@ -231,10 +289,12 @@ def test_v1_command_bearing_plan_is_not_execution_eligible(
     assert preflight.project_rules_block_execution is False
     assert all(p.outcome == PermissionOutcome.AUTOMATIC for p in preflight.current_permissions)
 
-    # BUT: not eligible, specifically because of the v1 command step.
+    # BUT: not eligible, specifically because of the v1 command step --
+    # with a structured code a GUI can switch on, not just English text.
     assert preflight.eligible is False
     assert preflight.command_schema_blocks_execution is True
     assert preflight.command_replan_step_ids == ("s3",)
+    assert preflight.blockers[0].code == PreflightBlockerCode.REPLAN_REQUIRED_COMMAND_SCHEMA
     assert any(
         "schema v1" in reason and "re-plan" in reason.lower() for reason in preflight.blocking_reasons
     )
@@ -273,9 +333,9 @@ def test_command_free_v1_plan_is_execution_eligible_and_produces_a_ready_run(
     # --- orch init ---------------------------------------------------
     _initialize(project_root, registry)
 
-    # --- orch plan -----------------------------------------------------
+    # --- orch plan (v1, historical) ---------------------------------------
     session = prepare_planning_session(project_root, "Replace the placeholder tests with real converter tests.")
-    plan = parse_project_plan(_safe_plan_data(), goal=session.goal)
+    plan = parse_project_plan_v1(_v1_safe_plan_data(), goal=session.goal)
     analyzer = _ScriptedPlanAnalyzer(
         "claude", [PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")]
     )
@@ -300,6 +360,7 @@ def test_command_free_v1_plan_is_execution_eligible_and_produces_a_ready_run(
     assert all(p.outcome == PermissionOutcome.AUTOMATIC for p in preflight.current_permissions)
     assert preflight.eligible is True
     assert preflight.blocking_reasons == ()
+    assert preflight.blockers == ()
 
     # --- run creation ----------------------------------------------------
     run = create_run_from_plan(reloaded_plan, preflight)
@@ -316,6 +377,94 @@ def test_command_free_v1_plan_is_execution_eligible_and_produces_a_ready_run(
     assert reloaded_run == run
 
     # --- nothing in src/ or tests/ was ever touched -----------------------
+    project_files_after = {
+        p: p.read_bytes() for p in project_root.rglob("*") if p.is_file() and ".orch" not in p.parts
+    }
+    assert project_files_before == project_files_after
+
+
+def test_v2_temperature_converter_plan_with_command_spec_is_execution_eligible(
+    project_root: Path, registry: ProjectRegistry, monkeypatch
+):
+    """The CURRENT (v2) scenario: a `run_tests` step carrying a structured,
+    validated `CommandSpec(argv=["pytest"], cwd=".")`. This is what
+    ProjectPlan v2 exists to make possible -- every foundation-level check,
+    INCLUDING command-schema readiness, clears, and a genuine READY
+    `RunRecord` is produced whose step carries the already-validated
+    `CommandSpec` verbatim. `pytest` is still never actually run.
+    """
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("No command may ever be executed during this milestone's pipeline")
+
+    monkeypatch.setattr(subprocess, "run", _boom)
+    monkeypatch.setattr(subprocess, "Popen", _boom)
+
+    project_files_before = {
+        p: p.read_bytes() for p in project_root.rglob("*") if p.is_file() and ".orch" not in p.parts
+    }
+
+    # --- orch init ---------------------------------------------------
+    _initialize(project_root, registry)
+
+    # --- orch plan (v2, current) -------------------------------------------
+    session = prepare_planning_session(project_root, "Replace the placeholder tests with real converter tests.")
+    plan = parse_project_plan(_v2_plan_data(), goal=session.goal)
+    assert plan.schema_version == 2
+    analyzer = _ScriptedPlanAnalyzer(
+        "claude", [PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")]
+    )
+    routed = run_planning_with_fallback(session, analyzers=[analyzer])
+    decisions, persisted = finalize_plan(session, routed)
+
+    # Strict v2 parse succeeds; all targets classified AUTOMATIC.
+    assert all(d.outcome == PermissionOutcome.AUTOMATIC for d in decisions)
+    assert persisted.project_rules == ()
+
+    # Plan loading: valid, still v2.
+    orch_dir = project_root / ".orch"
+    save_plan(orch_dir, persisted)
+    reloaded_plan = load_plan(orch_dir, persisted.plan_id)
+    assert reloaded_plan.plan.schema_version == 2
+
+    # --- execution preflight --------------------------------------------
+    preflight = compute_execution_preflight(reloaded_plan, project_root)
+
+    assert preflight.fingerprint_comparison == FingerprintComparison.MATCH
+    assert preflight.project_identity_matches is True
+    assert preflight.project_rules_block_execution is False
+    assert all(p.outcome == PermissionOutcome.AUTOMATIC for p in preflight.current_permissions)
+    assert preflight.command_schema_blocks_execution is False
+    assert preflight.command_cwd_blocks_execution is False
+    assert preflight.eligible is True
+    assert preflight.blockers == ()
+
+    # --- run creation ----------------------------------------------------
+    run = create_run_from_plan(reloaded_plan, preflight)
+
+    assert run.status == RunStatus.READY
+    assert len(run.steps) == 4
+    assert all(s.status == StepStatus.PENDING for s in run.steps)
+
+    s4 = next(s for s in run.steps if s.step_id == "s4")
+    assert s4.command_spec is not None
+    assert s4.command_spec.argv == ("pytest",)
+    assert s4.command_spec.cwd == "."
+    assert s4.command_requires_replan is False
+
+    # Every non-command step still has no CommandSpec.
+    for step in run.steps:
+        if step.step_id != "s4":
+            assert step.command_spec is None
+
+    # --- run persistence --------------------------------------------------
+    saved_path = save_run(orch_dir, run)
+    assert saved_path.is_relative_to(orch_dir / "state" / "runs")
+    reloaded_run = load_run(orch_dir, run.run_id)
+    assert reloaded_run == run
+    assert reloaded_run.steps[3].command_spec.argv == ("pytest",)
+
+    # --- pytest was never executed, and nothing in src/ or tests/ changed -
     project_files_after = {
         p: p.read_bytes() for p in project_root.rglob("*") if p.is_file() and ".orch" not in p.parts
     }

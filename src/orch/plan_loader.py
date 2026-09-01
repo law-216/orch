@@ -21,10 +21,27 @@ import json
 from pathlib import Path
 
 from orch.errors import InvalidPlanResponseError, PlanNotFoundError, PlanStateCorruptionError
-from orch.plan_model import PLAN_SCHEMA_VERSION, ProjectPlan, parse_project_plan
+from orch.plan_model import (
+    PLAN_SCHEMA_VERSION_V1,
+    PLAN_SCHEMA_VERSION_V2,
+    ProjectPlan,
+    parse_project_plan_v1,
+    parse_project_plan_v2,
+)
 from orch.plan_permissions import PlanStepPermission
 from orch.snapshot_fingerprint import SnapshotFingerprint
 from orch.state import PLAN_STATE_SCHEMA_VERSION, PersistedPlan, plans_dir
+
+# Every nested `plan.schema_version` this Orch version can still load,
+# mapped to the parser that understands it -- see `orch.plan_model`'s
+# "SCHEMA VERSIONING". Both stay loadable forever: v1 for historical
+# display (see `orch.execution_preflight`, which permanently blocks a v1
+# command-bearing plan rather than trusting a silent upgrade), v2 as the
+# current schema. A future v3 adds a third entry here, never replaces one.
+_NESTED_PLAN_PARSERS: dict[int, object] = {
+    PLAN_SCHEMA_VERSION_V1: parse_project_plan_v1,
+    PLAN_SCHEMA_VERSION_V2: parse_project_plan_v2,
+}
 
 # Every top-level key a saved plan file may contain -- exactly
 # `PersistedPlan.to_dict`'s keys. An unrecognized key fails closed rather
@@ -83,15 +100,17 @@ def _parse_nested_project_plan(data: object, *, expected_goal: str) -> ProjectPl
     """
     obj = _require_dict(data, context="Saved plan field 'plan'")
     raw_schema_version = obj.get("schema_version")
-    if raw_schema_version != PLAN_SCHEMA_VERSION:
+    parser = _NESTED_PLAN_PARSERS.get(raw_schema_version)  # type: ignore[arg-type]
+    if parser is None:
+        supported = ", ".join(str(v) for v in sorted(_NESTED_PLAN_PARSERS))
         raise PlanStateCorruptionError(
             f"Saved plan's nested 'plan.schema_version' is {raw_schema_version!r}, but this version of "
-            f"Orch only understands ProjectPlan schema_version {PLAN_SCHEMA_VERSION}. This plan cannot "
-            "be safely loaded and must be re-created."
+            f"Orch only understands ProjectPlan schema_version(s) {supported}. This plan cannot be "
+            "safely loaded and must be re-created."
         )
     remainder = {k: v for k, v in obj.items() if k not in _NESTED_PLAN_EXTRA_KEYS}
     try:
-        return parse_project_plan(remainder, goal=expected_goal)
+        return parser(remainder, goal=expected_goal)
     except InvalidPlanResponseError as exc:
         raise PlanStateCorruptionError(f"Saved plan field 'plan' is not a valid ProjectPlan: {exc}") from exc
 
@@ -100,6 +119,68 @@ def _parse_permissions(data: object) -> tuple[PlanStepPermission, ...]:
     if not isinstance(data, list):
         raise PlanStateCorruptionError("Saved plan field 'permissions' must be a list.")
     return tuple(PlanStepPermission.from_dict(item) for item in data)
+
+
+def _cross_check_permissions_against_plan(
+    plan: ProjectPlan, permissions: tuple[PlanStepPermission, ...]
+) -> None:
+    """Validate that saved `permissions` correspond sensibly to `plan`'s
+    steps, wherever that can be checked deterministically.
+
+    This is still historical/non-authoritative data -- see
+    `PlanStepPermission.from_dict`'s docstring and
+    `orch.execution_preflight`, which always recomputes classification
+    fresh rather than trusting anything checked here. The point of this
+    check is narrower: a saved permission record that could not possibly
+    have come from `plan` as saved (an unknown step_id, a mismatched
+    action type, a duplicate, or a target path the step never listed) is
+    itself a form of state corruption and must fail loudly, not be
+    silently accepted as "historical evidence."
+
+    Checks:
+      - every permission's `step_id` exists in `plan.steps`.
+      - every permission's `action_type` matches that step's actual
+        `proposed_action_type.value`.
+      - no two permission records share the same `step_id`.
+      - every `target_permissions` entry's `target_path` is one of the
+        step's `target_paths` (only checked for a step that HAS target
+        paths -- a pathless step's permission is expected to have empty
+        `target_permissions`, already enforced by classification, not
+        re-derived here from an empty set to compare against).
+    """
+    steps_by_id = {step.step_id: step for step in plan.steps}
+
+    seen_step_ids: set[str] = set()
+    for permission in permissions:
+        if permission.step_id in seen_step_ids:
+            raise PlanStateCorruptionError(
+                f"Saved plan has more than one permission record for step_id '{permission.step_id}'."
+            )
+        seen_step_ids.add(permission.step_id)
+
+        step = steps_by_id.get(permission.step_id)
+        if step is None:
+            raise PlanStateCorruptionError(
+                f"Saved permission record references step_id '{permission.step_id}', which does not "
+                "exist in this plan's steps."
+            )
+
+        if permission.action_type != step.proposed_action_type.value:
+            raise PlanStateCorruptionError(
+                f"Saved permission record for step '{permission.step_id}' has action_type "
+                f"'{permission.action_type}', which does not match that step's actual action type "
+                f"'{step.proposed_action_type.value}'."
+            )
+
+        if step.target_paths:
+            allowed_targets = set(step.target_paths)
+            for target_permission in permission.target_permissions:
+                if target_permission.target_path not in allowed_targets:
+                    raise PlanStateCorruptionError(
+                        f"Saved permission record for step '{permission.step_id}' has a target "
+                        f"permission for '{target_permission.target_path}', which is not one of that "
+                        "step's target_paths."
+                    )
 
 
 def _parse_project_rules(data: object) -> tuple[str, ...]:
@@ -145,6 +226,7 @@ def parse_persisted_plan(data: object) -> PersistedPlan:
 
     plan = _parse_nested_project_plan(obj.get("plan"), expected_goal=goal)
     permissions = _parse_permissions(obj.get("permissions", []))
+    _cross_check_permissions_against_plan(plan, permissions)
     try:
         fingerprint = SnapshotFingerprint.from_dict(obj.get("fingerprint"))
     except (ValueError, KeyError, TypeError) as exc:

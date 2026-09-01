@@ -5,9 +5,10 @@ from pathlib import Path
 
 import pytest
 
+from orch.command_spec import CommandSpec
 from orch.errors import RunNotEligibleError
 from orch.execution_preflight import ExecutionPreflight, compute_execution_preflight
-from orch.plan_model import parse_project_plan
+from orch.plan_model import parse_project_plan, parse_project_plan_v1
 from orch.project_finalize import finalize_project_initialization
 from orch.project_planning import finalize_plan, prepare_planning_session, run_planning_with_fallback
 from orch.project_profile import build_project_profile
@@ -76,7 +77,25 @@ class _ScriptedPlanAnalyzer(ProjectAnalyzer):
         return self._responses.pop(0)
 
 
-def _plan_with_command(goal: str, command: str | None) -> dict:
+def _v2_plan_no_command(goal: str) -> dict:
+    return {
+        "summary": "Read the converter.",
+        "steps": [
+            {
+                "step_id": "s1",
+                "title": "Read converter",
+                "description": "Read src/converter.py.",
+                "proposed_action_type": "read_file",
+                "target_paths": ["src/converter.py"],
+                "command_spec": None,
+                "rationale": "",
+                "depends_on": [],
+            },
+        ],
+    }
+
+
+def _v1_plan_with_command(goal: str, command: str) -> dict:
     return {
         "summary": "Run the tests.",
         "steps": [
@@ -104,10 +123,67 @@ def _plan_with_command(goal: str, command: str | None) -> dict:
     }
 
 
-def _build_persisted_and_preflight(project_root: Path, registry: ProjectRegistry, *, command: str | None = None):
+def _v2_plan_with_command(goal: str, *, argv: tuple[str, ...] = ("pytest",), cwd: str = ".") -> dict:
+    return {
+        "summary": "Run the tests.",
+        "steps": [
+            {
+                "step_id": "s1",
+                "title": "Read converter",
+                "description": "Read src/converter.py.",
+                "proposed_action_type": "read_file",
+                "target_paths": ["src/converter.py"],
+                "command_spec": None,
+                "rationale": "",
+                "depends_on": [],
+            },
+            {
+                "step_id": "s2",
+                "title": "Run pytest",
+                "description": "Run the test suite.",
+                "proposed_action_type": "run_tests",
+                "target_paths": [],
+                "command_spec": {"argv": list(argv), "cwd": cwd, "purpose": "Run the test suite."},
+                "rationale": "",
+                "depends_on": ["s1"],
+            },
+        ],
+    }
+
+
+def _build_persisted_and_preflight(project_root: Path, registry: ProjectRegistry):
+    """The baseline, always-eligible fixture: a v2 plan with no command-bearing step."""
     _initialize(project_root, registry)
     session = prepare_planning_session(project_root, "Run the test suite.")
-    plan = parse_project_plan(_plan_with_command(session.goal, command), goal=session.goal)
+    plan = parse_project_plan(_v2_plan_no_command(session.goal), goal=session.goal)
+    analyzer = _ScriptedPlanAnalyzer(
+        "claude", [PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")]
+    )
+    routed = run_planning_with_fallback(session, analyzers=[analyzer])
+    _, persisted = finalize_plan(session, routed)
+    preflight = compute_execution_preflight(persisted, project_root)
+    return persisted, preflight
+
+
+def _build_persisted_and_preflight_with_v1_command(project_root: Path, registry: ProjectRegistry, *, command: str):
+    _initialize(project_root, registry)
+    session = prepare_planning_session(project_root, "Run the test suite.")
+    plan = parse_project_plan_v1(_v1_plan_with_command(session.goal, command), goal=session.goal)
+    analyzer = _ScriptedPlanAnalyzer(
+        "claude", [PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")]
+    )
+    routed = run_planning_with_fallback(session, analyzers=[analyzer])
+    _, persisted = finalize_plan(session, routed)
+    preflight = compute_execution_preflight(persisted, project_root)
+    return persisted, preflight
+
+
+def _build_persisted_and_preflight_with_v2_command(
+    project_root: Path, registry: ProjectRegistry, *, argv: tuple[str, ...] = ("pytest",), cwd: str = "."
+):
+    _initialize(project_root, registry)
+    session = prepare_planning_session(project_root, "Run the test suite.")
+    plan = parse_project_plan(_v2_plan_with_command(session.goal, argv=argv, cwd=cwd), goal=session.goal)
     analyzer = _ScriptedPlanAnalyzer(
         "claude", [PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")]
     )
@@ -149,13 +225,13 @@ def test_every_step_begins_pending(project_root: Path, registry: ProjectRegistry
     assert [s.step_id for s in run.steps] == [s.step_id for s in persisted.plan.steps]
 
 
-def test_step_without_proposed_command_has_no_command_spec(project_root: Path, registry: ProjectRegistry):
-    persisted, preflight = _build_persisted_and_preflight(project_root, registry, command=None)
+def test_step_without_command_has_no_command_spec(project_root: Path, registry: ProjectRegistry):
+    persisted, preflight = _build_persisted_and_preflight(project_root, registry)
     run = create_run_from_plan(persisted, preflight)
 
-    s2 = next(s for s in run.steps if s.step_id == "s2")
-    assert s2.command_spec is None
-    assert s2.command_requires_replan is False
+    s1 = next(s for s in run.steps if s.step_id == "s1")
+    assert s1.command_spec is None
+    assert s1.command_requires_replan is False
 
 
 def test_created_run_does_not_modify_project_files(project_root: Path, registry: ProjectRegistry):
@@ -200,8 +276,14 @@ def test_ineligible_preflight_raises(project_root: Path, registry: ProjectRegist
 
 
 def test_ineligible_preflight_never_fabricates_a_partial_record(project_root: Path, registry: ProjectRegistry):
+    from orch.execution_preflight import PreflightBlocker, PreflightBlockerCode
+
     persisted, preflight = _build_persisted_and_preflight(project_root, registry)
-    forged = dataclasses.replace(preflight, eligible=False, blocking_reasons=("forced test block",))
+    forged = dataclasses.replace(
+        preflight,
+        eligible=False,
+        blockers=(PreflightBlocker(PreflightBlockerCode.PROJECT_RULES_PRESENT, "forced test block"),),
+    )
 
     with pytest.raises(RunNotEligibleError):
         create_run_from_plan(persisted, forged)
@@ -227,7 +309,7 @@ def test_preflight_for_a_different_plan_is_rejected(project_root: Path, registry
 def test_command_bearing_v1_plan_is_never_eligible_for_run_creation(
     project_root: Path, registry: ProjectRegistry, command: str
 ):
-    persisted, preflight = _build_persisted_and_preflight(project_root, registry, command=command)
+    persisted, preflight = _build_persisted_and_preflight_with_v1_command(project_root, registry, command=command)
 
     assert preflight.eligible is False
     assert preflight.command_schema_blocks_execution is True
@@ -239,10 +321,67 @@ def test_command_bearing_v1_plan_is_never_eligible_for_run_creation(
 def test_command_bearing_plan_rejection_never_creates_a_partial_run(
     project_root: Path, registry: ProjectRegistry
 ):
-    persisted, preflight = _build_persisted_and_preflight(project_root, registry, command="pytest")
+    persisted, preflight = _build_persisted_and_preflight_with_v1_command(project_root, registry, command="pytest")
     try:
         create_run_from_plan(persisted, preflight)
     except RunNotEligibleError:
         pass
     else:
         pytest.fail("expected RunNotEligibleError")
+
+
+# ---------------------------------------------------------------------------
+# A v2 command-bearing plan IS eligible (given a safe cwd), and its already-
+# validated, structured CommandSpec is copied verbatim into RunStepState --
+# no derivation, no tokenization, no reinterpretation.
+# ---------------------------------------------------------------------------
+
+
+def test_v2_command_bearing_plan_is_eligible_for_run_creation(project_root: Path, registry: ProjectRegistry):
+    persisted, preflight = _build_persisted_and_preflight_with_v2_command(project_root, registry)
+    assert preflight.eligible is True
+
+    run = create_run_from_plan(persisted, preflight)
+
+    assert run.status == RunStatus.READY
+    assert all(s.status == StepStatus.PENDING for s in run.steps)
+
+
+def test_v2_command_spec_is_copied_verbatim_into_run_step_state(project_root: Path, registry: ProjectRegistry):
+    persisted, preflight = _build_persisted_and_preflight_with_v2_command(
+        project_root, registry, argv=("python", "-m", "pytest", "-q")
+    )
+    run = create_run_from_plan(persisted, preflight)
+
+    s2 = next(s for s in run.steps if s.step_id == "s2")
+    plan_step = next(s for s in persisted.plan.steps if s.step_id == "s2")
+    assert s2.command_spec == plan_step.command_spec
+    assert s2.command_spec == CommandSpec(
+        argv=("python", "-m", "pytest", "-q"), cwd=".", purpose="Run the test suite."
+    )
+    assert s2.command_requires_replan is False
+
+
+def test_v2_command_spec_is_never_tokenized_or_reinterpreted(project_root: Path, registry: ProjectRegistry):
+    """The structured argv is copied as-is -- confirms this is a direct
+    reference copy, not a round-trip through any string form.
+    """
+    persisted, preflight = _build_persisted_and_preflight_with_v2_command(
+        project_root, registry, argv=("git", "commit", "-m", "fix bug")
+    )
+    run = create_run_from_plan(persisted, preflight)
+
+    s2 = next(s for s in run.steps if s.step_id == "s2")
+    assert s2.command_spec.argv == ("git", "commit", "-m", "fix bug")
+
+
+def test_v2_plan_with_cwd_escaping_project_is_not_eligible_for_run_creation(
+    project_root: Path, registry: ProjectRegistry
+):
+    persisted, preflight = _build_persisted_and_preflight_with_v2_command(project_root, registry, cwd=".")
+    # Simulate a cwd that would resolve outside the project by forging the
+    # preflight result (a real escape is covered end-to-end in
+    # test_execution_preflight.py's junction-based test).
+    forged = dataclasses.replace(preflight, eligible=False, command_cwd_escape_step_ids=("s2",))
+    with pytest.raises(RunNotEligibleError):
+        create_run_from_plan(persisted, forged)

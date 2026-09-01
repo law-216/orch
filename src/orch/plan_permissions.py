@@ -41,8 +41,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from orch.command_spec import CommandSpec
 from orch.errors import PlanStateCorruptionError
-from orch.permissions import ActionContext, PermissionEngine, PermissionOutcome
+from orch.permissions import ActionContext, ActionType, PermissionEngine, PermissionOutcome
 from orch.plan_model import PlanStep, ProjectPlan
 
 _OUTCOME_SEVERITY: dict[PermissionOutcome, int] = {
@@ -52,6 +53,7 @@ _OUTCOME_SEVERITY: dict[PermissionOutcome, int] = {
 }
 
 _OUTCOME_VALUES: frozenset[str] = frozenset(o.value for o in PermissionOutcome)
+_KNOWN_ACTION_TYPE_VALUES: frozenset[str] = frozenset(a.value for a in ActionType)
 
 
 @dataclass(frozen=True)
@@ -161,8 +163,14 @@ class PlanStepPermission:
         if not isinstance(step_id, str) or not step_id:
             raise PlanStateCorruptionError("Plan step permission is missing a non-empty 'step_id'.")
         action_type = data.get("action_type")
-        if not isinstance(action_type, str) or not action_type:
-            raise PlanStateCorruptionError(f"Plan step permission '{step_id}' is missing 'action_type'.")
+        if not isinstance(action_type, str) or action_type not in _KNOWN_ACTION_TYPE_VALUES:
+            raise PlanStateCorruptionError(
+                f"Plan step permission '{step_id}' has an unrecognized action_type {action_type!r}. "
+                "A historical permission record's action_type must still be one of "
+                "orch.permissions.ActionType's known values -- this field remains non-authoritative "
+                "for execution (see orch.execution_preflight, which always recomputes fresh), but "
+                "strict saved-state parsing must not accept a fabricated value here either."
+            )
         raw_outcome = data.get("outcome")
         if not isinstance(raw_outcome, str) or raw_outcome not in _OUTCOME_VALUES:
             raise PlanStateCorruptionError(
@@ -281,6 +289,21 @@ def classify_plan_steps(
     return tuple(classify_plan_step(step, resolved_engine) for step in plan.steps)
 
 
+def _format_command_spec_for_display(command_spec: CommandSpec) -> str:
+    """Render a `CommandSpec.argv` as a human-readable line for the CLI preview.
+
+    DISPLAY ONLY: this is never re-parsed, never fed back into
+    `CommandSpec.from_dict`, and never treated as copy-paste-safe shell
+    syntax -- it exists purely so a human reading `orch plan`'s output can
+    see what a command-bearing step proposes. An argument containing
+    whitespace is wrapped in double quotes purely for readability (e.g. a
+    commit message); this is cosmetic quoting, not shell-syntax
+    reconstruction, and no argument is otherwise escaped or reinterpreted.
+    """
+    parts = [f'"{arg}"' if " " in arg else arg for arg in command_spec.argv]
+    return " ".join(parts)
+
+
 def render_plan_preview(
     plan: ProjectPlan,
     decisions: tuple[PlanStepPermission, ...],
@@ -322,6 +345,8 @@ def render_plan_preview(
         lines.append(f"  {i}. {step.title}")
         if step.proposed_command:
             lines.append(f"     Proposed command (not executed): {step.proposed_command}")
+        if step.command_spec is not None:
+            lines.append(f"     Proposed command (not executed): {_format_command_spec_for_display(step.command_spec)}")
     lines.append("")
 
     lines.append("Files to change:")

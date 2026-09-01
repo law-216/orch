@@ -295,11 +295,33 @@ initialized project (.orch/project.yaml, loaded via orch.project_loader)
 The AI produces a provider-independent `ProjectPlan`
 (`src/orch/plan_model.py`): a summary, an ordered list of `PlanStep`s (each
 with a `proposed_action_type`, optional `target_paths`, and an optional
-`proposed_command`), files likely affected, assumptions, uncertainties,
+`command_spec`), files likely affected, assumptions, uncertainties,
 questions, and a verification strategy. A step's `proposed_action_type`
 must be one of Orch's known `ActionType` values (`src/orch/permissions.py`)
 -- an unrecognized value fails validation outright rather than being
 treated as safe.
+
+**ProjectPlan schema v2 (current):** every new plan is schema v2. Instead
+of a raw, free-text `proposed_command` string, a step whose action
+genuinely requires running a command (`run_tests`, `run_build`,
+`run_linter`, `run_command`, `install_dependency` -- the single,
+provider-independent `COMMAND_BEARING_ACTION_TYPES` set) must carry a
+structured `command_spec`: a shell-free argument vector (`argv`), a
+project-relative working directory (`cwd`), and a descriptive `purpose`
+(`src/orch/command_spec.py`). No shell syntax (`|`, `&&`, `$(...)`, `*`,
+etc.) has any special meaning inside `argv` -- each entry is a literal
+argument, never shell-interpreted -- and providers are explicitly told
+never to wrap a command in `powershell -Command`/`cmd /c`/`bash -c` to
+regain shell behavior. A non-command-bearing action type (including
+`git_push`, `git_commit`, `deploy`, and other consequential actions that
+are not literally "run a command") must have `command_spec = null`; those
+actions get their normal permission classification but no execution
+contract of any kind yet -- see "Execution foundation" below for why they
+are deliberately not force-fit into `CommandSpec`. Plans saved under the
+older schema v1 (`proposed_command: string | null`) remain permanently
+loadable for historical display (`orch.plan_model.parse_project_plan_v1`)
+but are never silently upgraded, and a v1 plan with any command-bearing
+step can never become execution-eligible -- see below.
 
 **The AI never decides permissions.** `proposed_action_type` is a
 proposal; whether a step ends up AUTOMATIC, requires human approval, or is
@@ -336,31 +358,36 @@ saved, and Orch says so plainly.
 Beneath `orch plan`, Orch now also has the read-only contracts, state
 model, and eligibility checks a future `orch start` will build on --
 still with no executor and no command in this milestone: strict
-`.orch/state/plans/` loading and discovery (`src/orch/plan_loader.py`);
-`ExecutionPreflight` (`src/orch/execution_preflight.py`), which compares a
-saved plan's fingerprint against a fresh one, reclassifies its
-permissions against Orch's *current* policy (a more-restrictive result
-always wins over what was recorded at planning time), fails closed if the
-project has any human-defined `project_rules` in effect, and fails closed
-if any step carries a `proposed_command`: the current `ProjectPlan` schema
-(v1) treats that field as planning-only free text with no execution-safe
-contract, so a plan is never reported eligible while such a step exists --
-see "CommandSpec" below; a `RunRecord`
-/ `RunStepState` state machine with centralized valid-transition tables
-(`src/orch/run_model.py`), only ever built from an eligible preflight
-(`src/orch/run_creation.py`) and persisted under `.orch/state/runs/`
-(`src/orch/run_state.py`, `src/orch/run_loader.py`); a structured
-`ApprovalRequest` model for a future human-in-the-loop GUI
-(`src/orch/approval_model.py`); and a shell-free `CommandSpec`
-(`src/orch/command_spec.py`) -- a structured argv contract nothing derives
-a v1 `proposed_command` string into (not even an unambiguous one like
-`"pytest"`), reserved for a future ProjectPlan v2 whose provider emits it
-directly -- plus a `ChangeSet`/`FileChange` contract and
-deterministic validator (`src/orch/change_set.py`,
+`.orch/state/plans/` loading and discovery, version-aware across both
+schema v1 and v2 (`src/orch/plan_loader.py`); `ExecutionPreflight`
+(`src/orch/execution_preflight.py`), which compares a saved plan's
+fingerprint against a fresh one, reclassifies its permissions against
+Orch's *current* policy (a more-restrictive result always wins over what
+was recorded at planning time), fails closed if the project has any
+human-defined `project_rules` in effect, and checks command-schema
+readiness (version-aware): a v1 plan with any command-bearing step is
+always blocked (`proposed_command` has no execution-safe contract, so
+re-planning under v2 is the only way to clear it), while a v2 plan's
+command-bearing steps are already structurally guaranteed safe by strict
+parsing -- the one thing preflight still has to check for v2 is whether
+each `command_spec.cwd` actually resolves inside the current project root
+(catching a symlink/junction escape a syntax-only check can't see).
+Every blocker is exposed as a structured `PreflightBlockerCode` (e.g.
+`REPLAN_REQUIRED_COMMAND_SCHEMA`, `COMMAND_CWD_ESCAPES_PROJECT`) alongside
+friendly text, so a future GUI never has to parse English to know what to
+show. A `RunRecord`/`RunStepState` state machine with centralized
+valid-transition tables (`src/orch/run_model.py`), only ever built from an
+eligible preflight (`src/orch/run_creation.py`, which copies an
+already-validated v2 `command_spec` verbatim into the run -- never
+derived, tokenized, or reinterpreted) and persisted under
+`.orch/state/runs/` (`src/orch/run_state.py`, `src/orch/run_loader.py`); a
+structured `ApprovalRequest` model for a future human-in-the-loop GUI
+(`src/orch/approval_model.py`); and a `ChangeSet`/`FileChange` contract
+and deterministic validator (`src/orch/change_set.py`,
 `src/orch/change_set_validator.py`) for a future constrained
-change-generation and command-execution capability. None of this is wired
-up to the CLI, and no command, test, build, or file write happens because
-of any of it -- see "Not yet implemented" below.
+change-generation capability. None of this is wired up to the CLI, and no
+command, test, build, or file write happens because of any of it -- see
+"Not yet implemented" below.
 
 ## Not yet implemented
 

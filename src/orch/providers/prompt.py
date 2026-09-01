@@ -24,7 +24,7 @@ import json
 
 from orch.errors import SnapshotTooLargeForAnalysisError
 from orch.permissions import ActionType
-from orch.plan_model import PLAN_FIELD_SPECS
+from orch.plan_model import COMMAND_BEARING_ACTION_TYPES, PLAN_FIELD_SPECS
 from orch.project_analysis import ANALYSIS_FIELD_SPECS, ProjectAnalysis
 from orch.project_profile import HumanAnswer, ProjectProfile
 from orch.project_snapshot import ProjectSnapshot
@@ -340,6 +340,9 @@ PROJECT_RULES_OPEN_DELIMITER = "===ORCH_PROJECT_RULES_BEGIN==="
 PROJECT_RULES_CLOSE_DELIMITER = "===ORCH_PROJECT_RULES_END==="
 
 _KNOWN_ACTION_TYPES_LIST = ", ".join(f'"{a.value}"' for a in ActionType)
+_COMMAND_BEARING_ACTION_TYPES_LIST = ", ".join(
+    f'"{a.value}"' for a in sorted(COMMAND_BEARING_ACTION_TYPES, key=lambda a: a.value)
+)
 
 _STEP_SCHEMA_DESCRIPTION = f"""\
 Each entry of "steps" must be a JSON object with exactly these fields:
@@ -353,9 +356,10 @@ Each entry of "steps" must be a JSON object with exactly these fields:
     paths this step reads or changes, if any. Never an absolute path, and
     never a path you have not seen evidence for in the project snapshot
     below.
-  "proposed_command" (string or null, optional, default null): a shell
-    command this step would run, if any. This is a PROPOSAL ONLY -- it will
-    not be executed as a result of this response, by you or by Orch.
+  "command_spec" (object or null): a structured command proposal -- see
+    "COMMAND_SPEC RULES" below. REQUIRED (non-null) when
+    "proposed_action_type" is one of {_COMMAND_BEARING_ACTION_TYPES_LIST};
+    MUST be null/omitted for every other action type.
   "rationale" (string, optional, default ""): why this step is needed.
   "depends_on" (array of strings, optional, default []): step_id values of
     other steps in this same plan that must happen first, if any.
@@ -364,7 +368,40 @@ CRITICAL: "proposed_action_type" is a description of what kind of action a
 step represents. It is NEVER a permission decision -- you do not decide,
 and must never claim, whether a step may run automatically, needs human
 approval, or is denied. That decision is made entirely by Orch's own
-policy after this response, from the action type and target paths alone."""
+policy after this response, from the action type and target paths alone.
+
+COMMAND_SPEC RULES (applies whenever "command_spec" is non-null):
+- It is a PROPOSAL ONLY. Nothing is executed as a result of this response,
+  by you or by Orch, regardless of what "command_spec" contains.
+- It must be a JSON object with EXACTLY these fields:
+    "argv" (array of strings, required, non-empty): the command as a plain
+      ARGUMENT VECTOR -- e.g. ["pytest", "-q"] or ["python", "-m", "pytest",
+      "-q"]. This is NOT shell text. Each array entry is one literal
+      argument passed directly to the program; nothing in any entry is
+      ever interpreted by a shell.
+    "cwd" (string, optional, default "."): the working directory to run
+      the command from, as a project-relative path (use "." for the
+      project root). Never an absolute path, and never a path containing
+      "..".
+    "purpose" (string, optional, default ""): a short, human-readable
+      description of what this command does and why. Descriptive only --
+      it has no effect on execution or classification.
+  No other field is accepted inside "command_spec".
+- Do NOT emit shell syntax anywhere in "argv": no pipes ("|"), no "&&"/
+  "||"/";" chaining, no output redirection ("<"/">"), no command
+  substitution ("$(...)"/backticks), no globbing ("*"/"?"), no environment
+  variable expansion ("$VAR"/"%VAR%"). If accomplishing something would
+  normally require shell syntax, propose the single underlying command
+  instead, or split it into multiple steps.
+- Do NOT wrap a command in a shell just to regain shell behavior -- never
+  propose argv like ["powershell", "-Command", ...], ["cmd", "/c", ...],
+  or ["bash", "-c", ...]. If the actual task requires shell features, say
+  so in "rationale"/"uncertainties" instead of working around this rule.
+- "command_spec" never carries a permission, approval, or execution-mode
+  claim of any kind (e.g. no "shell"/"shell_true"/"execute_now"/
+  "permission"/"approved" field) -- Orch alone decides whether a step may
+  run automatically, needs human approval, or is denied, exactly as for
+  "proposed_action_type" above."""
 
 
 def _serialize_project_metadata(project: ProjectProfile) -> str:

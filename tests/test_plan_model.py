@@ -1,10 +1,20 @@
+"""Tests for ProjectPlan schema v1 (`orch.plan_model.parse_project_plan_v1`),
+the historical, read-only schema kept permanently loadable for saved plans
+created before ProjectPlan v2 -- see `orch.plan_model`'s "SCHEMA
+VERSIONING". Imported here under the plain `parse_project_plan` name only
+to keep every call site below unchanged; every test in this file exercises
+v1 specifically. See test_plan_model_v2.py for the CURRENT schema
+(`parse_project_plan_v2`, exported as `orch.plan_model.parse_project_plan`)
+that fresh provider responses and `orch plan` actually use today.
+"""
+
 from __future__ import annotations
 
 import pytest
 
 from orch.errors import InvalidPlanResponseError
 from orch.permissions import ActionType
-from orch.plan_model import ProjectPlan, parse_project_plan
+from orch.plan_model import ProjectPlan, parse_project_plan_v1 as parse_project_plan
 
 
 def _step(**overrides) -> dict:

@@ -5,7 +5,10 @@ from pathlib import Path
 
 import pytest
 
-from orch.plan_model import parse_project_plan
+# orch.state (PersistedPlan/save_plan) is version-agnostic -- these tests
+# use a v1-shaped plan purely as convenient fixture data; see
+# test_plan_loader.py for v1/v2-specific save+reload coverage.
+from orch.plan_model import parse_project_plan_v1 as parse_project_plan
 from orch.plan_permissions import classify_plan_steps
 from orch.project_profile import build_project_profile
 from orch.snapshot_fingerprint import SnapshotFingerprint, compute_snapshot_fingerprint
