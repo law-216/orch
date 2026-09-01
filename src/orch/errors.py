@@ -27,3 +27,28 @@ class ProjectAlreadyInitializedError(OrchError):
 
 class RegistryCorruptionError(OrchError):
     """The global project registry could not be read as valid Orch data."""
+
+
+class ProviderError(OrchError):
+    """Base class for controlled AI-provider integration errors.
+
+    Ordinary, expected provider conditions (not installed, not
+    authenticated, usage-limited, timed out, invalid response) are
+    represented as data -- a `ProviderStatus` on an `AnalysisResponse` --
+    rather than raised as exceptions. The exceptions below are for
+    programmer/config-level problems instead (an unknown provider name, a
+    snapshot too large to send, a malformed structured response the caller
+    asked to have parsed directly).
+    """
+
+
+class ProviderNotImplementedError(ProviderError):
+    """The requested provider/analyzer name has no implementation yet."""
+
+
+class SnapshotTooLargeForAnalysisError(ProviderError):
+    """The serialized project snapshot exceeds the maximum size allowed for AI analysis."""
+
+
+class InvalidAnalysisResponseError(ProviderError):
+    """A provider's structured project-analysis response was missing or malformed fields."""

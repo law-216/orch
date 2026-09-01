@@ -1,17 +1,23 @@
-"""Local, read-only preparation for Orch project initialization.
+"""Local preparation and AI analysis for Orch project initialization.
 
-This module implements the LOCAL FOUNDATION phase of `orch init` only:
-generic validation, project identity resolution, and a read-only project
-snapshot, bundled into a `ProjectInitSession`.
+`prepare_project_initialization` implements the LOCAL FOUNDATION phase of
+`orch init`: generic validation, project identity resolution, and a
+read-only project snapshot, bundled into a `ProjectInitSession`. It never
+writes `.orch/`, never registers the project in the global registry, and
+never calls any AI provider.
 
-It deliberately stops short of the full future workflow:
+`run_project_analysis` is a separate, optional layer built on top of an
+existing session: it sends the session's snapshot to Orch's default
+`ProjectAnalyzer` (Claude Code today) for read-only, structured analysis.
+
+Both functions deliberately stop short of the full future workflow:
 
     orch init -> read-only snapshot -> AI analysis -> human review ->
     approval -> .orch/ created -> project registered globally
 
-This module never writes `.orch/`, never registers the project in the
-global registry, and never calls any AI provider. Registration only ever
-happens after a future, approved initialization completes.
+Neither function writes `.orch/`, registers the project, or executes any
+command the analysis proposes. Registration only ever happens after a
+future, approved initialization completes.
 """
 
 from __future__ import annotations
@@ -29,6 +35,8 @@ from orch.errors import (
 from orch.project_identity import ProjectIdentity, resolve_project_identity
 from orch.project_registry import ProjectRegistry
 from orch.project_snapshot import ProjectSnapshot, build_project_snapshot
+from orch.providers import create_default_analyzer
+from orch.providers.base import AnalysisRequest, AnalysisResponse, ProjectAnalyzer
 
 
 class InitStage(str, Enum):
@@ -121,3 +129,24 @@ def prepare_project_initialization(
         stage=InitStage.LOCAL_PREPARATION_COMPLETE,
         warnings=tuple(warnings),
     )
+
+
+def run_project_analysis(
+    session: ProjectInitSession,
+    *,
+    analyzer: ProjectAnalyzer | None = None,
+    timeout_seconds: float = 120.0,
+) -> AnalysisResponse:
+    """Run AI project analysis for an already-prepared local init session.
+
+    This is a distinct, optional layer on top of local preparation:
+    `prepare_project_initialization` above remains local-only and never
+    calls a provider. This function is what actually invokes Claude Code
+    (or a future provider) with `session.snapshot`. Like local
+    preparation, it never writes `.orch/`, never registers the project,
+    and never executes any command the analysis proposes -- proposed
+    commands are for a human to review, not to run.
+    """
+    resolved_analyzer = analyzer if analyzer is not None else create_default_analyzer()
+    request = AnalysisRequest(snapshot=session.snapshot, timeout_seconds=timeout_seconds)
+    return resolved_analyzer.analyze(request)

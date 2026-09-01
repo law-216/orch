@@ -49,3 +49,13 @@ permissions:
       - financial_transaction
       - live_trade
       - access_outside_project_root
+
+# Descriptive mirror of Orch's default AI provider selection (see
+# src/orch/providers/__init__.py). This section is documentation/config
+# only, like `permissions` above -- it is not yet loaded by code.
+# Claude Code is Orch's first project analyzer and is not a permanent hard
+# dependency of Orch's architecture: a future Codex (or other) provider is
+# expected to implement the same analyzer interface and be selectable here
+# without rewriting project initialization.
+providers:
+  default_analyzer: claude

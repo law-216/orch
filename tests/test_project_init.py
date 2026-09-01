@@ -12,8 +12,16 @@ from orch.project_init import (
     ProjectInitSession,
     RegistryStatus,
     prepare_project_initialization,
+    run_project_analysis,
 )
 from orch.project_registry import ProjectRegistry
+from orch.providers.base import (
+    AnalysisRequest,
+    AnalysisResponse,
+    ProjectAnalyzer,
+    ProviderAvailability,
+    ProviderStatus,
+)
 
 
 @pytest.fixture
@@ -115,3 +123,61 @@ def test_registry_status_reflects_existing_registration(basic_project: Path, reg
 def test_proposed_name_defaults_to_folder_name(basic_project: Path, registry: ProjectRegistry):
     session = prepare_project_initialization(basic_project, registry=registry)
     assert session.proposed_name == "myproject"
+
+
+class _FakeAnalyzer(ProjectAnalyzer):
+    """A test double that never touches a subprocess or the filesystem."""
+
+    name = "fake"
+
+    def __init__(self, response: AnalysisResponse) -> None:
+        self._response = response
+        self.received_requests: list[AnalysisRequest] = []
+
+    def check_availability(self) -> ProviderAvailability:
+        return ProviderAvailability(True)
+
+    def analyze(self, request: AnalysisRequest) -> AnalysisResponse:
+        self.received_requests.append(request)
+        return self._response
+
+
+def test_run_project_analysis_uses_session_snapshot(basic_project: Path, registry: ProjectRegistry):
+    session = prepare_project_initialization(basic_project, registry=registry)
+    response = AnalysisResponse(status=ProviderStatus.UNAVAILABLE, provider_name="fake")
+    analyzer = _FakeAnalyzer(response)
+
+    result = run_project_analysis(session, analyzer=analyzer)
+
+    assert result is response
+    assert len(analyzer.received_requests) == 1
+    assert analyzer.received_requests[0].snapshot is session.snapshot
+
+
+def test_run_project_analysis_does_not_create_orch_dir(basic_project: Path, registry: ProjectRegistry):
+    session = prepare_project_initialization(basic_project, registry=registry)
+    analyzer = _FakeAnalyzer(AnalysisResponse(status=ProviderStatus.UNAVAILABLE))
+
+    run_project_analysis(session, analyzer=analyzer)
+
+    assert not (basic_project / ".orch").exists()
+
+
+def test_run_project_analysis_does_not_register_project(basic_project: Path, registry: ProjectRegistry):
+    session = prepare_project_initialization(basic_project, registry=registry)
+    analyzer = _FakeAnalyzer(AnalysisResponse(status=ProviderStatus.UNAVAILABLE))
+
+    run_project_analysis(session, analyzer=analyzer)
+
+    assert registry.list_projects() == []
+
+
+def test_run_project_analysis_does_not_modify_target(basic_project: Path, registry: ProjectRegistry):
+    session = prepare_project_initialization(basic_project, registry=registry)
+    before = _snapshot_files(basic_project)
+
+    analyzer = _FakeAnalyzer(AnalysisResponse(status=ProviderStatus.UNAVAILABLE))
+    run_project_analysis(session, analyzer=analyzer)
+
+    after = _snapshot_files(basic_project)
+    assert before == after

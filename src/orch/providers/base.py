@@ -1,0 +1,105 @@
+"""Generic, provider-agnostic AI analyzer abstraction for Orch.
+
+This module defines the small interface a "project analyzer" provider must
+implement so Orch's initialization flow can ask an AI to produce a
+structured, read-only analysis of an existing project -- without Orch's
+core code depending on any single provider (Claude, Codex, or otherwise).
+
+Claude Code (see `orch.providers.claude`) is the first implementation of
+this interface. It is not a permanent hard dependency: a future Codex (or
+other) provider implements the same `ProjectAnalyzer` interface and can be
+selected instead, without changing `orch.project_init` or the CLI.
+
+This module intentionally stays small -- just enough abstraction for a
+second provider to slot in next milestone, not a general plugin framework.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from enum import Enum
+
+from orch.project_analysis import ProjectAnalysis
+from orch.project_snapshot import ProjectSnapshot
+
+
+class ProviderStatus(str, Enum):
+    """The outcome of a single provider analysis attempt."""
+
+    SUCCESS = "success"
+    UNAVAILABLE = "unavailable"
+    USAGE_LIMITED = "usage_limited"
+    AUTH_REQUIRED = "auth_required"
+    INVALID_RESPONSE = "invalid_response"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class ProviderAvailability:
+    """Whether a provider appears usable right now, and why not if not."""
+
+    available: bool
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class AnalysisRequest:
+    """Input to a provider's project analysis.
+
+    `snapshot` is the *only* project-derived input a provider may use --
+    providers must not go back to disk and independently inspect the
+    target project (note there is deliberately no project root path here).
+    `timeout_seconds` bounds how long Orch waits for a single analysis
+    attempt.
+    """
+
+    snapshot: ProjectSnapshot
+    timeout_seconds: float = 120.0
+
+
+@dataclass(frozen=True)
+class AnalysisResponse:
+    """The outcome of a provider analysis attempt.
+
+    `analysis` is only set when `status` is SUCCESS. `session_id` is
+    captured when the provider exposes one, for future layers (e.g.
+    persistent coding sessions) to use -- this milestone does not act on
+    it. `message` is safe to show to a human; `diagnostic` may hold
+    additional raw detail for future logging and is not guaranteed to be
+    presentable.
+    """
+
+    status: ProviderStatus
+    provider_name: str = ""
+    analysis: ProjectAnalysis | None = None
+    session_id: str | None = None
+    message: str = ""
+    diagnostic: str = ""
+
+    @property
+    def is_success(self) -> bool:
+        return self.status is ProviderStatus.SUCCESS
+
+
+class ProjectAnalyzer(ABC):
+    """A provider capable of producing a structured project analysis.
+
+    Implementations must never execute anything in the target project and
+    must only use the snapshot given in `AnalysisRequest` -- never read the
+    target project from disk independently. `analyze` should not raise for
+    ordinary, expected provider conditions (unavailable, usage-limited,
+    unauthenticated, invalid response, other failure); those are all
+    represented in the returned `AnalysisResponse.status` so callers can
+    branch on data rather than catch a menu of exception types.
+    """
+
+    name: str
+
+    @abstractmethod
+    def check_availability(self) -> ProviderAvailability:
+        """Return whether this provider appears installed/usable right now."""
+
+    @abstractmethod
+    def analyze(self, request: AnalysisRequest) -> AnalysisResponse:
+        """Run a single analysis attempt against `request.snapshot`."""
