@@ -20,6 +20,8 @@ from orch.project_registry import ProjectRegistry
 from orch.providers.base import (
     AnalysisRequest,
     AnalysisResponse,
+    PlanRequest,
+    PlanResponse,
     ProjectAnalyzer,
     ProviderAvailability,
     ProviderStatus,
@@ -403,6 +405,9 @@ class _ScriptedReconciler(ProjectAnalyzer):
         self.received_requests.append(request)
         return self._response
 
+    def plan(self, request: PlanRequest) -> PlanResponse:
+        raise AssertionError("plan() should never be called by these tests")
+
 
 def _temperature_converter_original_analysis() -> ProjectAnalysis:
     """The task's core regression scenario: AI initially infers a CLI tool."""
@@ -722,6 +727,9 @@ class _OrderTrackingReconciler(ProjectAnalyzer):
     def reconcile(self, request: ReconciliationRequest) -> AnalysisResponse:
         self._call_order.append(self.name)
         return self._response
+
+    def plan(self, request: PlanRequest) -> PlanResponse:
+        raise AssertionError("plan() should never be called by these tests")
 
 
 def test_A_initial_claude_success_reconciliation_prefers_claude(

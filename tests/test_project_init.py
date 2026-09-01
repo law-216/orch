@@ -21,6 +21,8 @@ from orch.project_registry import ProjectRegistry
 from orch.providers.base import (
     AnalysisRequest,
     AnalysisResponse,
+    PlanRequest,
+    PlanResponse,
     ProjectAnalyzer,
     ProviderAvailability,
     ProviderStatus,
@@ -149,6 +151,9 @@ class _FakeAnalyzer(ProjectAnalyzer):
     def reconcile(self, request: ReconciliationRequest) -> AnalysisResponse:
         self.received_reconciliation_requests.append(request)
         return self._response
+
+    def plan(self, request: PlanRequest) -> PlanResponse:
+        raise AssertionError("plan() should never be called by these tests")
 
 
 def test_run_project_analysis_uses_session_snapshot(basic_project: Path, registry: ProjectRegistry):
@@ -314,6 +319,9 @@ class _NamedAnalyzer(ProjectAnalyzer):
     def reconcile(self, request: ReconciliationRequest) -> AnalysisResponse:
         raise AssertionError("not exercised by these tests")
 
+    def plan(self, request: PlanRequest) -> PlanResponse:
+        raise AssertionError("not exercised by these tests")
+
 
 def test_reorder_analyzers_preferring_moves_named_provider_to_front():
     a, b, c = _NamedAnalyzer("provider-a"), _NamedAnalyzer("provider-b"), _NamedAnalyzer("provider-c")
@@ -381,6 +389,9 @@ class _ScriptedReconcileAnalyzer(ProjectAnalyzer):
         if not self._responses:
             raise AssertionError(f"{self.name} called more times than scripted")
         return self._responses.pop(0)
+
+    def plan(self, request: PlanRequest) -> PlanResponse:
+        raise AssertionError("plan() should never be called by these tests")
 
 
 def test_reconciliation_prefers_the_fallback_winner_first_not_the_configured_primary(

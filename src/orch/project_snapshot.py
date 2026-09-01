@@ -72,6 +72,23 @@ TEST_DIR_NAMES = frozenset({"tests", "test", "spec", "specs"})
 EXCLUDED_DIR_NAMES = frozenset(
     {
         ".git",
+        # Orch's own project metadata/runtime-state directory (see
+        # `orch.project_finalize`) -- never part of "the project" any more
+        # than `.git` is. Without this exclusion, a fresh snapshot built
+        # by `orch plan` against an already-initialized project would
+        # include `.orch/project.yaml`/`context.md`/`rules.md` and, worse,
+        # `.orch/state/` (which `orch plan` itself writes to -- see
+        # `orch.state.save_plan`) in both the AI prompt's project tree and
+        # any snapshot-derived fingerprint, causing Orch to spuriously
+        # invalidate its own just-saved plan or leak its own bookkeeping
+        # paths into a provider prompt. Orch-managed project configuration
+        # (`project.yaml`/`context.md`/`rules.md`) is represented instead
+        # through the already-loaded, human-reviewed `ProjectProfile` --
+        # see `orch.snapshot_fingerprint`'s profile digest and
+        # `orch.providers.prompt.build_planning_prompt`'s PROJECT METADATA
+        # / PROJECT RULES blocks -- never through ordinary untrusted
+        # project-tree scanning.
+        ".orch",
         "node_modules",
         ".venv",
         "venv",

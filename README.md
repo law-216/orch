@@ -14,15 +14,18 @@ knowledge of any particular project, market, or domain).
 
 **Status: early development.** So far Orch has the Python project
 foundation, the permission/configuration model, a read-only project
-snapshot layer, a global project registry, and a complete `orch init`
+snapshot layer, a global project registry, a complete `orch init`
 onboarding flow: local validation/preview, read-only AI project analysis
 with automatic provider selection/failover across two providers -- Claude
 Code (primary) and Codex (subscription-backed fallback) -- a one-at-a-time
 human question flow, a final human-reviewed project profile, and (only on
 explicit approval) `.orch/` project-profile generation and global project
-registration. There is still no agent loop, no autonomous project
-execution, and no automatic background resume of blocked analysis work
-yet -- see "Not yet implemented" below.
+registration -- and now `orch plan`, which turns a plain-language task goal
+into a read-only, structured, deterministically-permission-classified task
+plan for an already-initialized project. There is still no agent loop, no
+autonomous project execution (`orch plan` never runs anything a plan
+proposes), and no automatic background resume of blocked analysis/planning
+work yet -- see "Not yet implemented" below.
 
 ## Command line
 
@@ -32,6 +35,8 @@ Installing Orch (see Setup below) exposes an `orch` console command:
 orch --help
 orch init [PATH]
 orch projects
+orch plan "GOAL"
+orch plan PATH "GOAL"
 ```
 
 - `orch init [PATH]` runs Orch's full project onboarding flow against the
@@ -112,6 +117,12 @@ orch projects
 - `orch projects` lists projects Orch already knows about, from its global
   project registry (`src/orch/project_registry.py`). Projects are added to
   this registry only by a completed, approved `orch init` run.
+- `orch plan "GOAL"` (or `orch plan PATH "GOAL"` for a project other than
+  the current directory) creates a **read-only task plan** for an
+  already-initialized project -- see "Task planning" below. It does not
+  run `orch init` automatically: if the target has no `.orch/project.yaml`
+  yet, `orch plan` explains that clearly and exits, rather than guessing
+  or initializing on your behalf.
 
 ## Project snapshot
 
@@ -259,19 +270,81 @@ weaken Orch's global safety or approval policy; project-provided text
 auto-promoted into an authoritative rule. See `src/orch/project_profile.py`
 and `src/orch/project_finalize.py`.
 
+## Task planning (`orch plan`)
+
+Once a project is initialized, `orch plan "GOAL"` turns a plain-language
+task goal into a **read-only** task plan -- it never edits, creates, or
+deletes a project file, never runs a proposed command, and never pushes,
+deploys, or performs a financial action. There is no execution engine yet;
+planning and doing are deliberately separate milestones.
+
+Conceptually:
+
+```
+initialized project (.orch/project.yaml, loaded via orch.project_loader)
+    -> your goal
+    -> fresh, bounded ProjectSnapshot (rebuilt every run, never the stale
+       snapshot from orch init)
+    -> AI structured planning (same Claude/Codex provider chain, fallback,
+       and billing safeguards as orch init)
+    -> deterministic Orch permission classification
+    -> local plan state saved under .orch/state/plans/
+    -> friendly plan preview
+```
+
+The AI produces a provider-independent `ProjectPlan`
+(`src/orch/plan_model.py`): a summary, an ordered list of `PlanStep`s (each
+with a `proposed_action_type`, optional `target_paths`, and an optional
+`proposed_command`), files likely affected, assumptions, uncertainties,
+questions, and a verification strategy. A step's `proposed_action_type`
+must be one of Orch's known `ActionType` values (`src/orch/permissions.py`)
+-- an unrecognized value fails validation outright rather than being
+treated as safe.
+
+**The AI never decides permissions.** `proposed_action_type` is a
+proposal; whether a step ends up AUTOMATIC, requires human approval, or is
+DENIED is decided entirely afterward by Orch's own `PermissionEngine` --
+the exact same policy `orch init` records in `project.yaml`, unmodified
+(`src/orch/plan_permissions.py`). A plan to "deploy this to production" is
+perfectly valid to *create*; the resulting `deploy`/`git_push` steps are
+simply classified as requiring human approval, same as any other
+consequential action. Project-specific rules (`project.yaml`'s
+`project_rules`) may only narrow what the AI is asked to propose -- they
+have no code path into classification, so they can never weaken it.
+
+Trust hierarchy inside the planning prompt (highest to lowest): Orch's own
+security rules, your direct goal (trusted intent, never a permission
+grant), the project's already human-reviewed metadata, the project's
+restrictive-only rules, and finally the fresh project snapshot -- treated
+as untrusted third-party content, exactly like `orch init`'s analysis
+prompt, so nothing in a README or source file can talk its way into an
+automatic classification.
+
+A successful plan is saved to
+`.orch/state/plans/<plan-id>.json` (already gitignored, like everything
+under `.orch/state/`) with enough metadata for a future execution engine:
+the goal, timestamp, provider used, the structured plan, Orch's permission
+classifications, and a deterministic content fingerprint of the snapshot
+it was built from (`src/orch/snapshot_fingerprint.py`) -- the foundation
+for a future `orch start` to detect that a project has changed since it
+was planned, before ever acting on a saved plan (`orch start` itself is
+not implemented yet). If every configured provider fails, no plan is
+saved, and Orch says so plainly.
+
 ## Not yet implemented
 
-`orch init` completes project onboarding, but Orch does not yet
-autonomously act on a registered project. In particular, none of the
-following exist yet: `orch start`, an autonomous project-manager loop,
-coding workers, a shell execution engine for autonomous work, persistent
-Claude/Codex coding sessions, automatic test/build execution on managed
-projects, Git commit/push automation, `orch reinit`, a background provider
-scheduler, a web dashboard, VM management, deployment, or any financial or
-trading actions. `orch init` never executes a command any analysis
-proposes, and an initialized project's `project.yaml` commands remain
-proposals reviewed (and optionally edited) by a human, not something Orch
-has run.
+`orch init` completes project onboarding and `orch plan` (see above)
+creates read-only task plans, but Orch does not yet autonomously act on a
+registered project. In particular, none of the following exist yet:
+`orch start`, an autonomous project-manager loop, coding workers, a shell
+execution engine for autonomous work, persistent Claude/Codex coding
+sessions, automatic test/build execution on managed projects, Git
+commit/push automation, `orch reinit`, a background provider scheduler, a
+web dashboard, VM management, deployment, or any financial or trading
+actions. Neither `orch init` nor `orch plan` ever executes a command
+proposed by an analysis or a plan -- every proposed command remains a
+proposal reviewed (and, for `orch init`, optionally edited) by a human,
+not something Orch has run.
 
 ## Requirements
 

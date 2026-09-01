@@ -43,17 +43,24 @@ import subprocess
 import tempfile
 from collections.abc import Callable, Mapping
 
-from orch.errors import InvalidAnalysisResponseError, SnapshotTooLargeForAnalysisError
+from orch.errors import (
+    InvalidAnalysisResponseError,
+    InvalidPlanResponseError,
+    SnapshotTooLargeForAnalysisError,
+)
+from orch.plan_model import parse_project_plan
 from orch.project_analysis import parse_project_analysis
 from orch.providers.base import (
     AnalysisRequest,
     AnalysisResponse,
+    PlanRequest,
+    PlanResponse,
     ProjectAnalyzer,
     ProviderAvailability,
     ProviderStatus,
     ReconciliationRequest,
 )
-from orch.providers.prompt import build_analysis_prompt, build_reconciliation_prompt
+from orch.providers.prompt import build_analysis_prompt, build_planning_prompt, build_reconciliation_prompt
 
 DEFAULT_EXECUTABLE_NAME = "claude"
 DEFAULT_TIMEOUT_SECONDS = 120.0
@@ -145,6 +152,22 @@ def _strip_markdown_fence(text: str) -> str:
         if stripped.endswith("```"):
             stripped = stripped[:-3]
     return stripped.strip()
+
+
+def _as_plan_response(response: AnalysisResponse) -> PlanResponse:
+    """Convert a transport-level `AnalysisResponse` (unavailable/timeout/etc.)
+    into the equivalent `PlanResponse`, for `plan()`'s error paths that
+    share `_run_subprocess` with `analyze`/`reconcile`. Never called for a
+    successful response -- `_interpret_plan_result` below builds the
+    SUCCESS case directly.
+    """
+    return PlanResponse(
+        status=response.status,
+        provider_name=response.provider_name,
+        session_id=response.session_id,
+        message=response.message,
+        diagnostic=response.diagnostic,
+    )
 
 
 def build_child_environment(
@@ -273,6 +296,50 @@ class ClaudeCodeAnalyzer(ProjectAnalyzer):
             )
 
         return self._run_prompt(prompt, scratch_prefix="orch-claude-reconciliation-")
+
+    def plan(self, request: PlanRequest) -> PlanResponse:
+        availability = self.check_availability()
+        if not availability.available:
+            return PlanResponse(
+                status=ProviderStatus.UNAVAILABLE,
+                provider_name=self.name,
+                message=(
+                    "Claude Code provider is unavailable: "
+                    f"{availability.reason or 'not installed.'}"
+                ),
+            )
+
+        try:
+            prompt = build_planning_prompt(
+                request.goal,
+                request.project,
+                request.snapshot,
+                max_snapshot_bytes=self.max_snapshot_bytes,
+            )
+        except SnapshotTooLargeForAnalysisError as exc:
+            return PlanResponse(
+                status=ProviderStatus.FAILED,
+                provider_name=self.name,
+                message="Project snapshot is too large to send for AI planning.",
+                diagnostic=str(exc),
+            )
+
+        executable = self._resolve_executable()
+        assert executable is not None  # already checked by check_availability() above
+        command = self._build_command(prompt, executable)
+        child_env = build_child_environment(
+            subscription_only=self.subscription_only, base_env=self._env_provider()
+        )
+
+        scratch_dir = tempfile.mkdtemp(prefix="orch-claude-planning-")
+        try:
+            outcome = self._run_subprocess(command, scratch_dir, child_env)
+        finally:
+            shutil.rmtree(scratch_dir, ignore_errors=True)
+
+        if isinstance(outcome, AnalysisResponse):
+            return _as_plan_response(outcome)
+        return self._interpret_plan_result(outcome, goal=request.goal)
 
     def _run_prompt(self, prompt: str, *, scratch_prefix: str) -> AnalysisResponse:
         """Shared transport for both `analyze` and `reconcile`: build the
@@ -447,4 +514,123 @@ class ClaudeCodeAnalyzer(ProjectAnalyzer):
             analysis=analysis,
             session_id=session_id,
             message="Project analysis complete.",
+        )
+
+    def _interpret_plan_result(
+        self, result: subprocess.CompletedProcess[str], *, goal: str
+    ) -> PlanResponse:
+        """Mirrors `_interpret_result` exactly, but for `PlanResponse`/`ProjectPlan`
+        instead of `AnalysisResponse`/`ProjectAnalysis` -- see that method
+        for the transport/output-parsing steps this duplicates. Kept as a
+        separate method (not a generic shared one) so each response type's
+        construction stays simple, explicit, and easy to trace.
+        """
+        combined = f"{result.stdout}\n{result.stderr}"
+
+        if result.returncode != 0:
+            if _looks_like_usage_limit(combined):
+                return PlanResponse(
+                    status=ProviderStatus.USAGE_LIMITED,
+                    provider_name=self.name,
+                    message="Claude Code appears to be usage-limited right now.",
+                    diagnostic=combined[:2000],
+                )
+            if _looks_like_auth_required(combined):
+                return PlanResponse(
+                    status=ProviderStatus.AUTH_REQUIRED,
+                    provider_name=self.name,
+                    message="Claude Code requires authentication (try `claude login`).",
+                    diagnostic=combined[:2000],
+                )
+            return PlanResponse(
+                status=ProviderStatus.FAILED,
+                provider_name=self.name,
+                message="Claude Code exited with an error during task planning.",
+                diagnostic=combined[:2000],
+            )
+
+        try:
+            outer = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return PlanResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                message="Claude Code did not return valid JSON output.",
+                diagnostic=result.stdout[:2000],
+            )
+
+        if not isinstance(outer, dict):
+            return PlanResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                message="Claude Code's output JSON was not an object.",
+                diagnostic=result.stdout[:2000],
+            )
+
+        session_id_raw = outer.get("session_id")
+        session_id = str(session_id_raw) if session_id_raw is not None else None
+
+        if outer.get("is_error") is True:
+            text = str(outer.get("result", ""))
+            if _looks_like_usage_limit(text):
+                return PlanResponse(
+                    status=ProviderStatus.USAGE_LIMITED,
+                    provider_name=self.name,
+                    session_id=session_id,
+                    message="Claude Code appears to be usage-limited right now.",
+                    diagnostic=text[:2000],
+                )
+            if _looks_like_auth_required(text):
+                return PlanResponse(
+                    status=ProviderStatus.AUTH_REQUIRED,
+                    provider_name=self.name,
+                    session_id=session_id,
+                    message="Claude Code requires authentication (try `claude login`).",
+                    diagnostic=text[:2000],
+                )
+            return PlanResponse(
+                status=ProviderStatus.FAILED,
+                provider_name=self.name,
+                session_id=session_id,
+                message="Claude reported an error during task planning.",
+                diagnostic=text[:2000],
+            )
+
+        raw_result = outer.get("result")
+        if not isinstance(raw_result, str) or not raw_result.strip():
+            return PlanResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                session_id=session_id,
+                message="Claude Code's response did not include a plan result.",
+            )
+
+        inner_text = _strip_markdown_fence(raw_result)
+        try:
+            inner = json.loads(inner_text)
+        except json.JSONDecodeError:
+            return PlanResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                session_id=session_id,
+                message="Claude's plan result was not valid JSON.",
+                diagnostic=raw_result[:2000],
+            )
+
+        try:
+            plan = parse_project_plan(inner, goal=goal)
+        except InvalidPlanResponseError as exc:
+            return PlanResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                session_id=session_id,
+                message=f"Claude's plan response had missing or invalid fields: {exc}",
+            )
+
+        return PlanResponse(
+            status=ProviderStatus.SUCCESS,
+            provider_name=self.name,
+            plan=plan,
+            session_id=session_id,
+            message="Task plan complete.",
         )

@@ -8,12 +8,14 @@ from orch.project_snapshot import build_project_snapshot
 from orch.providers.base import (
     AnalysisRequest,
     AnalysisResponse,
+    PlanRequest,
+    PlanResponse,
     ProjectAnalyzer,
     ProviderAvailability,
     ProviderStatus,
     ReconciliationRequest,
 )
-from orch.providers.router import AnalyzerRouter, ProviderAttempt, RetryPolicy, RoutedAnalysisResult
+from orch.providers.router import AnalyzerRouter, ProviderAttempt, RetryPolicy, RoutedAnalysisResult, RoutedPlanResult
 
 
 @pytest.fixture
@@ -58,6 +60,10 @@ class _ScriptedAnalyzer(ProjectAnalyzer):
 
     def reconcile(self, request: ReconciliationRequest) -> AnalysisResponse:
         return self._next_response()
+
+    def plan(self, request: PlanRequest) -> PlanResponse:
+        response = self._next_response()
+        return PlanResponse(status=response.status, provider_name=response.provider_name)
 
 
 def _resp(status: ProviderStatus, *, provider_name: str = "", analysis=None) -> AnalysisResponse:
@@ -416,3 +422,164 @@ def test_reconciliation_all_providers_failing_returns_no_stale_fallback(
     assert result.success is False
     assert result.analysis is None
     assert "reconcile" in result.message.lower()
+
+
+# ---------------------------------------------------------------------------
+# run_planning(): the same selection/failover policy, reused rather than
+# duplicated, for read-only task planning.
+# ---------------------------------------------------------------------------
+
+
+class _ScriptedPlanAnalyzer(ProjectAnalyzer):
+    """Like `_ScriptedAnalyzer`, but scripted with `PlanResponse`s for `plan()`."""
+
+    def __init__(self, name: str, responses: list[PlanResponse]) -> None:
+        self.name = name
+        self._responses = list(responses)
+        self.call_count = 0
+
+    def check_availability(self) -> ProviderAvailability:
+        return ProviderAvailability(True)
+
+    def analyze(self, request: AnalysisRequest) -> AnalysisResponse:
+        raise AssertionError("analyze() should never be called during planning")
+
+    def reconcile(self, request: ReconciliationRequest) -> AnalysisResponse:
+        raise AssertionError("reconcile() should never be called during planning")
+
+    def plan(self, request: PlanRequest) -> PlanResponse:
+        self.call_count += 1
+        if not self._responses:
+            raise AssertionError(f"{self.name} called more times than scripted")
+        return self._responses.pop(0)
+
+
+def _plan(goal: str = "Do the thing."):
+    from orch.plan_model import parse_project_plan
+
+    data = {
+        "summary": "Summary.",
+        "steps": [
+            {
+                "step_id": "s1",
+                "title": "A step",
+                "description": "Do something.",
+                "proposed_action_type": "read_file",
+                "target_paths": [],
+                "proposed_command": None,
+                "rationale": "",
+                "depends_on": [],
+            }
+        ],
+    }
+    return parse_project_plan(data, goal=goal)
+
+
+@pytest.fixture
+def plan_request_obj(basic_project: Path) -> PlanRequest:
+    from orch.project_profile import build_project_profile
+
+    snapshot = build_project_snapshot(basic_project)
+    profile = build_project_profile(
+        project_name="myproject",
+        project_root=str(basic_project),
+        purpose="A test project.",
+        project_type="library",
+        languages=("Python",),
+        frameworks=(),
+        source_directories=(),
+        test_directories=(),
+        entry_points=(),
+        test_commands=(),
+        build_commands=(),
+        run_commands=(),
+        important_files=(),
+        architectural_notes=(),
+        existing_instructions=(),
+        human_answers=(),
+        analysis_uncertainties=(),
+        analysis_warnings=(),
+        snapshot_warnings=(),
+        analyzer_name="claude",
+    )
+    return PlanRequest(goal="Do the thing.", project=profile, snapshot=snapshot)
+
+
+def test_planning_primary_success_short_circuits_fallback(plan_request_obj: PlanRequest):
+    claude = _ScriptedPlanAnalyzer(
+        "claude", [PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=_plan())]
+    )
+    codex = _ScriptedPlanAnalyzer("codex", [])
+    router = AnalyzerRouter([claude, codex])
+
+    result: RoutedPlanResult = router.run_planning(plan_request_obj)
+
+    assert result.success is True
+    assert result.provider_name == "claude"
+    assert result.plan is not None
+    assert codex.call_count == 0
+
+
+def test_planning_falls_back_to_codex_on_claude_failure(plan_request_obj: PlanRequest):
+    claude = _ScriptedPlanAnalyzer(
+        "claude", [PlanResponse(status=ProviderStatus.UNAVAILABLE, provider_name="claude")]
+    )
+    codex = _ScriptedPlanAnalyzer(
+        "codex", [PlanResponse(status=ProviderStatus.SUCCESS, provider_name="codex", plan=_plan())]
+    )
+    router = AnalyzerRouter([claude, codex])
+
+    result = router.run_planning(plan_request_obj)
+
+    assert result.success is True
+    assert result.provider_name == "codex"
+    assert result.plan is not None
+
+
+def test_planning_billing_uncertain_never_retried_and_returns_pending(plan_request_obj: PlanRequest):
+    claude = _ScriptedPlanAnalyzer(
+        "claude", [PlanResponse(status=ProviderStatus.UNAVAILABLE, provider_name="claude")]
+    )
+    codex = _ScriptedPlanAnalyzer(
+        "codex", [PlanResponse(status=ProviderStatus.BILLING_UNCERTAIN, provider_name="codex")]
+    )
+    router = AnalyzerRouter([claude, codex])
+
+    result = router.run_planning(plan_request_obj)
+
+    assert codex.call_count == 1  # no retry attempted
+    assert result.success is False
+    assert result.plan is None
+    assert result.pending is not None
+    assert result.pending.has_billing_uncertain_attempt is True
+
+
+def test_planning_invalid_response_is_retried_once_then_succeeds(plan_request_obj: PlanRequest):
+    claude = _ScriptedPlanAnalyzer(
+        "claude",
+        [
+            PlanResponse(status=ProviderStatus.INVALID_RESPONSE, provider_name="claude"),
+            PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=_plan()),
+        ],
+    )
+    router = AnalyzerRouter([claude])
+
+    result = router.run_planning(plan_request_obj)
+
+    assert claude.call_count == 2
+    assert result.success is True
+
+
+def test_planning_all_providers_failing_produces_no_plan(plan_request_obj: PlanRequest):
+    claude = _ScriptedPlanAnalyzer("claude", [PlanResponse(status=ProviderStatus.FAILED, provider_name="claude")])
+    codex = _ScriptedPlanAnalyzer("codex", [PlanResponse(status=ProviderStatus.FAILED, provider_name="codex")])
+    router = AnalyzerRouter([claude, codex])
+
+    result = router.run_planning(plan_request_obj)
+
+    assert result.success is False
+    assert result.plan is None
+    assert result.provider_name is None
+    assert result.pending is not None
+    assert result.pending.work_type == "task_planning"
+    assert "plan" in result.message.lower()

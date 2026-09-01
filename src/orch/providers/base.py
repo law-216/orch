@@ -20,8 +20,9 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
 
+from orch.plan_model import ProjectPlan
 from orch.project_analysis import ProjectAnalysis
-from orch.project_profile import HumanAnswer
+from orch.project_profile import HumanAnswer, ProjectProfile
 from orch.project_snapshot import ProjectSnapshot
 
 
@@ -93,6 +94,51 @@ class ReconciliationRequest:
 
 
 @dataclass(frozen=True)
+class PlanRequest:
+    """Input to a provider's read-only task planning.
+
+    Mirrors `AnalysisRequest`/`ReconciliationRequest`'s snapshot-only
+    project-content boundary: `snapshot` is the only project-derived input
+    a provider may use -- providers must not go back to disk and
+    independently inspect the target project. `goal` is the direct,
+    trusted human task goal (see `orch.plan_model`'s module docstring for
+    why it is never treated as untrusted). `project` is the already
+    human-reviewed `ProjectProfile` loaded from `.orch/project.yaml` (see
+    `orch.project_loader`) -- trusted, human-confirmed context, including
+    `project.project_rules`, which may only ever *restrict* what a
+    provider proposes, never grant it anything project rules cannot
+    already do under Orch's global policy (see
+    `orch.providers.prompt.build_planning_prompt`).
+    """
+
+    goal: str
+    project: ProjectProfile
+    snapshot: ProjectSnapshot
+    timeout_seconds: float = 120.0
+
+
+@dataclass(frozen=True)
+class PlanResponse:
+    """The outcome of a provider task-planning attempt.
+
+    Mirrors `AnalysisResponse` exactly, but for `ProjectPlan` instead of
+    `ProjectAnalysis` -- see that class's docstring for field meanings.
+    `plan` is only set when `status` is SUCCESS.
+    """
+
+    status: ProviderStatus
+    provider_name: str = ""
+    plan: ProjectPlan | None = None
+    session_id: str | None = None
+    message: str = ""
+    diagnostic: str = ""
+
+    @property
+    def is_success(self) -> bool:
+        return self.status is ProviderStatus.SUCCESS
+
+
+@dataclass(frozen=True)
 class AnalysisResponse:
     """The outcome of a provider analysis attempt.
 
@@ -149,4 +195,18 @@ class ProjectAnalyzer(ABC):
         uses. Like `analyze`, this must never execute anything in the target
         project and must only use `request.snapshot` -- never read the
         target project from disk independently.
+        """
+
+    @abstractmethod
+    def plan(self, request: PlanRequest) -> PlanResponse:
+        """Run a single read-only task-planning attempt.
+
+        Implementations must never execute anything in the target project,
+        must only use `request.snapshot` (never read the target project
+        from disk independently), and must return a `PlanResponse` whose
+        `plan` (when successful) validates via
+        `orch.plan_model.parse_project_plan`. Implementations must NOT
+        decide permission outcomes -- `PlanStep.proposed_action_type` is a
+        proposal only; classification is Orch's exclusive responsibility
+        (see `orch.plan_permissions`).
         """

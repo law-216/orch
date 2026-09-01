@@ -169,17 +169,24 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from orch.billing import BillingCategory
-from orch.errors import InvalidAnalysisResponseError, SnapshotTooLargeForAnalysisError
+from orch.errors import (
+    InvalidAnalysisResponseError,
+    InvalidPlanResponseError,
+    SnapshotTooLargeForAnalysisError,
+)
+from orch.plan_model import parse_project_plan
 from orch.project_analysis import parse_project_analysis
 from orch.providers.base import (
     AnalysisRequest,
     AnalysisResponse,
+    PlanRequest,
+    PlanResponse,
     ProjectAnalyzer,
     ProviderAvailability,
     ProviderStatus,
     ReconciliationRequest,
 )
-from orch.providers.prompt import build_analysis_prompt, build_reconciliation_prompt
+from orch.providers.prompt import build_analysis_prompt, build_planning_prompt, build_reconciliation_prompt
 
 DEFAULT_EXECUTABLE_NAME = "codex"
 DEFAULT_TIMEOUT_SECONDS = 120.0
@@ -403,6 +410,22 @@ def _extract_session_id_from_jsonl(text: str) -> str | None:
     return None
 
 
+def _as_plan_response(response: AnalysisResponse) -> PlanResponse:
+    """Convert a transport/safety-preflight-level `AnalysisResponse` (e.g. from
+    `_run_doctor_check` or `_run_exec_subprocess`'s error paths) into the
+    equivalent `PlanResponse`, for `plan()` to reuse `analyze`'s transport
+    without duplicating the billing/auth safety logic. Never called for a
+    successful response.
+    """
+    return PlanResponse(
+        status=response.status,
+        provider_name=response.provider_name,
+        session_id=response.session_id,
+        message=response.message,
+        diagnostic=response.diagnostic,
+    )
+
+
 def build_child_environment(
     *, subscription_only: bool, base_env: Mapping[str, str]
 ) -> dict[str, str]:
@@ -549,6 +572,59 @@ class CodexAnalyzer(ProjectAnalyzer):
             )
 
         return self._run_prompt(prompt, scratch_prefix="orch-codex-reconciliation-")
+
+    def plan(self, request: PlanRequest) -> PlanResponse:
+        """Task planning shares `analyze`'s entire transport, including the
+        subscription/billing safety preflight (`_run_doctor_check`) --
+        planning is never permitted to skip or weaken those checks, exactly
+        like `reconcile`.
+        """
+        availability = self.check_availability()
+        if not availability.available:
+            return PlanResponse(
+                status=ProviderStatus.UNAVAILABLE,
+                provider_name=self.name,
+                message=(
+                    f"Codex provider is unavailable: {availability.reason or 'not installed.'}"
+                ),
+            )
+
+        try:
+            prompt = build_planning_prompt(
+                request.goal,
+                request.project,
+                request.snapshot,
+                max_snapshot_bytes=self.max_snapshot_bytes,
+            )
+        except SnapshotTooLargeForAnalysisError as exc:
+            return PlanResponse(
+                status=ProviderStatus.FAILED,
+                provider_name=self.name,
+                message="Project snapshot is too large to send for AI planning.",
+                diagnostic=str(exc),
+            )
+
+        executable = self._resolve_executable()
+        assert executable is not None  # already checked by check_availability() above
+        child_env = build_child_environment(
+            subscription_only=self.subscription_only, base_env=self._env_provider()
+        )
+
+        scratch_dir = tempfile.mkdtemp(prefix="orch-codex-planning-")
+        try:
+            if self.subscription_only:
+                safety_response = self._run_doctor_check(executable, scratch_dir, child_env)
+                if safety_response is not None:
+                    return _as_plan_response(safety_response)
+
+            output_last_message_path = str(Path(scratch_dir) / "orch-codex-output.txt")
+            command = self._build_exec_command(executable, output_last_message_path)
+            outcome = self._run_exec_subprocess(command, scratch_dir, child_env, prompt)
+            if isinstance(outcome, AnalysisResponse):
+                return _as_plan_response(outcome)
+            return self._interpret_exec_plan_result(outcome, output_last_message_path, goal=request.goal)
+        finally:
+            shutil.rmtree(scratch_dir, ignore_errors=True)
 
     def _run_prompt(self, prompt: str, *, scratch_prefix: str) -> AnalysisResponse:
         """Shared transport for both `analyze` and `reconcile`: run the
@@ -789,4 +865,98 @@ class CodexAnalyzer(ProjectAnalyzer):
             analysis=analysis,
             session_id=session_id,
             message="Project analysis complete.",
+        )
+
+    def _interpret_exec_plan_result(
+        self,
+        result: subprocess.CompletedProcess[str],
+        output_last_message_path: str,
+        *,
+        goal: str,
+    ) -> PlanResponse:
+        """Mirrors `_interpret_exec_result` exactly, but for `PlanResponse`/
+        `ProjectPlan` instead of `AnalysisResponse`/`ProjectAnalysis`.
+        """
+        combined = f"{result.stdout}\n{result.stderr}"
+
+        if result.returncode != 0:
+            if _looks_like_usage_limit(combined):
+                return PlanResponse(
+                    status=ProviderStatus.USAGE_LIMITED,
+                    provider_name=self.name,
+                    message="Codex appears to be usage-limited right now.",
+                    diagnostic=combined[:2000],
+                )
+            if _looks_like_auth_required(combined):
+                return PlanResponse(
+                    status=ProviderStatus.AUTH_REQUIRED,
+                    provider_name=self.name,
+                    message="Codex requires authentication (try `codex login`).",
+                    diagnostic=combined[:2000],
+                )
+            return PlanResponse(
+                status=ProviderStatus.FAILED,
+                provider_name=self.name,
+                message="Codex exited with an error during task planning.",
+                diagnostic=combined[:2000],
+            )
+
+        session_id = _extract_session_id_from_jsonl(result.stdout)
+
+        output_path = Path(output_last_message_path)
+        if not output_path.exists():
+            return PlanResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                session_id=session_id,
+                message="Codex did not produce a final output message.",
+                diagnostic=combined[:2000],
+            )
+
+        try:
+            raw_message = output_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return PlanResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                session_id=session_id,
+                message=f"Codex's output message file could not be read: {exc}",
+            )
+
+        if not raw_message.strip():
+            return PlanResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                session_id=session_id,
+                message="Codex's final output message was empty.",
+            )
+
+        inner_text = _strip_markdown_fence(raw_message)
+        try:
+            inner = json.loads(inner_text)
+        except json.JSONDecodeError:
+            return PlanResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                session_id=session_id,
+                message="Codex's plan result was not valid JSON.",
+                diagnostic=raw_message[:2000],
+            )
+
+        try:
+            plan = parse_project_plan(inner, goal=goal)
+        except InvalidPlanResponseError as exc:
+            return PlanResponse(
+                status=ProviderStatus.INVALID_RESPONSE,
+                provider_name=self.name,
+                session_id=session_id,
+                message=f"Codex's plan response had missing or invalid fields: {exc}",
+            )
+
+        return PlanResponse(
+            status=ProviderStatus.SUCCESS,
+            provider_name=self.name,
+            plan=plan,
+            session_id=session_id,
+            message="Task plan complete.",
         )

@@ -23,6 +23,7 @@ import dataclasses
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from orch.errors import ProjectProfileCorruptionError
 from orch.permissions import ActionType, DEFAULT_ACTION_POLICY, PermissionOutcome
 
 PROFILE_SCHEMA_VERSION = 1
@@ -78,6 +79,24 @@ class HumanAnswer:
             "answered_at": self.answered_at,
         }
 
+    @staticmethod
+    def from_dict(data: object) -> "HumanAnswer":
+        if not isinstance(data, dict):
+            raise ProjectProfileCorruptionError(f"Malformed human answer entry: {data!r}")
+        question = data.get("question")
+        if not isinstance(question, str) or not question.strip():
+            raise ProjectProfileCorruptionError("Human answer entry is missing a 'question' string.")
+        answer = data.get("answer")
+        if answer is not None and not isinstance(answer, str):
+            raise ProjectProfileCorruptionError("Human answer entry's 'answer' must be a string or null.")
+        skipped = data.get("skipped")
+        if not isinstance(skipped, bool):
+            raise ProjectProfileCorruptionError("Human answer entry's 'skipped' must be a boolean.")
+        answered_at = data.get("answered_at")
+        if not isinstance(answered_at, str):
+            raise ProjectProfileCorruptionError("Human answer entry's 'answered_at' must be a string.")
+        return HumanAnswer(question=question, answer=answer, skipped=skipped, answered_at=answered_at)
+
 
 @dataclass(frozen=True)
 class PermissionPolicySummary:
@@ -119,6 +138,23 @@ class PermissionPolicySummary:
             "notes": list(self.notes),
         }
 
+    @staticmethod
+    def from_dict(data: object) -> "PermissionPolicySummary":
+        if not isinstance(data, dict):
+            raise ProjectProfileCorruptionError("'permissions' must be a mapping.")
+
+        def _string_list(key: str) -> tuple[str, ...]:
+            value = data.get(key, [])
+            if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+                raise ProjectProfileCorruptionError(f"'permissions.{key}' must be a list of strings.")
+            return tuple(value)
+
+        return PermissionPolicySummary(
+            automatic=_string_list("automatic"),
+            human_approval_required=_string_list("human_approval_required"),
+            notes=_string_list("notes") or (_OUTSIDE_PROJECT_NOTE,),
+        )
+
 
 @dataclass(frozen=True)
 class InitializationMetadata:
@@ -136,6 +172,29 @@ class InitializationMetadata:
             "analysis_confidence": self.analysis_confidence,
             "profile_schema_version": self.profile_schema_version,
         }
+
+    @staticmethod
+    def from_dict(data: object) -> "InitializationMetadata":
+        if not isinstance(data, dict):
+            raise ProjectProfileCorruptionError("'initialization' must be a mapping.")
+        created_at = data.get("created_at")
+        analyzer_name = data.get("analyzer_name")
+        if not isinstance(created_at, str) or not created_at.strip():
+            raise ProjectProfileCorruptionError("'initialization.created_at' must be a non-empty string.")
+        if not isinstance(analyzer_name, str) or not analyzer_name.strip():
+            raise ProjectProfileCorruptionError("'initialization.analyzer_name' must be a non-empty string.")
+        analysis_confidence = data.get("analysis_confidence", "")
+        if not isinstance(analysis_confidence, str):
+            raise ProjectProfileCorruptionError("'initialization.analysis_confidence' must be a string.")
+        schema_version = data.get("profile_schema_version", PROFILE_SCHEMA_VERSION)
+        if not isinstance(schema_version, int):
+            raise ProjectProfileCorruptionError("'initialization.profile_schema_version' must be an integer.")
+        return InitializationMetadata(
+            created_at=created_at,
+            analyzer_name=analyzer_name,
+            analysis_confidence=analysis_confidence,
+            profile_schema_version=schema_version,
+        )
 
 
 @dataclass(frozen=True)
@@ -214,6 +273,80 @@ class ProjectProfile:
             "permissions": self.permissions.to_dict(),
             "initialization": self.initialization.to_dict(),
         }
+
+
+def _require_string(data: dict[str, object], key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ProjectProfileCorruptionError(f"'{key}' must be a non-empty string.")
+    return value
+
+
+def _require_string_list(data: dict[str, object], key: str) -> tuple[str, ...]:
+    value = data.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ProjectProfileCorruptionError(f"'{key}' must be a list of strings.")
+    return tuple(value)
+
+
+def parse_project_profile(data: object, *, project_root: str) -> ProjectProfile:
+    """Strictly parse a `project.yaml` mapping back into a `ProjectProfile`.
+
+    The inverse of `ProjectProfile.to_dict`. `project_root` is never read
+    from `data` -- `to_dict` deliberately never wrote it (see its
+    docstring) -- it is supplied by the caller (see
+    `orch.project_loader.load_initialized_project`), which already knows
+    the local, runtime-only path this profile was loaded from.
+
+    Raises `ProjectProfileCorruptionError` for anything missing, mistyped,
+    or structurally wrong. Never guesses a missing required field.
+    """
+    if not isinstance(data, dict):
+        raise ProjectProfileCorruptionError("project.yaml must contain a YAML mapping.")
+
+    schema_version = data.get("schema_version")
+    if not isinstance(schema_version, int):
+        raise ProjectProfileCorruptionError("'schema_version' must be an integer.")
+
+    commands = data.get("commands")
+    if not isinstance(commands, dict):
+        raise ProjectProfileCorruptionError("'commands' must be a mapping with 'test'/'build'/'run' lists.")
+
+    def _command_list(key: str) -> tuple[str, ...]:
+        value = commands.get(key, [])
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ProjectProfileCorruptionError(f"'commands.{key}' must be a list of strings.")
+        return tuple(value)
+
+    human_answers_raw = data.get("human_answers", [])
+    if not isinstance(human_answers_raw, list):
+        raise ProjectProfileCorruptionError("'human_answers' must be a list.")
+    human_answers = tuple(HumanAnswer.from_dict(entry) for entry in human_answers_raw)
+
+    return ProjectProfile(
+        schema_version=schema_version,
+        project_name=_require_string(data, "project_name"),
+        project_root=project_root,
+        purpose=_require_string(data, "purpose"),
+        project_type=_require_string(data, "project_type"),
+        languages=_require_string_list(data, "languages"),
+        frameworks=_require_string_list(data, "frameworks"),
+        source_directories=_require_string_list(data, "source_directories"),
+        test_directories=_require_string_list(data, "test_directories"),
+        entry_points=_require_string_list(data, "entry_points"),
+        test_commands=_command_list("test"),
+        build_commands=_command_list("build"),
+        run_commands=_command_list("run"),
+        important_files=_require_string_list(data, "important_files"),
+        architectural_notes=_require_string_list(data, "architectural_notes"),
+        existing_instructions=_require_string_list(data, "existing_instructions"),
+        human_answers=human_answers,
+        remaining_uncertainties=_require_string_list(data, "remaining_uncertainties"),
+        warnings=_require_string_list(data, "warnings"),
+        project_rules=_require_string_list(data, "project_rules"),
+        permissions=PermissionPolicySummary.from_dict(data.get("permissions")),
+        initialization=InitializationMetadata.from_dict(data.get("initialization")),
+    )
 
 
 def _bullet_lines(label: str, items: tuple[str, ...]) -> list[str]:

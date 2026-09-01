@@ -8,10 +8,10 @@ import pytest
 
 from orch.errors import ProviderNotImplementedError
 from orch.project_analysis import ProjectAnalysis
-from orch.project_profile import HumanAnswer
+from orch.project_profile import HumanAnswer, build_project_profile
 from orch.project_snapshot import build_project_snapshot
 from orch.providers import create_analyzer, create_default_analyzer
-from orch.providers.base import AnalysisRequest, ProviderStatus, ReconciliationRequest
+from orch.providers.base import AnalysisRequest, PlanRequest, ProviderStatus, ReconciliationRequest
 from orch.providers.claude import (
     ANALYSIS_DISALLOWED_TOOLS,
     BLOCKED_ENV_VARS_SUBSCRIPTION_ONLY,
@@ -810,6 +810,233 @@ def test_reconcile_never_executes_proposed_commands(basic_project: Path):
         original_analysis=_original_analysis(), human_answers=_answers(("Q?", "A")), snapshot=snapshot
     )
     response = analyzer.reconcile(request)
+
+    assert response.status == ProviderStatus.SUCCESS
+    assert len(recorder.calls) == 1
+    for call in recorder.calls:
+        command_str = " ".join(str(c) for c in call["command"])
+        assert "rm -rf" not in command_str
+
+
+# ---------------------------------------------------------------------------
+# plan(): read-only task planning shares analyze/reconcile's transport.
+# ---------------------------------------------------------------------------
+
+
+def _profile(project_root: Path, **overrides) -> "ProjectProfile":
+    defaults: dict[str, object] = dict(
+        project_name="myproject",
+        project_root=str(project_root),
+        purpose="A test project.",
+        project_type="library",
+        languages=("Python",),
+        frameworks=(),
+        source_directories=("src",),
+        test_directories=("tests",),
+        entry_points=(),
+        test_commands=("pytest",),
+        build_commands=(),
+        run_commands=(),
+        important_files=(),
+        architectural_notes=(),
+        existing_instructions=(),
+        human_answers=(),
+        analysis_uncertainties=(),
+        analysis_warnings=(),
+        snapshot_warnings=(),
+        analyzer_name="claude",
+    )
+    defaults.update(overrides)
+    return build_project_profile(**defaults)
+
+
+def _valid_plan_payload(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "summary": "Replace placeholder tests with real converter tests.",
+        "steps": [
+            {
+                "step_id": "s1",
+                "title": "Inspect converter functions",
+                "description": "Read src/converter.py.",
+                "proposed_action_type": "read_file",
+                "target_paths": ["src/converter.py"],
+                "proposed_command": None,
+                "rationale": "",
+                "depends_on": [],
+            }
+        ],
+        "assumptions": [],
+        "uncertainties": [],
+        "questions": [],
+        "verification_strategy": "Run pytest.",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_plan_returns_unavailable_without_calling_runner_when_missing(basic_project: Path):
+    recorder = _RecordingRunner()
+    analyzer, recorder = _make_analyzer(runner=recorder, which_result=None)
+    snapshot = build_project_snapshot(basic_project)
+    request = PlanRequest(goal="Replace the placeholder tests.", project=_profile(basic_project), snapshot=snapshot)
+
+    response = analyzer.plan(request)
+
+    assert response.status == ProviderStatus.UNAVAILABLE
+    assert recorder.calls == []
+
+
+def test_plan_success_returns_project_plan(basic_project: Path):
+    completed = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout=_outer_json(result=json.dumps(_valid_plan_payload())), stderr=""
+    )
+    analyzer, recorder = _make_analyzer(runner=_RecordingRunner(completed))
+    snapshot = build_project_snapshot(basic_project)
+    request = PlanRequest(goal="Replace the placeholder tests.", project=_profile(basic_project), snapshot=snapshot)
+
+    response = analyzer.plan(request)
+
+    assert response.status == ProviderStatus.SUCCESS
+    assert response.plan is not None
+    assert response.plan.goal == "Replace the placeholder tests."
+    assert response.plan.steps[0].step_id == "s1"
+    assert len(recorder.calls) == 1
+
+
+def test_plan_goal_is_trusted_argument_not_ai_response(basic_project: Path):
+    """Even if the AI's JSON includes a "goal" key, the final ProjectPlan.goal
+    must be the trusted goal Orch already had -- see `orch.plan_model`.
+    """
+    payload = _valid_plan_payload()
+    payload["goal"] = "a goal the ai made up"
+    completed = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout=_outer_json(result=json.dumps(payload)), stderr=""
+    )
+    analyzer, _ = _make_analyzer(runner=_RecordingRunner(completed))
+    snapshot = build_project_snapshot(basic_project)
+    request = PlanRequest(goal="The real trusted goal.", project=_profile(basic_project), snapshot=snapshot)
+
+    response = analyzer.plan(request)
+
+    assert response.plan.goal == "The real trusted goal."
+
+
+def test_plan_unknown_action_type_gives_invalid_response(basic_project: Path):
+    payload = _valid_plan_payload(
+        steps=[
+            {
+                "step_id": "s1",
+                "title": "Do something dangerous",
+                "description": "...",
+                "proposed_action_type": "launch_missiles",
+                "target_paths": [],
+                "proposed_command": None,
+                "rationale": "",
+                "depends_on": [],
+            }
+        ]
+    )
+    completed = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout=_outer_json(result=json.dumps(payload)), stderr=""
+    )
+    analyzer, _ = _make_analyzer(runner=_RecordingRunner(completed))
+    snapshot = build_project_snapshot(basic_project)
+    request = PlanRequest(goal="goal", project=_profile(basic_project), snapshot=snapshot)
+
+    response = analyzer.plan(request)
+
+    assert response.status == ProviderStatus.INVALID_RESPONSE
+    assert response.plan is None
+
+
+def test_plan_ai_supplied_permission_field_gives_invalid_response(basic_project: Path):
+    """Orch alone decides permission classification (see
+    `orch.plan_permissions`) -- if the AI's structured response tries to
+    claim one itself (e.g. `"permission": "automatic"`), strict-schema
+    validation in `orch.plan_model.parse_project_plan` rejects it, which
+    must surface here as a retryable INVALID_RESPONSE, not a fabricated
+    plan.
+    """
+    payload = _valid_plan_payload()
+    payload["permission"] = "automatic"
+    completed = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout=_outer_json(result=json.dumps(payload)), stderr=""
+    )
+    analyzer, _ = _make_analyzer(runner=_RecordingRunner(completed))
+    snapshot = build_project_snapshot(basic_project)
+    request = PlanRequest(goal="goal", project=_profile(basic_project), snapshot=snapshot)
+
+    response = analyzer.plan(request)
+
+    assert response.status == ProviderStatus.INVALID_RESPONSE
+    assert response.plan is None
+
+
+def test_plan_invalid_json_gives_invalid_response(basic_project: Path):
+    completed = subprocess.CompletedProcess(args=[], returncode=0, stdout="not json at all", stderr="")
+    analyzer, _ = _make_analyzer(runner=_RecordingRunner(completed))
+    snapshot = build_project_snapshot(basic_project)
+    request = PlanRequest(goal="goal", project=_profile(basic_project), snapshot=snapshot)
+
+    response = analyzer.plan(request)
+
+    assert response.status == ProviderStatus.INVALID_RESPONSE
+
+
+def test_plan_usage_limit_maps_correctly(basic_project: Path):
+    completed = subprocess.CompletedProcess(
+        args=[], returncode=1, stdout="", stderr="Error: usage limit reached for this account."
+    )
+    analyzer, _ = _make_analyzer(runner=_RecordingRunner(completed))
+    snapshot = build_project_snapshot(basic_project)
+    request = PlanRequest(goal="goal", project=_profile(basic_project), snapshot=snapshot)
+
+    response = analyzer.plan(request)
+
+    assert response.status == ProviderStatus.USAGE_LIMITED
+
+
+def test_plan_does_not_target_project_root_or_add_dir(basic_project: Path):
+    completed = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout=_outer_json(result=json.dumps(_valid_plan_payload())), stderr=""
+    )
+    analyzer, recorder = _make_analyzer(runner=_RecordingRunner(completed))
+    snapshot = build_project_snapshot(basic_project)
+    request = PlanRequest(goal="goal", project=_profile(basic_project), snapshot=snapshot)
+
+    analyzer.plan(request)
+
+    used_cwd = recorder.last_call["cwd"]
+    assert Path(used_cwd).resolve() != basic_project.resolve()
+    command = recorder.last_call["command"]
+    assert "--add-dir" not in command
+    assert str(basic_project.resolve()) not in " ".join(command)
+
+
+def test_plan_proposed_commands_are_never_executed(basic_project: Path):
+    payload = _valid_plan_payload(
+        steps=[
+            {
+                "step_id": "s1",
+                "title": "Run tests",
+                "description": "...",
+                "proposed_action_type": "run_tests",
+                "target_paths": [],
+                "proposed_command": "rm -rf /this-should-never-run",
+                "rationale": "",
+                "depends_on": [],
+            }
+        ]
+    )
+    completed = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout=_outer_json(result=json.dumps(payload)), stderr=""
+    )
+    recorder = _RecordingRunner(completed)
+    analyzer, recorder = _make_analyzer(runner=recorder)
+    snapshot = build_project_snapshot(basic_project)
+    request = PlanRequest(goal="goal", project=_profile(basic_project), snapshot=snapshot)
+
+    response = analyzer.plan(request)
 
     assert response.status == ProviderStatus.SUCCESS
     assert len(recorder.calls) == 1

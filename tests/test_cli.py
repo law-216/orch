@@ -5,11 +5,13 @@ import pytest
 import orch.cli as cli
 from orch.cli import main
 from orch.interactive_init import InteractiveInitOutcome, InteractiveInitResult
+from orch.plan_model import parse_project_plan
 from orch.project_analysis import ProjectAnalysis
-from orch.project_finalize import FinalizationResult, FinalizationStatus
-from orch.project_registry import RegisteredProject
+from orch.project_finalize import FinalizationResult, FinalizationStatus, finalize_project_initialization
+from orch.project_profile import build_project_profile
+from orch.project_registry import ProjectRegistry, RegisteredProject
 from orch.providers.base import ProviderStatus
-from orch.providers.router import ProviderAttempt, RoutedAnalysisResult
+from orch.providers.router import ProviderAttempt, RoutedAnalysisResult, RoutedPlanResult
 
 
 @pytest.fixture(autouse=True)
@@ -502,3 +504,416 @@ def test_init_passes_a_reconciliation_analyzer_chain_to_interactive_init(
 
     assert "reconciliation_analyzers" in received["kwargs"]
     assert received["kwargs"]["reconciliation_analyzers"]  # non-empty chain
+
+
+# ---------------------------------------------------------------------------
+# orch plan
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def initialized_project(tmp_path: Path) -> Path:
+    root = tmp_path / "myproject"
+    (root / "src").mkdir(parents=True)
+    (root / "tests").mkdir()
+    (root / "src" / "converter.py").write_text(
+        "def to_celsius(f):\n    return (f - 32) * 5 / 9\n", encoding="utf-8"
+    )
+    (root / "tests" / "test_converter.py").write_text(
+        "def test_placeholder():\n    assert True\n", encoding="utf-8"
+    )
+    profile = build_project_profile(
+        project_name="myproject",
+        project_root=str(root),
+        purpose="A temperature converter library.",
+        project_type="library",
+        languages=("Python",),
+        frameworks=(),
+        source_directories=("src",),
+        test_directories=("tests",),
+        entry_points=(),
+        test_commands=("pytest",),
+        build_commands=(),
+        run_commands=(),
+        important_files=(),
+        architectural_notes=(),
+        existing_instructions=(),
+        human_answers=(),
+        analysis_uncertainties=(),
+        analysis_warnings=(),
+        snapshot_warnings=(),
+        analyzer_name="claude",
+    )
+    registry = ProjectRegistry(registry_path=root.parent / "orch-home-unused" / "projects.json")
+    finalize_project_initialization(root, profile, registry=registry)
+    return root
+
+
+@pytest.fixture
+def initialized_project_with_rules(tmp_path: Path) -> Path:
+    import dataclasses
+
+    root = tmp_path / "myproject-with-rules"
+    (root / "src").mkdir(parents=True)
+    (root / "migrations").mkdir()
+    profile = build_project_profile(
+        project_name="myproject",
+        project_root=str(root),
+        purpose="A project with a migrations directory.",
+        project_type="library",
+        languages=("Python",),
+        frameworks=(),
+        source_directories=("src",),
+        test_directories=(),
+        entry_points=(),
+        test_commands=("pytest",),
+        build_commands=(),
+        run_commands=(),
+        important_files=(),
+        architectural_notes=(),
+        existing_instructions=(),
+        human_answers=(),
+        analysis_uncertainties=(),
+        analysis_warnings=(),
+        snapshot_warnings=(),
+        analyzer_name="claude",
+    )
+    profile = dataclasses.replace(profile, project_rules=("Never modify files under migrations/.",))
+    registry = ProjectRegistry(registry_path=root.parent / "orch-home-unused-2" / "projects.json")
+    finalize_project_initialization(root, profile, registry=registry)
+    return root
+
+
+def _fake_plan(goal: str = "Replace the placeholder tests with real converter tests."):
+    data = {
+        "summary": "Replace placeholder tests with real converter tests.",
+        "steps": [
+            {
+                "step_id": "s1",
+                "title": "Inspect converter functions",
+                "description": "Read src/converter.py.",
+                "proposed_action_type": "read_file",
+                "target_paths": ["src/converter.py"],
+                "proposed_command": None,
+                "rationale": "",
+                "depends_on": [],
+            },
+            {
+                "step_id": "s2",
+                "title": "Replace placeholder tests",
+                "description": "Edit tests/test_converter.py.",
+                "proposed_action_type": "edit_file",
+                "target_paths": ["tests/test_converter.py"],
+                "proposed_command": None,
+                "rationale": "",
+                "depends_on": ["s1"],
+            },
+            {
+                "step_id": "s3",
+                "title": "Run pytest",
+                "description": "Run the test suite.",
+                "proposed_action_type": "run_tests",
+                "target_paths": [],
+                "proposed_command": "pytest",
+                "rationale": "",
+                "depends_on": ["s2"],
+            },
+        ],
+        "verification_strategy": "Run pytest and confirm all tests pass.",
+    }
+    return parse_project_plan(data, goal=goal)
+
+
+def _fake_routed_plan_success(goal: str = "Replace the placeholder tests with real converter tests.") -> RoutedPlanResult:
+    return RoutedPlanResult(
+        success=True,
+        provider_name="claude",
+        plan=_fake_plan(goal),
+        attempts=(_attempt("claude", ProviderStatus.SUCCESS),),
+        pending=None,
+        message="Task plan complete.",
+    )
+
+
+def _fake_routed_plan_failure(*, attempts, pending=None) -> RoutedPlanResult:
+    return RoutedPlanResult(
+        success=False,
+        provider_name=None,
+        plan=None,
+        attempts=tuple(attempts),
+        pending=pending,
+        message="All configured analyzers failed to produce a task plan.",
+    )
+
+
+def test_plan_requires_initialization_first(basic_project: Path, capsys):
+    exit_code = main(["plan", str(basic_project), "Replace the placeholder tests."])
+
+    assert exit_code != 0
+    captured = capsys.readouterr()
+    assert "has not been initialized" in captured.out.lower() or "not been initialized" in captured.err.lower()
+    assert "orch init" in captured.out
+    assert not (basic_project / ".orch").exists()
+
+
+def test_plan_does_not_automatically_run_init(basic_project: Path, capsys):
+    main(["plan", str(basic_project), "Replace the placeholder tests."])
+    assert not (basic_project / ".orch").exists()
+
+
+def test_plan_two_arg_form_path_then_goal(initialized_project: Path, capsys, monkeypatch):
+    received: dict[str, object] = {}
+
+    def _capture(session, **kwargs):
+        received["goal"] = session.goal
+        return _fake_routed_plan_success(session.goal)
+
+    monkeypatch.setattr(cli, "run_planning_with_fallback", _capture)
+
+    exit_code = main(["plan", str(initialized_project), "Replace the placeholder tests."])
+
+    assert exit_code == cli.EXIT_SUCCESS
+    assert received["goal"] == "Replace the placeholder tests."
+
+
+def test_plan_one_arg_form_uses_cwd(initialized_project: Path, capsys, monkeypatch):
+    monkeypatch.chdir(initialized_project)
+    monkeypatch.setattr(
+        cli, "run_planning_with_fallback", lambda session, **k: _fake_routed_plan_success(session.goal)
+    )
+
+    exit_code = main(["plan", "Replace the placeholder tests."])
+
+    assert exit_code == cli.EXIT_SUCCESS
+
+
+def test_plan_friendly_output_states_not_executed(initialized_project: Path, capsys, monkeypatch):
+    monkeypatch.setattr(
+        cli, "run_planning_with_fallback", lambda session, **k: _fake_routed_plan_success(session.goal)
+    )
+
+    exit_code = main(["plan", str(initialized_project), "Replace the placeholder tests."])
+
+    assert exit_code == cli.EXIT_SUCCESS
+    captured = capsys.readouterr()
+    assert "Orch Task Plan" in captured.out
+    assert "This plan has NOT been executed." in captured.out
+    assert "Traceback" not in captured.out
+
+
+def test_plan_saves_state_under_orch_state_plans(initialized_project: Path, capsys, monkeypatch):
+    monkeypatch.setattr(
+        cli, "run_planning_with_fallback", lambda session, **k: _fake_routed_plan_success(session.goal)
+    )
+
+    main(["plan", str(initialized_project), "Replace the placeholder tests."])
+
+    plans_dir = initialized_project / ".orch" / "state" / "plans"
+    assert plans_dir.is_dir()
+    saved = list(plans_dir.glob("*.json"))
+    assert len(saved) == 1
+
+
+def test_plan_does_not_modify_source_files(initialized_project: Path, capsys, monkeypatch):
+    monkeypatch.setattr(
+        cli, "run_planning_with_fallback", lambda session, **k: _fake_routed_plan_success(session.goal)
+    )
+    before = (initialized_project / "src" / "converter.py").read_bytes()
+    before_tests = (initialized_project / "tests" / "test_converter.py").read_bytes()
+
+    main(["plan", str(initialized_project), "Replace the placeholder tests."])
+
+    assert (initialized_project / "src" / "converter.py").read_bytes() == before
+    assert (initialized_project / "tests" / "test_converter.py").read_bytes() == before_tests
+
+
+def test_plan_temperature_converter_scenario_all_automatic(initialized_project: Path, capsys, monkeypatch):
+    monkeypatch.setattr(
+        cli, "run_planning_with_fallback", lambda session, **k: _fake_routed_plan_success(session.goal)
+    )
+
+    exit_code = main(["plan", str(initialized_project), "Replace the placeholder tests with real converter tests."])
+
+    assert exit_code == cli.EXIT_SUCCESS
+    captured = capsys.readouterr()
+    assert "Approval required:\n    (none)" in captured.out.replace("\r\n", "\n")
+
+
+def test_plan_provider_failure_reports_no_plan_created(initialized_project: Path, capsys, monkeypatch):
+    result = _fake_routed_plan_failure(
+        attempts=[_attempt("claude", ProviderStatus.FAILED, message="boom")]
+    )
+    monkeypatch.setattr(cli, "run_planning_with_fallback", lambda session, **k: result)
+
+    exit_code = main(["plan", str(initialized_project), "Replace the placeholder tests."])
+
+    assert exit_code != 0
+    captured = capsys.readouterr()
+    assert "No plan was created." in captured.out
+    assert "No files were modified." in captured.out
+    assert "Traceback" not in captured.out
+
+
+def test_plan_provider_failure_does_not_save_plan_state(initialized_project: Path, capsys, monkeypatch):
+    result = _fake_routed_plan_failure(
+        attempts=[_attempt("claude", ProviderStatus.FAILED, message="boom")]
+    )
+    monkeypatch.setattr(cli, "run_planning_with_fallback", lambda session, **k: result)
+
+    main(["plan", str(initialized_project), "Replace the placeholder tests."])
+
+    plans_dir = initialized_project / ".orch" / "state" / "plans"
+    assert not plans_dir.exists() or not list(plans_dir.glob("*.json"))
+
+
+def test_plan_never_executes_proposed_command(initialized_project: Path, capsys, monkeypatch):
+    import subprocess
+
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not execute"))
+    )
+    monkeypatch.setattr(
+        cli, "run_planning_with_fallback", lambda session, **k: _fake_routed_plan_success(session.goal)
+    )
+
+    exit_code = main(["plan", str(initialized_project), "Replace the placeholder tests."])
+
+    assert exit_code == cli.EXIT_SUCCESS
+    captured = capsys.readouterr()
+    assert "pytest" in captured.out
+
+
+# ---------------------------------------------------------------------------
+# AUDIT A: the CLI must surface project rules as an explicit caveat rather
+# than let an "Automatic" step look fully authorized.
+# ---------------------------------------------------------------------------
+
+
+def _fake_routed_migrations_plan() -> RoutedPlanResult:
+    data = {
+        "summary": "Edit a migration file.",
+        "steps": [
+            {
+                "step_id": "s1",
+                "title": "Edit migration",
+                "description": "Edit migrations/001.sql.",
+                "proposed_action_type": "edit_file",
+                "target_paths": ["migrations/001.sql"],
+                "proposed_command": None,
+                "rationale": "",
+                "depends_on": [],
+            }
+        ],
+    }
+    plan = parse_project_plan(data, goal="Edit the migration.")
+    return RoutedPlanResult(
+        success=True,
+        provider_name="claude",
+        plan=plan,
+        attempts=(_attempt("claude", ProviderStatus.SUCCESS),),
+        pending=None,
+        message="Task plan complete.",
+    )
+
+
+def test_plan_cli_shows_caveat_when_project_has_rules(
+    initialized_project_with_rules: Path, capsys, monkeypatch
+):
+    monkeypatch.setattr(cli, "run_planning_with_fallback", lambda session, **k: _fake_routed_migrations_plan())
+
+    exit_code = main(["plan", str(initialized_project_with_rules), "Edit the migration."])
+
+    assert exit_code == cli.EXIT_SUCCESS
+    captured = capsys.readouterr()
+    assert "NOT automatically checked" in captured.out
+    assert "Never modify files under migrations/." in captured.out
+    # The step is still (correctly) shown as Automatic -- the caveat warns
+    # about it rather than silently reclassifying it.
+    assert "Edit migration" in captured.out.split("Approval required:")[0]
+
+
+def test_plan_cli_shows_no_caveat_when_project_has_no_rules(
+    initialized_project: Path, capsys, monkeypatch
+):
+    monkeypatch.setattr(
+        cli, "run_planning_with_fallback", lambda session, **k: _fake_routed_plan_success(session.goal)
+    )
+
+    exit_code = main(["plan", str(initialized_project), "Replace the placeholder tests."])
+
+    assert exit_code == cli.EXIT_SUCCESS
+    captured = capsys.readouterr()
+    assert "NOT automatically checked" not in captured.out
+
+
+def test_plan_cli_persists_project_rules_alongside_the_plan(
+    initialized_project_with_rules: Path, capsys, monkeypatch
+):
+    monkeypatch.setattr(cli, "run_planning_with_fallback", lambda session, **k: _fake_routed_migrations_plan())
+
+    main(["plan", str(initialized_project_with_rules), "Edit the migration."])
+
+    plans_dir = initialized_project_with_rules / ".orch" / "state" / "plans"
+    saved = list(plans_dir.glob("*.json"))
+    assert len(saved) == 1
+    import json
+
+    data = json.loads(saved[0].read_text(encoding="utf-8"))
+    assert data["project_rules"] == ["Never modify files under migrations/."]
+
+
+# ---------------------------------------------------------------------------
+# Fingerprint coverage: the CLI must not silently claim full coverage when
+# the underlying scan was truncated.
+# ---------------------------------------------------------------------------
+
+
+def test_plan_cli_notes_incomplete_fingerprint_coverage(initialized_project: Path, capsys, monkeypatch):
+    from orch.plan_permissions import classify_plan_steps
+    from orch.project_planning import PlanningSession
+    from orch.snapshot_fingerprint import SnapshotFingerprint
+    from orch.state import build_persisted_plan
+
+    monkeypatch.setattr(
+        cli, "run_planning_with_fallback", lambda session, **k: _fake_routed_plan_success(session.goal)
+    )
+
+    def _fake_finalize_plan(session: PlanningSession, routed):
+        decisions = classify_plan_steps(routed.plan, session.loaded_project.root)
+        incomplete = SnapshotFingerprint(
+            tree_digest="deadbeef",
+            profile_digest="deadbeef",
+            coverage_complete=False,
+            limitations=("Project tree listing was truncated due to size limits.",),
+        )
+        persisted = build_persisted_plan(
+            project_name=session.loaded_project.profile.project_name,
+            project_root=str(session.loaded_project.root),
+            goal=session.goal,
+            provider_used=routed.provider_name or "",
+            plan=routed.plan,
+            permissions=decisions,
+            fingerprint=incomplete,
+        )
+        return decisions, persisted
+
+    monkeypatch.setattr(cli, "finalize_plan", _fake_finalize_plan)
+
+    exit_code = main(["plan", str(initialized_project), "Replace the placeholder tests."])
+
+    assert exit_code == cli.EXIT_SUCCESS
+    captured = capsys.readouterr()
+    assert "could not be fully scanned" in captured.out
+    assert "truncated" in captured.out
+
+
+def test_plan_cli_no_coverage_note_for_a_complete_fingerprint(initialized_project: Path, capsys, monkeypatch):
+    monkeypatch.setattr(
+        cli, "run_planning_with_fallback", lambda session, **k: _fake_routed_plan_success(session.goal)
+    )
+
+    exit_code = main(["plan", str(initialized_project), "Replace the placeholder tests."])
+
+    assert exit_code == cli.EXIT_SUCCESS
+    captured = capsys.readouterr()
+    assert "could not be fully scanned" not in captured.out

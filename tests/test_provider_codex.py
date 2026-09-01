@@ -7,10 +7,10 @@ from pathlib import Path
 import pytest
 
 from orch.project_analysis import ProjectAnalysis
-from orch.project_profile import HumanAnswer
+from orch.project_profile import HumanAnswer, build_project_profile
 from orch.project_snapshot import build_project_snapshot
 from orch.providers import create_analyzer
-from orch.providers.base import AnalysisRequest, ProviderStatus, ReconciliationRequest
+from orch.providers.base import AnalysisRequest, PlanRequest, ProviderStatus, ReconciliationRequest
 from orch.providers.codex import (
     BLOCKED_ENV_VARS_SUBSCRIPTION_ONLY,
     CodexAnalyzer,
@@ -1045,3 +1045,245 @@ def test_reconcile_prompt_sent_via_stdin_not_argv(basic_project: Path):
     assert "It is only meant to be imported and tested" in stdin_payload
     for arg in exec_call["command"]:
         assert "It is only meant to be imported and tested" not in str(arg)
+
+
+# ---------------------------------------------------------------------------
+# plan(): read-only task planning shares analyze()/reconcile()'s ENTIRE
+# transport, including the subscription/billing safety preflight. This is
+# the critical regression surface for this milestone: planning must never
+# be able to skip or weaken Codex's billing safeguards.
+# ---------------------------------------------------------------------------
+
+
+def _profile(project_root: Path, **overrides) -> object:
+    defaults: dict[str, object] = dict(
+        project_name="myproject",
+        project_root=str(project_root),
+        purpose="A test project.",
+        project_type="library",
+        languages=("Python",),
+        frameworks=(),
+        source_directories=("src",),
+        test_directories=("tests",),
+        entry_points=(),
+        test_commands=("pytest",),
+        build_commands=(),
+        run_commands=(),
+        important_files=(),
+        architectural_notes=(),
+        existing_instructions=(),
+        human_answers=(),
+        analysis_uncertainties=(),
+        analysis_warnings=(),
+        snapshot_warnings=(),
+        analyzer_name="claude",
+    )
+    defaults.update(overrides)
+    return build_project_profile(**defaults)
+
+
+def _valid_plan_payload(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "summary": "Replace placeholder tests with real converter tests.",
+        "steps": [
+            {
+                "step_id": "s1",
+                "title": "Inspect converter functions",
+                "description": "Read src/converter.py.",
+                "proposed_action_type": "read_file",
+                "target_paths": ["src/converter.py"],
+                "proposed_command": None,
+                "rationale": "",
+                "depends_on": [],
+            }
+        ],
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _plan_request(snapshot, project_root: Path, goal: str = "Replace the placeholder tests.") -> PlanRequest:
+    return PlanRequest(goal=goal, project=_profile(project_root), snapshot=snapshot)
+
+
+def test_plan_returns_unavailable_without_calling_runner_when_missing(basic_project: Path):
+    recorder = _CodexRunner(exec_result=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""))
+    analyzer, recorder = _make_analyzer(runner=recorder, which_result=None)
+    snapshot = build_project_snapshot(basic_project)
+    response = analyzer.plan(_plan_request(snapshot, basic_project))
+
+    assert response.status == ProviderStatus.UNAVAILABLE
+    assert recorder.calls == []
+
+
+def test_plan_stored_api_key_auth_mode_refused(basic_project: Path):
+    """Planning must go through the exact same subscription-safety preflight
+    as analyze()/reconcile() -- an API-key-mode Codex is refused for
+    planning too.
+    """
+    recorder = _CodexRunner(
+        doctor_result=_doctor_completed(auth_mode="apikey", stored_api_key="true"),
+        exec_result=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
+    )
+    analyzer, recorder = _make_analyzer(runner=recorder)
+    snapshot = build_project_snapshot(basic_project)
+    response = analyzer.plan(_plan_request(snapshot, basic_project))
+
+    assert response.status == ProviderStatus.AUTH_REQUIRED
+    assert len(recorder.calls) == 1  # exec never called
+
+
+def test_plan_billing_uncertain_when_chatgpt_auth_alone(basic_project: Path):
+    """The billing-source gate applies identically to planning: a fully
+    "safe" doctor report still cannot confirm the next request draws on
+    included allowance, so planning must be refused exactly like
+    analyze()/reconcile() are, in strict (allow_paid_fallback=False) mode.
+    """
+    recorder = _CodexRunner(doctor_result=_doctor_completed())
+    analyzer, recorder = _make_analyzer(runner=recorder, allow_paid_fallback=False)
+    snapshot = build_project_snapshot(basic_project)
+    response = analyzer.plan(_plan_request(snapshot, basic_project))
+
+    assert response.status == ProviderStatus.BILLING_UNCERTAIN
+    assert response.plan is None
+    assert "included" in response.message.lower()
+
+
+def test_plan_strict_mode_never_calls_exec_when_billing_uncertain(basic_project: Path):
+    recorder = _CodexRunner(doctor_result=_doctor_completed())
+    analyzer, recorder = _make_analyzer(runner=recorder, allow_paid_fallback=False)
+    snapshot = build_project_snapshot(basic_project)
+    analyzer.plan(_plan_request(snapshot, basic_project))
+
+    assert len(recorder.calls) == 1
+    assert recorder.calls[0]["command"][1] == "doctor"
+    with pytest.raises(StopIteration):
+        recorder.exec_call
+
+
+def test_plan_allow_paid_fallback_true_bypasses_billing_gate(basic_project: Path):
+    analyzer, recorder = _make_analyzer(
+        runner=_success_runner(_valid_plan_payload()), allow_paid_fallback=True
+    )
+    snapshot = build_project_snapshot(basic_project)
+    response = analyzer.plan(_plan_request(snapshot, basic_project))
+
+    assert response.status == ProviderStatus.SUCCESS
+    assert len(recorder.calls) == 2  # doctor + exec
+    assert response.plan is not None
+    assert response.plan.summary == "Replace placeholder tests with real converter tests."
+
+
+def test_plan_billing_uncertain_does_not_strip_parent_environment(basic_project: Path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-should-survive-in-parent")
+    import os
+
+    before = dict(os.environ)
+    recorder = _CodexRunner(doctor_result=_doctor_completed())
+    analyzer, recorder = _make_analyzer(runner=recorder, allow_paid_fallback=False)
+    snapshot = build_project_snapshot(basic_project)
+    response = analyzer.plan(_plan_request(snapshot, basic_project))
+
+    assert response.status == ProviderStatus.BILLING_UNCERTAIN
+    assert dict(os.environ) == before
+
+
+def test_plan_subscription_safety_check_skipped_when_not_subscription_only(basic_project: Path):
+    exec_result = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+    recorder = _CodexRunner(exec_result=exec_result, final_message=json.dumps(_valid_plan_payload()))
+    analyzer, recorder = _make_analyzer(runner=recorder, subscription_only=False)
+    snapshot = build_project_snapshot(basic_project)
+    response = analyzer.plan(_plan_request(snapshot, basic_project))
+
+    assert response.status == ProviderStatus.SUCCESS
+    assert len(recorder.calls) == 1
+    assert recorder.calls[0]["command"][1] == "exec"
+
+
+def test_plan_unknown_action_type_gives_invalid_response(basic_project: Path):
+    payload = _valid_plan_payload(
+        steps=[
+            {
+                "step_id": "s1",
+                "title": "Do something dangerous",
+                "description": "...",
+                "proposed_action_type": "launch_missiles",
+                "target_paths": [],
+                "proposed_command": None,
+                "rationale": "",
+                "depends_on": [],
+            }
+        ]
+    )
+    analyzer, recorder = _make_analyzer(runner=_success_runner(payload))
+    snapshot = build_project_snapshot(basic_project)
+    response = analyzer.plan(_plan_request(snapshot, basic_project))
+
+    assert response.status == ProviderStatus.INVALID_RESPONSE
+    assert response.plan is None
+
+
+def test_plan_ai_supplied_permission_field_gives_invalid_response(basic_project: Path):
+    """Orch alone decides permission classification (see
+    `orch.plan_permissions`) -- if the AI's structured response tries to
+    claim one itself (e.g. `"permission": "automatic"`), strict-schema
+    validation in `orch.plan_model.parse_project_plan` rejects it, which
+    must surface here as a retryable INVALID_RESPONSE, not a fabricated
+    plan.
+    """
+    payload = _valid_plan_payload()
+    payload["permission"] = "automatic"
+    analyzer, recorder = _make_analyzer(runner=_success_runner(payload))
+    snapshot = build_project_snapshot(basic_project)
+    response = analyzer.plan(_plan_request(snapshot, basic_project))
+
+    assert response.status == ProviderStatus.INVALID_RESPONSE
+    assert response.plan is None
+
+
+def test_plan_invalid_final_message_json_gives_invalid_response(basic_project: Path):
+    recorder = _CodexRunner(
+        exec_result=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
+        final_message="not valid json { {",
+    )
+    analyzer, recorder = _make_analyzer(runner=recorder)
+    snapshot = build_project_snapshot(basic_project)
+    response = analyzer.plan(_plan_request(snapshot, basic_project))
+    assert response.status == ProviderStatus.INVALID_RESPONSE
+
+
+def test_plan_prompt_sent_via_stdin_not_argv(basic_project: Path):
+    analyzer, recorder = _make_analyzer(runner=_success_runner(_valid_plan_payload()))
+    snapshot = build_project_snapshot(basic_project)
+    analyzer.plan(_plan_request(snapshot, basic_project, goal="A distinctive goal marker."))
+
+    exec_call = recorder.exec_call
+    stdin_payload = str(exec_call.get("input", ""))
+    assert "A distinctive goal marker." in stdin_payload
+    for arg in exec_call["command"]:
+        assert "A distinctive goal marker." not in str(arg)
+
+
+def test_plan_proposed_commands_are_never_executed(basic_project: Path):
+    payload = _valid_plan_payload(
+        steps=[
+            {
+                "step_id": "s1",
+                "title": "Run tests",
+                "description": "...",
+                "proposed_action_type": "run_tests",
+                "target_paths": [],
+                "proposed_command": "rm -rf /this-should-never-run",
+                "rationale": "",
+                "depends_on": [],
+            }
+        ]
+    )
+    analyzer, recorder = _make_analyzer(runner=_success_runner(payload))
+    snapshot = build_project_snapshot(basic_project)
+    response = analyzer.plan(_plan_request(snapshot, basic_project))
+
+    assert response.status == ProviderStatus.SUCCESS
+    for call in recorder.calls:
+        command_str = " ".join(str(c) for c in call["command"])
+        assert "rm -rf" not in command_str

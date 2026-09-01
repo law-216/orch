@@ -38,10 +38,13 @@ from datetime import datetime, timezone
 from collections.abc import Callable
 
 from orch.pending_analysis import PendingAnalysis
+from orch.plan_model import ProjectPlan
 from orch.project_analysis import ProjectAnalysis
 from orch.providers.base import (
     AnalysisRequest,
     AnalysisResponse,
+    PlanRequest,
+    PlanResponse,
     ProjectAnalyzer,
     ProviderStatus,
     ReconciliationRequest,
@@ -95,6 +98,50 @@ class RoutedAnalysisResult:
         return self.attempts[-1].status if self.attempts else ProviderStatus.FAILED
 
 
+@dataclass(frozen=True)
+class RoutedPlanResult:
+    """The outcome of running a `PlanRequest` through an `AnalyzerRouter`.
+
+    Mirrors `RoutedAnalysisResult` exactly, but for `ProjectPlan`. A
+    provider failure here must never be treated as a successful plan --
+    callers (see `orch.project_planning`) check `success` before doing
+    anything with `plan`.
+    """
+
+    success: bool
+    provider_name: str | None
+    plan: ProjectPlan | None
+    attempts: tuple[ProviderAttempt, ...]
+    pending: PendingAnalysis | None
+    message: str = ""
+
+    @property
+    def status(self) -> ProviderStatus:
+        if self.success:
+            return ProviderStatus.SUCCESS
+        return self.attempts[-1].status if self.attempts else ProviderStatus.FAILED
+
+
+@dataclass(frozen=True)
+class _ChainOutcome:
+    """Internal, response-type-agnostic result of walking the analyzer chain once.
+
+    `run`/`run_reconciliation`/`run_planning` each convert this into their
+    own typed, public result (`RoutedAnalysisResult`/`RoutedPlanResult`) by
+    pulling the one field that differs (`.analysis` vs `.plan`) off
+    `response`. This is what lets all three request kinds share one
+    retry/fallback implementation (`_run_chain`) instead of three
+    near-identical copies of it.
+    """
+
+    success: bool
+    provider_name: str | None
+    response: AnalysisResponse | PlanResponse | None
+    attempts: tuple[ProviderAttempt, ...]
+    pending: PendingAnalysis | None
+    message: str
+
+
 class AnalyzerRouter:
     """Runs an `AnalysisRequest` through an ordered chain of `ProjectAnalyzer`s."""
 
@@ -113,11 +160,20 @@ class AnalyzerRouter:
 
     def run(self, request: AnalysisRequest) -> RoutedAnalysisResult:
         """Run a first-pass `AnalysisRequest` through the configured chain."""
-        return self._run_chain(
+        outcome = self._run_chain(
             project_root=request.snapshot.project_root,
             project_name=request.snapshot.project_name,
+            work_type="project_analysis",
             attempt=lambda analyzer: analyzer.analyze(request),
             failure_message="All configured analyzers failed to produce a project analysis.",
+        )
+        return RoutedAnalysisResult(
+            success=outcome.success,
+            provider_name=outcome.provider_name,
+            analysis=outcome.response.analysis if outcome.response is not None else None,
+            attempts=outcome.attempts,
+            pending=outcome.pending,
+            message=outcome.message,
         )
 
     def run_reconciliation(self, request: ReconciliationRequest) -> RoutedAnalysisResult:
@@ -131,11 +187,45 @@ class AnalyzerRouter:
         `success=False` -- a failed reconciliation must block finalization,
         not silently reuse the stale, unreconciled analysis.
         """
-        return self._run_chain(
+        outcome = self._run_chain(
             project_root=request.snapshot.project_root,
             project_name=request.snapshot.project_name,
+            work_type="project_analysis_reconciliation",
             attempt=lambda analyzer: analyzer.reconcile(request),
             failure_message="All configured analyzers failed to reconcile human answers.",
+        )
+        return RoutedAnalysisResult(
+            success=outcome.success,
+            provider_name=outcome.provider_name,
+            analysis=outcome.response.analysis if outcome.response is not None else None,
+            attempts=outcome.attempts,
+            pending=outcome.pending,
+            message=outcome.message,
+        )
+
+    def run_planning(self, request: PlanRequest) -> RoutedPlanResult:
+        """Run a `PlanRequest` through the same chain/retry/fallback logic.
+
+        Generic reuse of `run`'s selection/failover policy for read-only
+        task planning -- only `analyzer.plan` is called instead of
+        `analyzer.analyze`/`analyzer.reconcile`. A failed/exhausted chain
+        never fabricates a plan: callers (see `orch.project_planning`)
+        must check `RoutedPlanResult.success` before using `.plan`.
+        """
+        outcome = self._run_chain(
+            project_root=request.snapshot.project_root,
+            project_name=request.snapshot.project_name,
+            work_type="task_planning",
+            attempt=lambda analyzer: analyzer.plan(request),
+            failure_message="All configured analyzers failed to produce a task plan.",
+        )
+        return RoutedPlanResult(
+            success=outcome.success,
+            provider_name=outcome.provider_name,
+            plan=outcome.response.plan if outcome.response is not None else None,
+            attempts=outcome.attempts,
+            pending=outcome.pending,
+            message=outcome.message,
         )
 
     def _run_chain(
@@ -143,19 +233,20 @@ class AnalyzerRouter:
         *,
         project_root: str,
         project_name: str,
-        attempt: Callable[[ProjectAnalyzer], AnalysisResponse],
+        work_type: str,
+        attempt: Callable[[ProjectAnalyzer], AnalysisResponse | PlanResponse],
         failure_message: str,
-    ) -> RoutedAnalysisResult:
+    ) -> _ChainOutcome:
         attempts: list[ProviderAttempt] = []
 
         for analyzer in self._analyzers:
             response = attempt(analyzer)
             attempts.append(self._record(analyzer.name, 1, response))
             if response.is_success:
-                return RoutedAnalysisResult(
+                return _ChainOutcome(
                     success=True,
                     provider_name=analyzer.name,
-                    analysis=response.analysis,
+                    response=response,
                     attempts=tuple(attempts),
                     pending=None,
                     message=response.message,
@@ -170,10 +261,10 @@ class AnalyzerRouter:
                 response = attempt(analyzer)
                 attempts.append(self._record(analyzer.name, 1 + retries_used, response))
                 if response.is_success:
-                    return RoutedAnalysisResult(
+                    return _ChainOutcome(
                         success=True,
                         provider_name=analyzer.name,
-                        analysis=response.analysis,
+                        response=response,
                         attempts=tuple(attempts),
                         pending=None,
                         message=response.message,
@@ -185,12 +276,13 @@ class AnalyzerRouter:
             project_root=project_root,
             project_name=project_name,
             attempts=attempts,
+            work_type=work_type,
             on_usage_limit_policy=self._on_usage_limit_policy,
         )
-        return RoutedAnalysisResult(
+        return _ChainOutcome(
             success=False,
             provider_name=None,
-            analysis=None,
+            response=None,
             attempts=tuple(attempts),
             pending=pending,
             message=failure_message,

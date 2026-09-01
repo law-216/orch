@@ -65,3 +65,38 @@ class ProjectProfileWriteError(OrchError):
     When this is raised, no `.orch/` directory was left behind and the
     project was not registered.
     """
+
+
+class ProjectNotInitializedError(OrchError):
+    """The target project has no `.orch/project.yaml` to load.
+
+    Raised by `orch.project_loader.load_initialized_project`. Callers must
+    tell the user to run `orch init` themselves -- Orch never runs `orch
+    init` automatically on a command's behalf.
+    """
+
+
+class ProjectProfileCorruptionError(OrchError):
+    """`.orch/project.yaml` exists but is not valid, readable Orch data.
+
+    Covers unreadable files, invalid YAML, a non-mapping document, and a
+    mapping missing/mistyping a required `ProjectProfile` field. Never
+    guessed around -- see `orch.project_loader` and
+    `orch.project_profile.parse_project_profile`.
+    """
+
+
+class UnsupportedProfileSchemaVersionError(OrchError):
+    """`.orch/project.yaml`'s `schema_version` is not one this Orch version supports."""
+
+
+class InvalidPlanResponseError(ProviderError):
+    """A provider's structured task-plan response was missing or malformed fields.
+
+    Also raised when a `PlanStep.proposed_action_type` is not a known
+    `orch.permissions.ActionType` value, or when `depends_on` references a
+    `step_id` that does not exist in the same plan -- an unknown action
+    type must never be silently treated as safe, and a plan with a broken
+    dependency reference is not well-formed. Mirrors
+    `InvalidAnalysisResponseError`'s role for `ProjectAnalysis`.
+    """

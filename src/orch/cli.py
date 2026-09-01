@@ -38,6 +38,21 @@ is eligible for a future resume system, and exits 1. There is no automatic
 background resume yet; only the pending record is saved. `orch init` never
 executes any command an analysis proposes, and never claims autonomous
 project execution exists yet -- that is future work.
+
+`orch plan "GOAL"` (or `orch plan PATH "GOAL"`) creates a READ-ONLY task
+plan for an already-initialized project (see `orch.project_planning`,
+`orch.plan_model`, `orch.plan_permissions`). It loads `.orch/project.yaml`
+(never runs `orch init` automatically -- see `orch.project_loader`),
+builds a FRESH project snapshot, sends it through the same provider
+chain/fallback/billing-safety policy as `orch init`, and -- only on
+success -- deterministically classifies every proposed step's permission
+outcome (automatic/human-approval-required/denied) using Orch's
+unmodified `PermissionEngine`, never anything an AI claimed. The only
+write is a plan-state JSON file under the target project's already
+gitignored `.orch/state/plans/`. `orch plan` never edits, creates, or
+deletes a project file, never runs a proposed command, and never pushes,
+deploys, or performs a financial action -- there is no execution engine
+yet (`orch start` is future work).
 """
 
 from __future__ import annotations
@@ -47,9 +62,10 @@ import sys
 from pathlib import Path
 
 from orch import __version__
-from orch.errors import OrchError
+from orch.errors import OrchError, ProjectNotInitializedError
 from orch.interactive_init import InteractiveInitOutcome, InteractiveInitResult, run_interactive_initialization
 from orch.pending_analysis import save_pending_analysis
+from orch.plan_permissions import render_plan_preview
 from orch.project_analysis import ProjectAnalysis
 from orch.project_finalize import FinalizationResult
 from orch.project_init import (
@@ -58,10 +74,12 @@ from orch.project_init import (
     prepare_project_initialization,
     run_project_analysis_with_fallback,
 )
+from orch.project_planning import PlanningSession, finalize_plan, prepare_planning_session, run_planning_with_fallback
 from orch.project_registry import ProjectRegistry
 from orch.providers.base import ProviderStatus
-from orch.providers.router import ProviderAttempt, RoutedAnalysisResult
+from orch.providers.router import ProviderAttempt, RoutedAnalysisResult, RoutedPlanResult
 from orch.self_repository import is_orch_source_repository
+from orch.state import PlanStateWriteError, save_plan
 
 EXIT_SUCCESS = 0
 EXIT_GENERAL_ERROR = 1
@@ -296,6 +314,96 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return EXIT_SUCCESS
 
 
+def _render_plan_routing_failure(routed: RoutedPlanResult) -> str:
+    """Mirrors `_render_routed_result`'s failure branch, for task planning."""
+    lines = _render_attempt_trail(routed.attempts)
+    lines.append("")
+
+    billing_uncertain = [a for a in routed.attempts if a.status == ProviderStatus.BILLING_UNCERTAIN]
+    if billing_uncertain:
+        provider_label = billing_uncertain[-1].provider_name.capitalize()
+        lines.append(
+            f"{provider_label} is available, but Orch cannot verify that the next "
+            f"{provider_label} request would use included subscription allowance rather than "
+            "paid credits."
+        )
+        lines.append("")
+        lines.append("No paid usage was started.")
+    else:
+        lines.append("Task planning could not complete.")
+        lines.append("The work is eligible to be resumed when an analyzer becomes available.")
+        lines.append("(No automatic background resume is running yet.)")
+
+    return "\n".join(lines)
+
+
+def _cmd_plan(args: argparse.Namespace) -> int:
+    if args.goal is None:
+        target = Path.cwd()
+        goal = args.goal_or_path
+    else:
+        target = Path(args.goal_or_path)
+        goal = args.goal
+
+    try:
+        session: PlanningSession = prepare_planning_session(target, goal)
+    except ProjectNotInitializedError as exc:
+        print(f"Orch could not create a plan: {exc}", file=sys.stderr)
+        print()
+        print("This project has not been initialized with Orch yet.")
+        print("Run 'orch init' in this directory first, then try 'orch plan' again.")
+        return EXIT_GENERAL_ERROR
+    except OrchError as exc:
+        print(f"Orch could not load this project's Orch profile: {exc}", file=sys.stderr)
+        return EXIT_GENERAL_ERROR
+
+    print(f"Project: {session.loaded_project.profile.project_name}")
+    print(f"Goal: {goal}")
+    print()
+    print("Building a fresh project snapshot...")
+    print("Planning task...")
+    print()
+
+    routed = run_planning_with_fallback(session)
+
+    if not routed.success or routed.plan is None:
+        print(_render_plan_routing_failure(routed))
+        if routed.pending is not None:
+            try:
+                save_pending_analysis(routed.pending)
+            except OrchError as exc:
+                print(f"  (Could not save pending-planning state: {exc})", file=sys.stderr)
+        print()
+        print("No plan was created.")
+        print("No files were modified.")
+        return EXIT_GENERAL_ERROR
+
+    decisions, persisted = finalize_plan(session, routed)
+
+    try:
+        plan_path = save_plan(session.loaded_project.orch_dir, persisted)
+    except PlanStateWriteError as exc:
+        print(f"  (Could not save plan state: {exc})", file=sys.stderr)
+    else:
+        print(f"Plan saved: {plan_path}")
+
+    if not persisted.fingerprint.coverage_complete:
+        print(
+            "  (Note: this project could not be fully scanned for future staleness detection -- "
+            f"{'; '.join(persisted.fingerprint.limitations)})"
+        )
+
+    print()
+    print(
+        render_plan_preview(
+            routed.plan,
+            decisions,
+            unverified_project_rules=session.loaded_project.profile.project_rules,
+        )
+    )
+    return EXIT_SUCCESS
+
+
 def _cmd_projects(args: argparse.Namespace) -> int:
     registry = ProjectRegistry()
     try:
@@ -340,6 +448,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     projects_parser = subparsers.add_parser("projects", help="List Orch-registered projects.")
     projects_parser.set_defaults(func=_cmd_projects)
+
+    plan_parser = subparsers.add_parser(
+        "plan",
+        help="Create a read-only task plan for an already-initialized project.",
+    )
+    plan_parser.add_argument(
+        "goal_or_path",
+        help="The task goal (quoted), or a project path when a second GOAL argument is also given.",
+    )
+    plan_parser.add_argument(
+        "goal",
+        nargs="?",
+        default=None,
+        help="The task goal (quoted), when the first argument was a project path instead.",
+    )
+    plan_parser.set_defaults(func=_cmd_plan)
 
     return parser
 
