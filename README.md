@@ -331,6 +331,37 @@ was planned, before ever acting on a saved plan (`orch start` itself is
 not implemented yet). If every configured provider fails, no plan is
 saved, and Orch says so plainly.
 
+### Execution foundation (internal, not user-facing yet)
+
+Beneath `orch plan`, Orch now also has the read-only contracts, state
+model, and eligibility checks a future `orch start` will build on --
+still with no executor and no command in this milestone: strict
+`.orch/state/plans/` loading and discovery (`src/orch/plan_loader.py`);
+`ExecutionPreflight` (`src/orch/execution_preflight.py`), which compares a
+saved plan's fingerprint against a fresh one, reclassifies its
+permissions against Orch's *current* policy (a more-restrictive result
+always wins over what was recorded at planning time), fails closed if the
+project has any human-defined `project_rules` in effect, and fails closed
+if any step carries a `proposed_command`: the current `ProjectPlan` schema
+(v1) treats that field as planning-only free text with no execution-safe
+contract, so a plan is never reported eligible while such a step exists --
+see "CommandSpec" below; a `RunRecord`
+/ `RunStepState` state machine with centralized valid-transition tables
+(`src/orch/run_model.py`), only ever built from an eligible preflight
+(`src/orch/run_creation.py`) and persisted under `.orch/state/runs/`
+(`src/orch/run_state.py`, `src/orch/run_loader.py`); a structured
+`ApprovalRequest` model for a future human-in-the-loop GUI
+(`src/orch/approval_model.py`); and a shell-free `CommandSpec`
+(`src/orch/command_spec.py`) -- a structured argv contract nothing derives
+a v1 `proposed_command` string into (not even an unambiguous one like
+`"pytest"`), reserved for a future ProjectPlan v2 whose provider emits it
+directly -- plus a `ChangeSet`/`FileChange` contract and
+deterministic validator (`src/orch/change_set.py`,
+`src/orch/change_set_validator.py`) for a future constrained
+change-generation and command-execution capability. None of this is wired
+up to the CLI, and no command, test, build, or file write happens because
+of any of it -- see "Not yet implemented" below.
+
 ## Not yet implemented
 
 `orch init` completes project onboarding and `orch plan` (see above)

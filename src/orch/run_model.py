@@ -1,0 +1,452 @@
+"""Provider-independent run state machine: `RunRecord`, `RunStepState`, and
+their valid status transitions.
+
+This is pure state modeling -- creating a `RunRecord` here never causes
+anything to execute (see `orch.run_creation.create_run_from_plan`, the only
+place one is built, and `orch.run_state`/`orch.run_loader` for
+persistence). No executor exists yet; a future one is expected to be the
+only code that ever calls `transition_run`/`transition_step` to advance a
+saved run.
+
+STATE TRANSITIONS are centralized here rather than left to callers so a
+future GUI's buttons can rely on `can_transition_run`/`can_transition_step`
+without re-deriving the rules, and so nonsensical transitions (`succeeded
+-> running`, `cancelled -> succeeded`) are structurally impossible rather
+than merely discouraged by convention.
+
+FUTURE ROLLBACK FOUNDATION: `FileChangeRecord`/`RollbackStatus` reserve the
+shape a future executor will need to track what changed and how to undo
+it, WITHOUT this milestone creating any actual backup or computing any
+real pre-change hash -- every `RunStepState` this milestone ever builds
+(see `orch.run_creation`) has an empty `file_changes` tuple, since nothing
+here ever changes a file.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from dataclasses import dataclass
+from enum import Enum
+
+from orch.approval_model import ApprovalRequest, ApprovalStatus
+from orch.command_spec import CommandSpec
+from orch.errors import InvalidCommandSpecError, InvalidRunTransitionError, RunStateCorruptionError
+from orch.snapshot_fingerprint import SnapshotFingerprint
+
+RUN_STATE_SCHEMA_VERSION = 1
+
+
+class RunStatus(str, Enum):
+    """The lifecycle of one `RunRecord`."""
+
+    READY = "ready"
+    RUNNING = "running"
+    WAITING_FOR_APPROVAL = "waiting_for_approval"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class StepStatus(str, Enum):
+    """The lifecycle of one `RunStepState`."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    WAITING_FOR_APPROVAL = "waiting_for_approval"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+    CANCELLED = "cancelled"
+
+
+# Every status is a terminal, non-branching dead end unless explicitly
+# listed here. `SUCCEEDED`/`FAILED`/`CANCELLED` map to an empty set for
+# both runs and steps -- once reached, nothing (including re-cancelling or
+# "succeeding" a cancelled run) may change it again.
+_RUN_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
+    RunStatus.READY: frozenset({RunStatus.RUNNING, RunStatus.CANCELLED}),
+    RunStatus.RUNNING: frozenset(
+        {RunStatus.WAITING_FOR_APPROVAL, RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELLED}
+    ),
+    RunStatus.WAITING_FOR_APPROVAL: frozenset({RunStatus.RUNNING, RunStatus.CANCELLED, RunStatus.FAILED}),
+    RunStatus.SUCCEEDED: frozenset(),
+    RunStatus.FAILED: frozenset(),
+    RunStatus.CANCELLED: frozenset(),
+}
+
+_STEP_TRANSITIONS: dict[StepStatus, frozenset[StepStatus]] = {
+    StepStatus.PENDING: frozenset({StepStatus.RUNNING, StepStatus.SKIPPED, StepStatus.CANCELLED}),
+    StepStatus.RUNNING: frozenset(
+        {StepStatus.WAITING_FOR_APPROVAL, StepStatus.SUCCEEDED, StepStatus.FAILED, StepStatus.CANCELLED}
+    ),
+    StepStatus.WAITING_FOR_APPROVAL: frozenset({StepStatus.RUNNING, StepStatus.SKIPPED, StepStatus.CANCELLED}),
+    StepStatus.SUCCEEDED: frozenset(),
+    StepStatus.FAILED: frozenset(),
+    StepStatus.SKIPPED: frozenset(),
+    StepStatus.CANCELLED: frozenset(),
+}
+
+
+def can_transition_run(current: RunStatus, target: RunStatus) -> bool:
+    return target in _RUN_TRANSITIONS.get(current, frozenset())
+
+
+def transition_run(current: RunStatus, target: RunStatus) -> RunStatus:
+    """Return `target` if the transition is valid, else raise `InvalidRunTransitionError`."""
+    if not can_transition_run(current, target):
+        raise InvalidRunTransitionError(f"Run cannot transition from '{current.value}' to '{target.value}'.")
+    return target
+
+
+def can_transition_step(current: StepStatus, target: StepStatus) -> bool:
+    return target in _STEP_TRANSITIONS.get(current, frozenset())
+
+
+def transition_step(current: StepStatus, target: StepStatus) -> StepStatus:
+    """Return `target` if the transition is valid, else raise `InvalidRunTransitionError`."""
+    if not can_transition_step(current, target):
+        raise InvalidRunTransitionError(f"Step cannot transition from '{current.value}' to '{target.value}'.")
+    return target
+
+
+def decide_approval(request: ApprovalRequest, *, approved: bool, decided_at: str) -> ApprovalRequest:
+    """Return a new `ApprovalRequest` with `status` decided.
+
+    Raises `InvalidRunTransitionError` if `request` is not `PENDING` --
+    an approval may only ever be decided once. Nothing here executes
+    anything; deciding an approval is still just state.
+    """
+    if request.status != ApprovalStatus.PENDING:
+        raise InvalidRunTransitionError(
+            f"Approval '{request.approval_id}' is already '{request.status.value}' and cannot be decided again."
+        )
+    new_status = ApprovalStatus.APPROVED if approved else ApprovalStatus.REJECTED
+    return dataclasses.replace(request, status=new_status, decided_at=decided_at)
+
+
+class RollbackStatus(str, Enum):
+    """Whether a file change (once a future executor makes one) has been rolled back."""
+
+    NOT_APPLICABLE = "not_applicable"
+    PENDING = "pending"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+_FILE_CHANGE_RECORD_KEYS: frozenset[str] = frozenset(
+    {"relative_path", "operation", "pre_change_hash", "backup_location", "rollback_status"}
+)
+
+
+@dataclass(frozen=True)
+class FileChangeRecord:
+    """A record of one file a future executor changed, for future rollback.
+
+    Nothing in this milestone populates `pre_change_hash`/`backup_location`
+    with real data, or performs any rollback -- see module docstring.
+    """
+
+    relative_path: str
+    operation: str
+    pre_change_hash: str | None = None
+    backup_location: str | None = None
+    rollback_status: RollbackStatus = RollbackStatus.NOT_APPLICABLE
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "relative_path": self.relative_path,
+            "operation": self.operation,
+            "pre_change_hash": self.pre_change_hash,
+            "backup_location": self.backup_location,
+            "rollback_status": self.rollback_status.value,
+        }
+
+    @staticmethod
+    def from_dict(data: object) -> "FileChangeRecord":
+        if not isinstance(data, dict):
+            raise RunStateCorruptionError(f"Malformed file change record: {data!r}")
+        unexpected = sorted(set(data.keys()) - _FILE_CHANGE_RECORD_KEYS)
+        if unexpected:
+            raise RunStateCorruptionError(f"Unexpected field(s) in file change record: {', '.join(unexpected)}.")
+        relative_path = data.get("relative_path")
+        if not isinstance(relative_path, str) or not relative_path:
+            raise RunStateCorruptionError("File change record is missing a non-empty 'relative_path'.")
+        operation = data.get("operation")
+        if not isinstance(operation, str) or not operation:
+            raise RunStateCorruptionError("File change record is missing a non-empty 'operation'.")
+        pre_change_hash = data.get("pre_change_hash")
+        if pre_change_hash is not None and not isinstance(pre_change_hash, str):
+            raise RunStateCorruptionError("File change record field 'pre_change_hash' must be a string or null.")
+        backup_location = data.get("backup_location")
+        if backup_location is not None and not isinstance(backup_location, str):
+            raise RunStateCorruptionError("File change record field 'backup_location' must be a string or null.")
+        raw_rollback_status = data.get("rollback_status", RollbackStatus.NOT_APPLICABLE.value)
+        if raw_rollback_status not in {s.value for s in RollbackStatus}:
+            raise RunStateCorruptionError(f"File change record has an unrecognized rollback_status {raw_rollback_status!r}.")
+        return FileChangeRecord(
+            relative_path=relative_path,
+            operation=operation,
+            pre_change_hash=pre_change_hash,
+            backup_location=backup_location,
+            rollback_status=RollbackStatus(raw_rollback_status),
+        )
+
+
+_RUN_STEP_STATE_KEYS: frozenset[str] = frozenset(
+    {
+        "step_id",
+        "status",
+        "started_at",
+        "completed_at",
+        "error_message",
+        "approval_id",
+        "command_spec",
+        "command_requires_replan",
+        "file_changes",
+    }
+)
+
+
+@dataclass(frozen=True)
+class RunStepState:
+    """One `PlanStep`'s execution state within a `RunRecord`.
+
+    References its `PlanStep` only by `step_id` -- the plan content itself
+    always stays on the `PersistedPlan` a `RunRecord.plan_id` points back
+    to, never duplicated here. `command_spec` is always `None` for any
+    `RunStepState` built by `orch.run_creation.create_run_from_plan` in
+    this milestone -- nothing converts a v1 `PlanStep.proposed_command`
+    into a `CommandSpec` (see `orch.command_spec`'s "SCHEMA-VERSION
+    DECISION"). `command_requires_replan` mirrors whether the step has a
+    `proposed_command` at all; the actual safety gate is
+    `orch.execution_preflight.ExecutionPreflight`, which already refuses
+    eligibility for a plan with any command-bearing step, so a `RunRecord`
+    that exists at all has `command_requires_replan=False` on every step.
+    """
+
+    step_id: str
+    status: StepStatus = StepStatus.PENDING
+    started_at: str | None = None
+    completed_at: str | None = None
+    error_message: str = ""
+    approval_id: str | None = None
+    command_spec: CommandSpec | None = None
+    command_requires_replan: bool = False
+    file_changes: tuple[FileChangeRecord, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "step_id": self.step_id,
+            "status": self.status.value,
+            "started_at": self.started_at,
+            "completed_at": self.completed_at,
+            "error_message": self.error_message,
+            "approval_id": self.approval_id,
+            "command_spec": self.command_spec.to_dict() if self.command_spec is not None else None,
+            "command_requires_replan": self.command_requires_replan,
+            "file_changes": [f.to_dict() for f in self.file_changes],
+        }
+
+    @staticmethod
+    def from_dict(data: object) -> "RunStepState":
+        if not isinstance(data, dict):
+            raise RunStateCorruptionError(f"Malformed run step state: {data!r}")
+        unexpected = sorted(set(data.keys()) - _RUN_STEP_STATE_KEYS)
+        if unexpected:
+            raise RunStateCorruptionError(f"Unexpected field(s) in run step state: {', '.join(unexpected)}.")
+
+        step_id = data.get("step_id")
+        if not isinstance(step_id, str) or not step_id:
+            raise RunStateCorruptionError("Run step state is missing a non-empty 'step_id'.")
+        raw_status = data.get("status")
+        if not isinstance(raw_status, str) or raw_status not in {s.value for s in StepStatus}:
+            raise RunStateCorruptionError(f"Run step state '{step_id}' has an unrecognized status {raw_status!r}.")
+
+        def _optional_string(key: str) -> str | None:
+            value = data.get(key)
+            if value is not None and not isinstance(value, str):
+                raise RunStateCorruptionError(f"Run step state '{step_id}' field '{key}' must be a string or null.")
+            return value
+
+        error_message = data.get("error_message", "")
+        if not isinstance(error_message, str):
+            raise RunStateCorruptionError(f"Run step state '{step_id}' field 'error_message' must be a string.")
+
+        raw_command_spec = data.get("command_spec")
+        command_spec: CommandSpec | None = None
+        if raw_command_spec is not None:
+            try:
+                command_spec = CommandSpec.from_dict(raw_command_spec)
+            except InvalidCommandSpecError as exc:
+                raise RunStateCorruptionError(f"Run step state '{step_id}' has a malformed command_spec: {exc}") from exc
+
+        command_requires_replan = data.get("command_requires_replan", False)
+        if not isinstance(command_requires_replan, bool):
+            raise RunStateCorruptionError(
+                f"Run step state '{step_id}' field 'command_requires_replan' must be a boolean."
+            )
+
+        raw_file_changes = data.get("file_changes", [])
+        if not isinstance(raw_file_changes, list):
+            raise RunStateCorruptionError(f"Run step state '{step_id}' field 'file_changes' must be a list.")
+        file_changes = tuple(FileChangeRecord.from_dict(item) for item in raw_file_changes)
+
+        return RunStepState(
+            step_id=step_id,
+            status=StepStatus(raw_status),
+            started_at=_optional_string("started_at"),
+            completed_at=_optional_string("completed_at"),
+            error_message=error_message,
+            approval_id=_optional_string("approval_id"),
+            command_spec=command_spec,
+            command_requires_replan=command_requires_replan,
+            file_changes=file_changes,
+        )
+
+
+_RUN_RECORD_KEYS: frozenset[str] = frozenset(
+    {
+        "run_id",
+        "schema_version",
+        "plan_id",
+        "project_name",
+        "project_root",
+        "goal",
+        "created_at",
+        "started_at",
+        "completed_at",
+        "status",
+        "steps",
+        "current_step_id",
+        "fingerprint_at_start",
+        "approval_requests",
+        "error_message",
+    }
+)
+
+
+@dataclass(frozen=True)
+class RunRecord:
+    """A durable record of one attempt (past, present, or not-yet-started) to
+    execute a `PersistedPlan`.
+
+    `project_root` is this run's own machine-local reference, exactly like
+    `orch.state.PersistedPlan.project_root` -- see that class's docstring.
+    `fingerprint_at_start` is the CURRENT project fingerprint computed at
+    the moment `orch.run_creation.create_run_from_plan` decided this run
+    was eligible (see `orch.execution_preflight.ExecutionPreflight`), not
+    the plan's original planning-time fingerprint -- it is what a future
+    executor re-checks against as execution proceeds, to detect the
+    project changing mid-run.
+    """
+
+    run_id: str
+    schema_version: int
+    plan_id: str
+    project_name: str
+    project_root: str
+    goal: str
+    created_at: str
+    started_at: str | None
+    completed_at: str | None
+    status: RunStatus
+    steps: tuple[RunStepState, ...]
+    current_step_id: str | None
+    fingerprint_at_start: SnapshotFingerprint
+    approval_requests: tuple[ApprovalRequest, ...] = ()
+    error_message: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "run_id": self.run_id,
+            "schema_version": self.schema_version,
+            "plan_id": self.plan_id,
+            "project_name": self.project_name,
+            "project_root": self.project_root,
+            "goal": self.goal,
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "completed_at": self.completed_at,
+            "status": self.status.value,
+            "steps": [s.to_dict() for s in self.steps],
+            "current_step_id": self.current_step_id,
+            "fingerprint_at_start": self.fingerprint_at_start.to_dict(),
+            "approval_requests": [a.to_dict() for a in self.approval_requests],
+            "error_message": self.error_message,
+        }
+
+    @staticmethod
+    def from_dict(data: object) -> "RunRecord":
+        """Strictly parse a saved `RunRecord`. See `orch.run_loader`.
+
+        Raises `RunStateCorruptionError` for anything missing, mistyped,
+        of an unsupported `schema_version`, or outside the closed schema.
+        Never guessed around -- a corrupt run must never be resumed or
+        displayed as if it were valid.
+        """
+        if not isinstance(data, dict):
+            raise RunStateCorruptionError(f"Run record must be a JSON object, got {type(data).__name__}.")
+        unexpected = sorted(set(data.keys()) - _RUN_RECORD_KEYS)
+        if unexpected:
+            raise RunStateCorruptionError(f"Unexpected field(s) in run record: {', '.join(unexpected)}.")
+
+        schema_version = data.get("schema_version")
+        if schema_version != RUN_STATE_SCHEMA_VERSION:
+            raise RunStateCorruptionError(
+                f"Run record has schema_version {schema_version!r}, but this version of Orch only "
+                f"understands run-state schema_version {RUN_STATE_SCHEMA_VERSION}."
+            )
+
+        def _required_string(key: str) -> str:
+            value = data.get(key)
+            if not isinstance(value, str) or not value:
+                raise RunStateCorruptionError(f"Run record is missing a non-empty '{key}'.")
+            return value
+
+        def _optional_string(key: str) -> str | None:
+            value = data.get(key)
+            if value is not None and not isinstance(value, str):
+                raise RunStateCorruptionError(f"Run record field '{key}' must be a string or null.")
+            return value
+
+        run_id = _required_string("run_id")
+        raw_status = data.get("status")
+        if not isinstance(raw_status, str) or raw_status not in {s.value for s in RunStatus}:
+            raise RunStateCorruptionError(f"Run record '{run_id}' has an unrecognized status {raw_status!r}.")
+
+        raw_steps = data.get("steps")
+        if not isinstance(raw_steps, list):
+            raise RunStateCorruptionError(f"Run record '{run_id}' field 'steps' must be a list.")
+        steps = tuple(RunStepState.from_dict(item) for item in raw_steps)
+
+        try:
+            fingerprint_at_start = SnapshotFingerprint.from_dict(data.get("fingerprint_at_start"))
+        except (ValueError, KeyError, TypeError) as exc:
+            raise RunStateCorruptionError(f"Run record '{run_id}' field 'fingerprint_at_start' is malformed: {exc}") from exc
+
+        raw_approvals = data.get("approval_requests", [])
+        if not isinstance(raw_approvals, list):
+            raise RunStateCorruptionError(f"Run record '{run_id}' field 'approval_requests' must be a list.")
+        approval_requests = tuple(ApprovalRequest.from_dict(item) for item in raw_approvals)
+
+        error_message = data.get("error_message", "")
+        if not isinstance(error_message, str):
+            raise RunStateCorruptionError(f"Run record '{run_id}' field 'error_message' must be a string.")
+
+        return RunRecord(
+            run_id=run_id,
+            schema_version=schema_version,
+            plan_id=_required_string("plan_id"),
+            project_name=_required_string("project_name"),
+            project_root=_required_string("project_root"),
+            goal=_required_string("goal"),
+            created_at=_required_string("created_at"),
+            started_at=_optional_string("started_at"),
+            completed_at=_optional_string("completed_at"),
+            status=RunStatus(raw_status),
+            steps=steps,
+            current_step_id=_optional_string("current_step_id"),
+            fingerprint_at_start=fingerprint_at_start,
+            approval_requests=approval_requests,
+            error_message=error_message,
+        )

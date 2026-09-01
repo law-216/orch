@@ -41,6 +41,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from orch.errors import PlanStateCorruptionError
 from orch.permissions import ActionContext, PermissionEngine, PermissionOutcome
 from orch.plan_model import PlanStep, ProjectPlan
 
@@ -49,6 +50,8 @@ _OUTCOME_SEVERITY: dict[PermissionOutcome, int] = {
     PermissionOutcome.HUMAN_APPROVAL_REQUIRED: 1,
     PermissionOutcome.DENIED: 2,
 }
+
+_OUTCOME_VALUES: frozenset[str] = frozenset(o.value for o in PermissionOutcome)
 
 
 @dataclass(frozen=True)
@@ -70,6 +73,31 @@ class TargetPermission:
             "outcome": self.outcome.value,
             "reason": self.reason,
         }
+
+    @staticmethod
+    def from_dict(data: object) -> "TargetPermission":
+        """Strictly parse a saved `TargetPermission` (see `orch.plan_loader`).
+
+        Raises `PlanStateCorruptionError` -- never guesses a missing field
+        and never silently accepts an unrecognized key or outcome value,
+        exactly like `orch.plan_model.parse_project_plan`'s closed schema.
+        """
+        if not isinstance(data, dict):
+            raise PlanStateCorruptionError(f"Malformed target permission entry: {data!r}")
+        allowed = {"target_path", "outcome", "reason"}
+        unexpected = sorted(set(data.keys()) - allowed)
+        if unexpected:
+            raise PlanStateCorruptionError(f"Unexpected field(s) in target permission: {', '.join(unexpected)}.")
+        target_path = data.get("target_path")
+        if not isinstance(target_path, str) or not target_path:
+            raise PlanStateCorruptionError("Target permission is missing a non-empty 'target_path'.")
+        raw_outcome = data.get("outcome")
+        if not isinstance(raw_outcome, str) or raw_outcome not in _OUTCOME_VALUES:
+            raise PlanStateCorruptionError(f"Target permission has an unrecognized outcome {raw_outcome!r}.")
+        reason = data.get("reason")
+        if not isinstance(reason, str):
+            raise PlanStateCorruptionError("Target permission's 'reason' must be a string.")
+        return TargetPermission(target_path=target_path, outcome=PermissionOutcome(raw_outcome), reason=reason)
 
 
 @dataclass(frozen=True)
@@ -109,6 +137,59 @@ class PlanStepPermission:
             "target_path": self.target_path,
             "target_permissions": [tp.to_dict() for tp in self.target_permissions],
         }
+
+    @staticmethod
+    def from_dict(data: object) -> "PlanStepPermission":
+        """Strictly parse a saved `PlanStepPermission` (see `orch.plan_loader`).
+
+        Raises `PlanStateCorruptionError` for anything missing, mistyped,
+        or outside the closed schema -- a saved permission record is
+        historical Orch-owned data, never re-derived from this parse, but
+        it must still never be silently accepted if corrupt (a corrupt
+        historical record could otherwise mask real permission drift; see
+        `orch.execution_preflight`).
+        """
+        if not isinstance(data, dict):
+            raise PlanStateCorruptionError(f"Malformed plan step permission entry: {data!r}")
+        allowed = {"step_id", "action_type", "outcome", "reason", "target_path", "target_permissions"}
+        unexpected = sorted(set(data.keys()) - allowed)
+        if unexpected:
+            raise PlanStateCorruptionError(
+                f"Unexpected field(s) in plan step permission: {', '.join(unexpected)}."
+            )
+        step_id = data.get("step_id")
+        if not isinstance(step_id, str) or not step_id:
+            raise PlanStateCorruptionError("Plan step permission is missing a non-empty 'step_id'.")
+        action_type = data.get("action_type")
+        if not isinstance(action_type, str) or not action_type:
+            raise PlanStateCorruptionError(f"Plan step permission '{step_id}' is missing 'action_type'.")
+        raw_outcome = data.get("outcome")
+        if not isinstance(raw_outcome, str) or raw_outcome not in _OUTCOME_VALUES:
+            raise PlanStateCorruptionError(
+                f"Plan step permission '{step_id}' has an unrecognized outcome {raw_outcome!r}."
+            )
+        reason = data.get("reason")
+        if not isinstance(reason, str):
+            raise PlanStateCorruptionError(f"Plan step permission '{step_id}' field 'reason' must be a string.")
+        target_path = data.get("target_path")
+        if target_path is not None and not isinstance(target_path, str):
+            raise PlanStateCorruptionError(
+                f"Plan step permission '{step_id}' field 'target_path' must be a string or null."
+            )
+        raw_targets = data.get("target_permissions", [])
+        if not isinstance(raw_targets, list):
+            raise PlanStateCorruptionError(
+                f"Plan step permission '{step_id}' field 'target_permissions' must be a list."
+            )
+        target_permissions = tuple(TargetPermission.from_dict(item) for item in raw_targets)
+        return PlanStepPermission(
+            step_id=step_id,
+            action_type=action_type,
+            outcome=PermissionOutcome(raw_outcome),
+            reason=reason,
+            target_path=target_path,
+            target_permissions=target_permissions,
+        )
 
 
 def _resolve_target_path(path: str, project_root: Path) -> Path:

@@ -100,3 +100,75 @@ class InvalidPlanResponseError(ProviderError):
     dependency reference is not well-formed. Mirrors
     `InvalidAnalysisResponseError`'s role for `ProjectAnalysis`.
     """
+
+
+class PlanStateCorruptionError(OrchError):
+    """A saved `.orch/state/plans/<plan_id>.json` is not valid, loadable Orch data.
+
+    Covers unreadable files, invalid JSON, a non-mapping document, an
+    unsupported/missing `schema_version`, a missing/mistyped required
+    field, or any field outside the closed schema `orch.plan_loader`
+    recognizes. Raised instead of a raw traceback so a corrupt plan file
+    is reported cleanly and -- critically -- never treated as executable;
+    see `orch.plan_loader`.
+    """
+
+
+class PlanNotFoundError(OrchError):
+    """No saved plan with the requested ID exists under `.orch/state/plans/`."""
+
+
+class RunStateCorruptionError(OrchError):
+    """A saved `.orch/state/runs/<run_id>.json` is not valid, loadable Orch data.
+
+    Mirrors `PlanStateCorruptionError` for run records; see
+    `orch.run_loader`.
+    """
+
+
+class RunNotFoundError(OrchError):
+    """No saved run with the requested ID exists under `.orch/state/runs/`."""
+
+
+class RunStateWriteError(OrchError):
+    """Saving a run's local state file failed."""
+
+
+class RunNotEligibleError(OrchError):
+    """A `RunRecord` could not be created because `ExecutionPreflight` was not eligible.
+
+    Raised by `orch.run_creation.create_run_from_plan` -- see
+    `orch.execution_preflight.ExecutionPreflight.blocking_reasons` for why.
+    A `RunRecord` must never be fabricated for an ineligible plan.
+    """
+
+
+class InvalidRunTransitionError(OrchError):
+    """An attempted `RunStatus`/`StepStatus` transition is not allowed.
+
+    See `orch.run_model`'s transition tables -- e.g. `succeeded -> running`
+    or `cancelled -> succeeded` are never valid, regardless of caller.
+    """
+
+
+class InvalidCommandSpecError(OrchError):
+    """A `CommandSpec` (or its raw JSON) is malformed or unsafe.
+
+    Covers an empty `argv`, a non-string `argv` entry, an absolute or
+    `..`-escaping `cwd`, or an unrecognized field. See
+    `orch.command_spec`.
+    """
+
+
+class InvalidChangeSetError(OrchError):
+    """A `ChangeSet`/`FileChange` (or its raw JSON) is malformed.
+
+    Covers an unrecognized operation, an absolute or `..`-escaping path, a
+    `delete` carrying content, a `create`/`edit` missing content, an
+    unrecognized field, or any other structural violation of the closed
+    schema. See `orch.change_set`. This is distinct from
+    `orch.change_set_validator`'s per-step safety validation, which
+    assumes a structurally well-formed `ChangeSet` already parsed without
+    raising this error and instead reports violations as data (see
+    `ChangeSetValidationResult`) rather than raising.
+    """

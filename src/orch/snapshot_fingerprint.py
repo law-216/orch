@@ -161,15 +161,43 @@ class SnapshotFingerprint:
 
     @staticmethod
     def from_dict(data: object) -> "SnapshotFingerprint":
+        """Strictly parse a saved `SnapshotFingerprint`.
+
+        Every field is type-checked, never coerced: `coverage_complete`
+        must already be a real `bool` (not merely truthy -- `bool("false")`
+        is `True` in Python, which would otherwise let a corrupted
+        `"coverage_complete": "false"` silently parse as complete
+        coverage, undermining `compare_snapshot_fingerprints`'s fail-closed
+        `UNKNOWN` guarantee), and `tree_digest`/`profile_digest` must
+        already be real `str` instances (not merely `str()`-able -- e.g. a
+        `null` digest must never silently become the 4-character string
+        `"None"`). An unrecognized key also fails closed, exactly like
+        every other saved-state schema in this codebase.
+        """
         if not isinstance(data, dict):
             raise ValueError(f"Malformed snapshot fingerprint: {data!r}")
+        allowed = {"tree_digest", "profile_digest", "coverage_complete", "limitations"}
+        unexpected = sorted(set(data.keys()) - allowed)
+        if unexpected:
+            raise ValueError(f"Unexpected field(s) in snapshot fingerprint: {', '.join(unexpected)}.")
+
+        tree_digest = data.get("tree_digest")
+        if not isinstance(tree_digest, str) or not tree_digest:
+            raise ValueError("Snapshot fingerprint 'tree_digest' must be a non-empty string.")
+        profile_digest = data.get("profile_digest")
+        if not isinstance(profile_digest, str) or not profile_digest:
+            raise ValueError("Snapshot fingerprint 'profile_digest' must be a non-empty string.")
+        coverage_complete = data.get("coverage_complete")
+        if not isinstance(coverage_complete, bool):
+            raise ValueError("Snapshot fingerprint 'coverage_complete' must be a boolean.")
         limitations = data.get("limitations", [])
         if not isinstance(limitations, list) or not all(isinstance(item, str) for item in limitations):
             raise ValueError("Snapshot fingerprint 'limitations' must be a list of strings.")
+
         return SnapshotFingerprint(
-            tree_digest=str(data["tree_digest"]),
-            profile_digest=str(data["profile_digest"]),
-            coverage_complete=bool(data["coverage_complete"]),
+            tree_digest=tree_digest,
+            profile_digest=profile_digest,
+            coverage_complete=coverage_complete,
             limitations=tuple(limitations),
         )
 

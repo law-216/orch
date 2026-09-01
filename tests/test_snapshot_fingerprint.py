@@ -427,6 +427,75 @@ def test_fingerprint_round_trips_through_dict(project_root: Path):
 
 
 # ---------------------------------------------------------------------------
+# Strict from_dict parsing: type-checked, never coerced (audit hardening --
+# see orch.execution_preflight's fail-closed reliance on coverage_complete).
+# ---------------------------------------------------------------------------
+
+
+def test_from_dict_rejects_non_dict():
+    with pytest.raises(ValueError):
+        SnapshotFingerprint.from_dict(["not", "a", "dict"])
+
+
+def test_from_dict_rejects_unknown_field():
+    with pytest.raises(ValueError):
+        SnapshotFingerprint.from_dict(
+            {"tree_digest": "a" * 64, "profile_digest": "b" * 64, "coverage_complete": True, "extra": 1}
+        )
+
+
+@pytest.mark.parametrize("bad_value", [None, 123, ["a"], {}])
+def test_from_dict_rejects_non_string_tree_digest(bad_value):
+    with pytest.raises(ValueError):
+        SnapshotFingerprint.from_dict(
+            {"tree_digest": bad_value, "profile_digest": "b" * 64, "coverage_complete": True}
+        )
+
+
+@pytest.mark.parametrize("bad_value", [None, 123, ["a"], {}])
+def test_from_dict_rejects_non_string_profile_digest(bad_value):
+    with pytest.raises(ValueError):
+        SnapshotFingerprint.from_dict(
+            {"tree_digest": "a" * 64, "profile_digest": bad_value, "coverage_complete": True}
+        )
+
+
+def test_from_dict_rejects_empty_string_digests():
+    with pytest.raises(ValueError):
+        SnapshotFingerprint.from_dict({"tree_digest": "", "profile_digest": "b" * 64, "coverage_complete": True})
+
+
+@pytest.mark.parametrize("bad_value", ["false", "true", 0, 1, None, [], "yes"])
+def test_from_dict_rejects_non_boolean_coverage_complete_never_coerces(bad_value):
+    """The critical regression: `bool("false")` is `True` in Python. A
+    corrupted/hand-edited fingerprint with a truthy-but-wrong string value
+    must be rejected outright, never silently coerced into
+    `coverage_complete=True`.
+    """
+    with pytest.raises(ValueError):
+        SnapshotFingerprint.from_dict(
+            {"tree_digest": "a" * 64, "profile_digest": "b" * 64, "coverage_complete": bad_value}
+        )
+
+
+def test_from_dict_missing_required_fields_rejected():
+    with pytest.raises(ValueError):
+        SnapshotFingerprint.from_dict({"coverage_complete": True})
+
+
+def test_from_dict_malformed_limitations_rejected():
+    with pytest.raises(ValueError):
+        SnapshotFingerprint.from_dict(
+            {
+                "tree_digest": "a" * 64,
+                "profile_digest": "b" * 64,
+                "coverage_complete": True,
+                "limitations": "not-a-list",
+            }
+        )
+
+
+# ---------------------------------------------------------------------------
 # 14. Existing snapshot content bounds remain unchanged.
 # ---------------------------------------------------------------------------
 
