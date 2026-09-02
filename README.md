@@ -418,6 +418,17 @@ Orch command that can actually change a project or run a command
 - **Self-modification blocked**: `orch start` refuses to execute against
   Orch's own source repository, exactly like `orch init`'s equivalent
   safeguard.
+- **One active execution per project.** Before creating any `RunRecord` or
+  touching a project file, `orch start` atomically acquires a project-local
+  execution lock (`.orch/state/locks/execution.json`,
+  `src/orch/execution_lock.py`) using an OS-level exclusive-create -- never
+  a separate "check, then write" that a second concurrent `orch start`
+  could race. A second `orch start` against the same project while the
+  lock is held is refused outright (`PROJECT_EXECUTION_LOCKED`, naming the
+  owning run) before any provider call, `RunRecord`, or mutation. The lock
+  is released once the run finishes (success, handled failure, or
+  cancellation) -- see `orch recover` below for what happens if the
+  process is killed before that can happen.
 - **The AI never writes a file or runs a command.** For a mutating step,
   Claude (then Codex as fallback, same subscription-only/billing-safety
   policy as `orch plan`) is asked for a strictly-scoped `ChangeSet` --
@@ -450,19 +461,137 @@ Orch command that can actually change a project or run a command
   current user's OS permissions. This milestone is for projects a human
   has chosen to run on their own machine, not an isolation boundary.
 
+### `orch recover` -- crash recovery
+
+```
+orch recover RUN_ID
+orch recover PROJECT_PATH RUN_ID
+```
+
+`orch start` already handles every IN-PROCESS failure mode (a failed
+step, Ctrl-C) by rolling back its own applied changes before returning.
+What it cannot handle is the process itself being killed -- a hard crash,
+a closed terminal, a power loss -- mid-execution. `orch recover`
+(`src/orch/crash_recovery.py`) is what makes THAT recoverable, using
+exactly the durable pre-mutation journal and exact-byte backups `orch
+start` already wrote before touching any project file:
+
+- **Never reruns the plan.** Recovery never calls Claude or Codex, never
+  generates another `ChangeSet`, and never executes a `CommandSpec` --
+  it is exclusively about making the project's filesystem state safe
+  again, never about resuming plan work.
+- **A `RUNNING` `RunRecord` does not mean crashed -- it might mean an
+  `orch start` is still healthily in progress.** Before treating a run
+  as recoverable, Orch checks whether the process recorded on the
+  execution lock (`process_id`, and `host` if set) is still alive
+  (`src/orch/process_liveness.py`) -- non-destructively (no signal is
+  sent on POSIX; a read-only query handle is used on Windows, never a
+  termination-capable one). If that process is still alive, or its
+  liveness cannot be confidently determined (permission denied, a
+  different host, an unexpected error), recovery refuses OUTRIGHT --
+  nothing is read from or written to any project file, the `RunRecord`
+  is untouched, and the execution lock is untouched. The AGE of the lock
+  is never used as evidence of a crash. A lock recorded on a different
+  machine's hostname -- OR one whose `host` is missing entirely (the
+  recording process could not determine its own hostname) -- can
+  currently only be resolved by a human; a missing `host` is
+  deliberately never treated as "assume this machine," because a
+  project can live on shared/removable/networked storage accessed from
+  more than one machine, and matching a `None` host against this
+  machine's own PID namespace could produce a false DEAD verdict from a
+  coincidentally-reused PID on a completely different machine. A PID
+  can, in principle, eventually be reused by an unrelated process even
+  on the SAME machine; Orch has no way to fully rule this out yet, and
+  any ambiguity here always resolves toward refusing recovery, never
+  toward proceeding.
+- **A MISSING or mismatched execution lock is not treated as crash
+  evidence either.** `RunRecord.status` alone (e.g. `RUNNING`) never
+  proves a crash. Automatic recovery of anything still unresolved
+  requires a lock that actually matches the run being recovered
+  (`lock.run_id == run_id`) with a proven-dead owner; a project whose
+  lock is missing entirely, or currently held by a DIFFERENT run,
+  refuses outright (`NO_MATCHING_EXECUTION_LOCK` /
+  `PROJECT_OWNED_BY_ANOTHER_EXECUTION`) rather than guess -- and the
+  other run's lock, if any, is never touched. A `SUCCEEDED` run is the
+  one exception: it never has anything to write regardless, so a
+  `SUCCEEDED` run with no lock at all simply reports nothing needed,
+  without requiring any ownership evidence.
+- **A normal (in-process) rollback failure leaves the project locked
+  exactly like a hard crash would.** `orch start`'s own execution lock
+  release is conditional, not unconditional: if a run fails or is
+  cancelled and its own in-process rollback does not fully complete
+  (some `FileChangeRecord` is left `RollbackStatus.FAILED`), the lock is
+  deliberately retained -- a subsequent `orch start` still refuses
+  (`PROJECT_EXECUTION_LOCKED`) until `orch recover` resolves it, the same
+  as after a real crash. A successful run, and a failure/cancellation
+  whose rollback DID fully complete, still release the lock immediately.
+- **Only one `orch recover` operates on a project at a time.** A second,
+  independent atomic lock (`.orch/state/locks/recovery.json`,
+  `src/orch/recovery_claim.py` -- deliberately not sharing code with the
+  execution lock) serializes recovery attempts themselves. A concurrent
+  `orch recover` refuses (`RECOVERY_ALREADY_IN_PROGRESS`) while another
+  is genuinely active; if a PRIOR recovery attempt itself crashed, the
+  same liveness discipline applies to reclaim it -- only once ITS owning
+  process is proven dead, never merely because its claim looks old.
+- **An interrupted external command blocks automatic file recovery for
+  the whole run.** If Orch was hard-killed while a `run_tests`/
+  `run_build`/`run_linter` step's subprocess was active, that child
+  process may still be running (and touching project files)
+  independently of Orch's own process -- this milestone does not yet
+  persist a durably-checkable child-process identity, so it cannot prove
+  the child has stopped. Rather than invent a false guarantee, recovery
+  reports every applied file from that run as needing manual attention
+  and leaves the execution lock in place, without reading, hashing, or
+  restoring any of them.
+- **Only restores a file when Orch can prove it is still safe to.** For
+  every file Orch applied, recovery re-hashes the file's CURRENT content
+  and compares it against what Orch itself wrote (`after_hash`) and the
+  original (`pre_change_hash`) before touching anything -- see
+  `src/orch/crash_recovery.py`'s module docstring for the exact rule
+  applied uniformly to created/edited/deleted files. A backup is only
+  ever trusted after its own integrity is verified (inside the run's own
+  backup directory, not a symlink, hashes to `pre_change_hash`).
+- **A user's post-crash edit is never knowingly overwritten.** If a
+  file's current content matches neither what Orch wrote nor the
+  original, something else touched it since the crash -- recovery leaves
+  it exactly alone and reports it as needing manual attention, instead of
+  guessing.
+- **Idempotent and interruptible.** `orch recover` is safe to run more
+  than once, and safe to interrupt itself -- every decision is re-derived
+  from the current file content plus the durable journal, and state is
+  persisted after each individual file, not batched to the end.
+- **Incomplete recovery blocks another `orch start`.** The SAME execution
+  lock `orch start` uses is only released once recovery has nothing left
+  requiring manual attention (or, for a run that was already terminal --
+  e.g. `SUCCEEDED`, or already fully rolled back -- once any merely-stale
+  lock is safely reconciled without touching a single project file). A
+  `SUCCEEDED` run's changes are never rolled back just because `orch
+  recover` was run against it.
+- **What this does not cover.** A test/build/lint command a step ran
+  before the crash may already have caused its own external side effects
+  (writing other files, network calls, anything the launched process
+  itself did) -- recovery only ever reconciles Orch's own `ChangeSet`
+  file mutations, never a command's side effects, and never proves a
+  launched child process has actually stopped (see above).
+
 ## Not yet implemented
 
 `orch init` completes project onboarding, `orch plan` creates read-only
-task plans, and `orch start` executes a narrow, automatic-only subset of
-one (see above) -- but Orch does not yet autonomously manage a project
-end to end. In particular, none of the following exist yet: interactive
-human-approval/resume for a plan containing an approval-required step,
-`run_command`/`install_dependency` execution, an autonomous
-project-manager loop, coding workers, persistent Claude/Codex coding
-sessions, an autonomous repair/retry loop after a failed run, Git
+task plans, `orch start` executes a narrow, automatic-only subset of one,
+and `orch recover` (see above) conservatively repairs a hard-crashed
+run's filesystem state -- but Orch does not yet autonomously manage a
+project end to end. In particular, none of the following exist yet:
+interactive human-approval/resume for a plan containing an
+approval-required step, `run_command`/`install_dependency` execution, an
+autonomous project-manager loop, coding workers, persistent Claude/Codex
+coding sessions, an autonomous repair/retry loop after a failed run, Git
 commit/push automation, `orch reinit`, a background provider scheduler, a
 web dashboard, VM/container sandboxing for command execution, deployment,
-or any financial or trading actions.
+or any financial or trading actions. `orch recover` is a command a human
+(or a future GUI) runs explicitly against a specific run ID -- Orch never
+automatically detects and recovers a crashed run on the next `orch start`
+invocation; a project left locked by a crash stays refused until `orch
+recover` is run.
 
 ## Requirements
 

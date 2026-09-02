@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import sys
 from pathlib import Path
 
@@ -173,6 +174,14 @@ def _plan_dict(
 
 def _persist_plan(project_root: Path, registry: ProjectRegistry, plan_dict: dict, *, use_v1: bool = False):
     _initialize(project_root, registry)
+    return _persist_additional_plan(project_root, plan_dict, use_v1=use_v1)
+
+
+def _persist_additional_plan(project_root: Path, plan_dict: dict, *, use_v1: bool = False):
+    """Plan and persist another plan against an ALREADY-initialized project
+    (no `_initialize` call) -- e.g. planning a second time after a first
+    `start_run` has already completed and changed project files.
+    """
     session = prepare_planning_session(project_root, "Replace the placeholder tests with real converter tests")
     parser = parse_project_plan_v1 if use_v1 else parse_project_plan
     plan = parser(plan_dict, goal=session.goal)
@@ -866,3 +875,338 @@ def test_no_run_created_when_refused(project_root: Path, registry: ProjectRegist
 
     loaded = load_initialized_project(project_root)
     assert list_runs(loaded.orch_dir) == ()
+
+
+# ---------------------------------------------------------------------------
+# Execution lock lifecycle
+# ---------------------------------------------------------------------------
+
+
+def test_lock_acquired_and_released_on_successful_run(project_root: Path, registry: ProjectRegistry):
+    from orch.execution_lock import read_execution_lock
+    from orch.project_loader import load_initialized_project
+
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    change_set = ChangeSet(
+        step_id="s2",
+        changes=(FileChange(operation=FileChangeOperation.EDIT, relative_path="tests/test_converter.py", new_content=_real_test_content()),),
+    )
+    generator = _ScriptedChangeGenerator([_success(change_set)])
+
+    outcome = start_run(project_root, persisted.plan_id, change_generators=[generator])
+
+    assert outcome.run.status == RunStatus.SUCCEEDED
+    loaded = load_initialized_project(project_root)
+    assert read_execution_lock(loaded.orch_dir) is None
+
+
+def test_lock_released_after_failed_and_rolled_back_run(project_root: Path, registry: ProjectRegistry):
+    from orch.execution_lock import read_execution_lock
+    from orch.project_loader import load_initialized_project
+
+    persisted = _persist_plan(
+        project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "import sys; sys.exit(1)"))
+    )
+    change_set = ChangeSet(
+        step_id="s2",
+        changes=(FileChange(operation=FileChangeOperation.EDIT, relative_path="tests/test_converter.py", new_content=_real_test_content()),),
+    )
+    generator = _ScriptedChangeGenerator([_success(change_set)])
+
+    outcome = start_run(project_root, persisted.plan_id, change_generators=[generator])
+
+    assert outcome.run.status == RunStatus.FAILED
+    loaded = load_initialized_project(project_root)
+    assert read_execution_lock(loaded.orch_dir) is None
+
+
+def test_lock_released_after_cancellation(project_root: Path, registry: ProjectRegistry, monkeypatch: pytest.MonkeyPatch):
+    from orch.execution_lock import read_execution_lock
+    from orch.project_loader import load_initialized_project
+
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+
+    def _raise_keyboard_interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(executor_mod, "execute_command_spec", _raise_keyboard_interrupt)
+
+    change_set = ChangeSet(
+        step_id="s2",
+        changes=(FileChange(operation=FileChangeOperation.EDIT, relative_path="tests/test_converter.py", new_content=_real_test_content()),),
+    )
+    generator = _ScriptedChangeGenerator([_success(change_set)])
+
+    outcome = start_run(project_root, persisted.plan_id, change_generators=[generator])
+
+    assert outcome.run.status == RunStatus.CANCELLED
+    loaded = load_initialized_project(project_root)
+    assert read_execution_lock(loaded.orch_dir) is None
+
+
+def test_second_start_refused_while_first_holds_the_lock(project_root: Path, registry: ProjectRegistry, monkeypatch: pytest.MonkeyPatch):
+    """The first `start_run` call is made to hang (never release its lock,
+    simulating a still-in-progress -- or hard-crashed -- execution) by
+    monkeypatching lock release to a no-op for it specifically. A second,
+    concurrent `start_run` against the same project must then be refused
+    BEFORE calling the provider, creating a RunRecord, or mutating
+    anything -- see `orch.execution_lock`'s atomic acquisition.
+    """
+    from orch.execution_lock import read_execution_lock
+    from orch.project_loader import load_initialized_project
+    from orch.run_loader import list_runs
+
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+
+    monkeypatch.setattr(executor_mod, "release_execution_lock", lambda *a, **k: None)
+
+    change_set = ChangeSet(
+        step_id="s2",
+        changes=(FileChange(operation=FileChangeOperation.EDIT, relative_path="tests/test_converter.py", new_content=_real_test_content()),),
+    )
+    first_generator = _ScriptedChangeGenerator([_success(change_set)])
+    first_outcome = start_run(project_root, persisted.plan_id, change_generators=[first_generator])
+    assert first_outcome.run.status == RunStatus.SUCCEEDED
+
+    loaded = load_initialized_project(project_root)
+    held_lock = read_execution_lock(loaded.orch_dir)
+    assert held_lock is not None  # simulated still-held lock from the "first" run
+
+    # A second plan, freshly planned AGAINST THE POST-FIRST-RUN project state
+    # (so it is otherwise fully execution-eligible -- fingerprint matches
+    # what is on disk right now) -- isolating the refusal under test to the
+    # execution lock itself, not an unrelated stale-fingerprint refusal.
+    second_persisted = _persist_additional_plan(project_root, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+
+    second_generator = _ScriptedChangeGenerator([])  # would raise if ever called
+    second_outcome = start_run(project_root, second_persisted.plan_id, change_generators=[second_generator])
+
+    assert second_outcome.started is False
+    assert any(r.code == StartRefusalCode.PROJECT_EXECUTION_LOCKED for r in second_outcome.eligibility.refusals)
+    assert held_lock.run_id in second_outcome.eligibility.refusals[0].message
+
+    # No provider call, no new RunRecord, no further mutation from the second attempt.
+    assert second_generator.requests == []
+    assert len(list_runs(loaded.orch_dir)) == 1
+    assert (project_root / "tests" / "test_converter.py").read_text() == _real_test_content()
+
+    # The lock on disk is still the first run's, untouched by the refused second attempt.
+    assert read_execution_lock(loaded.orch_dir).run_id == held_lock.run_id
+
+
+def test_run_record_and_lock_both_exist_before_any_mutation(project_root: Path, registry: ProjectRegistry, monkeypatch: pytest.MonkeyPatch):
+    """The stated invariant: a mutation must never happen without BOTH a
+    durable RunRecord and an owned execution lock already in place.
+    """
+    from orch.execution_lock import read_execution_lock
+    from orch.project_loader import load_initialized_project
+    from orch.run_loader import list_runs
+
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    checked: dict[str, bool] = {"done": False}
+
+    real_apply = executor_mod.apply_prepared_change_set
+
+    def _spying_apply(root, cs, prepared_records, *, on_file_applied=None):
+        loaded = load_initialized_project(project_root)
+        lock = read_execution_lock(loaded.orch_dir)
+        assert lock is not None
+        runs = list_runs(loaded.orch_dir)
+        assert len(runs) == 1
+        assert lock.run_id == runs[0].run_id
+        checked["done"] = True
+        return real_apply(root, cs, prepared_records, on_file_applied=on_file_applied)
+
+    monkeypatch.setattr(executor_mod, "apply_prepared_change_set", _spying_apply)
+
+    change_set = ChangeSet(
+        step_id="s2",
+        changes=(FileChange(operation=FileChangeOperation.EDIT, relative_path="tests/test_converter.py", new_content=_real_test_content()),),
+    )
+    generator = _ScriptedChangeGenerator([_success(change_set)])
+
+    start_run(project_root, persisted.plan_id, change_generators=[generator])
+
+    assert checked["done"] is True
+
+
+# ---------------------------------------------------------------------------
+# Incomplete rollback must keep the execution lock held (never an
+# unconditional release) -- a NORMAL in-process failure/cancellation whose
+# own rollback did not fully complete leaves the project in exactly the
+# same unresolved state a hard crash would.
+# ---------------------------------------------------------------------------
+
+
+def test_incomplete_rollback_keeps_execution_lock_held_and_blocks_new_start(
+    project_root: Path, registry: ProjectRegistry, monkeypatch: pytest.MonkeyPatch
+):
+    from orch.execution_lock import read_execution_lock
+    from orch.project_loader import load_initialized_project
+    from orch.run_loader import list_runs
+
+    persisted = _persist_plan(
+        project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "import sys; sys.exit(1)"))
+    )
+    change_set = ChangeSet(
+        step_id="s2",
+        changes=(FileChange(operation=FileChangeOperation.EDIT, relative_path="tests/test_converter.py", new_content=_real_test_content()),),
+    )
+    generator = _ScriptedChangeGenerator([_success(change_set)])
+
+    # Simulate a rollback that itself fails (e.g. the backup became
+    # unreadable, the target became unwritable) -- never actually restores
+    # the file, and reports every record as FAILED, exactly like a real
+    # `orch.file_application.rollback_file_changes` failure would.
+    def _rollback_always_fails(root, records):
+        return tuple(dataclasses.replace(r, rollback_status=RollbackStatus.FAILED) for r in records)
+
+    monkeypatch.setattr(executor_mod, "rollback_file_changes", _rollback_always_fails)
+
+    outcome = start_run(project_root, persisted.plan_id, change_generators=[generator])
+
+    run = outcome.run
+    assert run.status == RunStatus.FAILED
+    edit_step = next(s for s in run.steps if s.step_id == "s2")
+    assert edit_step.file_changes[0].rollback_status == RollbackStatus.FAILED
+    # The file was never actually restored -- it's still the applied content.
+    assert (project_root / "tests" / "test_converter.py").read_text() == _real_test_content()
+
+    loaded = load_initialized_project(project_root)
+    held_lock = read_execution_lock(loaded.orch_dir)
+    assert held_lock is not None
+    assert held_lock.run_id == run.run_id
+
+    # A subsequent `orch start` must refuse BEFORE any provider call or mutation.
+    second_persisted = _persist_additional_plan(project_root, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    second_generator = _ScriptedChangeGenerator([])  # would raise if ever called
+    second_outcome = start_run(project_root, second_persisted.plan_id, change_generators=[second_generator])
+
+    assert second_outcome.started is False
+    assert any(r.code == StartRefusalCode.PROJECT_EXECUTION_LOCKED for r in second_outcome.eligibility.refusals)
+    assert second_generator.requests == []
+    assert len(list_runs(loaded.orch_dir)) == 1  # no new RunRecord was created
+
+
+def test_incomplete_rollback_after_cancellation_also_keeps_lock_held(
+    project_root: Path, registry: ProjectRegistry, monkeypatch: pytest.MonkeyPatch
+):
+    from orch.execution_lock import read_execution_lock
+    from orch.project_loader import load_initialized_project
+
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+
+    def _raise_keyboard_interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(executor_mod, "execute_command_spec", _raise_keyboard_interrupt)
+
+    def _rollback_always_fails(root, records):
+        return tuple(dataclasses.replace(r, rollback_status=RollbackStatus.FAILED) for r in records)
+
+    monkeypatch.setattr(executor_mod, "rollback_file_changes", _rollback_always_fails)
+
+    change_set = ChangeSet(
+        step_id="s2",
+        changes=(FileChange(operation=FileChangeOperation.EDIT, relative_path="tests/test_converter.py", new_content=_real_test_content()),),
+    )
+    generator = _ScriptedChangeGenerator([_success(change_set)])
+
+    outcome = start_run(project_root, persisted.plan_id, change_generators=[generator])
+
+    run = outcome.run
+    assert run.status == RunStatus.CANCELLED
+    edit_step = next(s for s in run.steps if s.step_id == "s2")
+    assert edit_step.file_changes[0].rollback_status == RollbackStatus.FAILED
+
+    loaded = load_initialized_project(project_root)
+    assert read_execution_lock(loaded.orch_dir) is not None
+
+
+# ---------------------------------------------------------------------------
+# Pre-execution lock-release window: a RunRecord persistence failure BEFORE
+# the step loop could possibly have mutated anything must not permanently
+# orphan the execution lock this run itself just acquired -- a RunRecord
+# that never (or barely) got persisted can never be picked up by
+# `orch recover` in the first place.
+# ---------------------------------------------------------------------------
+
+
+def test_run_record_persistence_failure_before_execution_releases_the_lock(
+    project_root: Path, registry: ProjectRegistry, monkeypatch: pytest.MonkeyPatch
+):
+    from orch.errors import RunStateWriteError
+    from orch.execution_lock import read_execution_lock
+    from orch.project_loader import load_initialized_project
+    from orch.run_loader import list_runs
+
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+
+    call_count = {"n": 0}
+
+    def _save_run_fails_once(orch_dir, run):
+        call_count["n"] += 1
+        raise RunStateWriteError("simulated disk failure before any RunRecord could be persisted")
+
+    monkeypatch.setattr(executor_mod, "save_run", _save_run_fails_once)
+
+    with pytest.raises(RunStateWriteError):
+        start_run(project_root, persisted.plan_id)
+
+    assert call_count["n"] == 1  # failed on the very first save attempt (the READY record)
+
+    loaded = load_initialized_project(project_root)
+    # No durable RunRecord was ever created for this failed attempt --
+    # `orch recover` would have nothing to act on, so the lock must not be
+    # left permanently orphaned.
+    assert list_runs(loaded.orch_dir) == ()
+    assert read_execution_lock(loaded.orch_dir) is None
+
+    monkeypatch.undo()  # restore the real save_run for the follow-up run below
+
+    # A subsequent, legitimate `orch start` must proceed completely normally.
+    change_set = ChangeSet(
+        step_id="s2",
+        changes=(FileChange(operation=FileChangeOperation.EDIT, relative_path="tests/test_converter.py", new_content=_real_test_content()),),
+    )
+    generator = _ScriptedChangeGenerator([_success(change_set)])
+    outcome = start_run(project_root, persisted.plan_id, change_generators=[generator])
+    assert outcome.run.status == RunStatus.SUCCEEDED
+
+
+def test_run_record_persistence_failure_on_running_transition_also_releases_the_lock(
+    project_root: Path, registry: ProjectRegistry, monkeypatch: pytest.MonkeyPatch
+):
+    """The FIRST `save_run` (persisting `READY`) succeeds -- a RunRecord
+    DOES durably exist -- but the SECOND (`RUNNING` transition) fails
+    before the step loop ever starts. Even though a RunRecord now exists,
+    nothing was ever mutated, so the lock must still be released -- "no
+    project mutation yet" is the criterion, not "no RunRecord write yet".
+    """
+    from orch.errors import RunStateWriteError
+    from orch.execution_lock import read_execution_lock
+    from orch.project_loader import load_initialized_project
+    from orch.run_loader import list_runs
+
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+
+    real_save_run = executor_mod.save_run
+    call_count = {"n": 0}
+
+    def _save_run_fails_on_second_call(orch_dir, run):
+        call_count["n"] += 1
+        if call_count["n"] == 2:
+            raise RunStateWriteError("simulated disk failure persisting the RUNNING transition")
+        return real_save_run(orch_dir, run)
+
+    monkeypatch.setattr(executor_mod, "save_run", _save_run_fails_on_second_call)
+
+    with pytest.raises(RunStateWriteError):
+        start_run(project_root, persisted.plan_id)
+
+    loaded = load_initialized_project(project_root)
+    runs = list_runs(loaded.orch_dir)
+    assert len(runs) == 1
+    assert runs[0].status == RunStatus.READY  # the RUNNING transition never made it to disk
+
+    assert read_execution_lock(loaded.orch_dir) is None

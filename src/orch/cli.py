@@ -76,6 +76,7 @@ import sys
 from pathlib import Path
 
 from orch import __version__
+from orch.crash_recovery import RecoveryOutcome, recover_run
 from orch.errors import OrchError, ProjectNotInitializedError
 from orch.executor import StartEligibility, StartOutcome, start_run
 from orch.interactive_init import InteractiveInitOutcome, InteractiveInitResult, run_interactive_initialization
@@ -115,6 +116,17 @@ EXIT_START_REFUSED = 10
 EXIT_START_EXECUTION_FAILED = 11
 EXIT_START_CANCELLED = 12
 EXIT_START_ROLLBACK_FAILED = 13
+
+# `orch recover`'s own exit codes -- deliberately a separate family from
+# `orch start`'s (above), since a caller/GUI needs to tell "there was
+# nothing to recover" apart from "recovery fixed something" apart from
+# "recovery could not fully resolve everything -- a human must look at
+# this" apart from "refused outright before touching anything" (unknown/
+# corrupt run, wrong project). Never a bare/exception-dependent exit code.
+EXIT_RECOVER_SUCCEEDED = 20
+EXIT_RECOVER_NOT_NEEDED = 21
+EXIT_RECOVER_INCOMPLETE = 22
+EXIT_RECOVER_REFUSED = 23
 
 
 def _yes_no(value: bool) -> str:
@@ -645,6 +657,84 @@ def _cmd_start(args: argparse.Namespace) -> int:
     return EXIT_START_EXECUTION_FAILED
 
 
+def _render_recovery_refusal(outcome: RecoveryOutcome) -> str:
+    lines = ["Orch Recovery", "", "Recovery refused:"]
+    lines.extend(f"  - {refusal.message}" for refusal in outcome.eligibility.refusals)
+    lines.append("")
+    lines.append("No files were changed. No RunRecord or execution lock was touched.")
+    return "\n".join(lines)
+
+
+def _render_recovery_result(outcome: RecoveryOutcome) -> str:
+    run = outcome.run
+    assert run is not None
+
+    lines = ["Orch Recovery", "", "Run:", f"  {run.run_id}", ""]
+
+    for path in outcome.recovered_paths:
+        lines.append(f"  ✓ Restored {path}")
+    for path in outcome.already_resolved_paths:
+        lines.append(f"  ✓ Already resolved: {path}")
+    for path in outcome.manual_attention_paths:
+        lines.append(f"  ! Could not safely restore {path}")
+    if outcome.recovered_paths or outcome.already_resolved_paths or outcome.manual_attention_paths:
+        lines.append("")
+
+    if outcome.manual_attention_paths:
+        lines.append("Manual attention required:")
+        lines.extend(f"  - {path}" for path in outcome.manual_attention_paths)
+        lines.append("")
+        lines.append("Orch will not start another run against this project until recovery is resolved.")
+    else:
+        if outcome.recovered_paths:
+            lines.append("✓ Project restored")
+        else:
+            lines.append("No project file recovery was needed.")
+        if outcome.lock_released:
+            lines.append("✓ Execution lock released")
+
+    lines.append("")
+    if run.status == RunStatus.SUCCEEDED:
+        lines.append("Original task succeeded; its changes remain in place.")
+    elif run.status == RunStatus.CANCELLED:
+        lines.append("Original task remains cancelled/interrupted.")
+    else:
+        lines.append("Original task remains failed/interrupted.")
+
+    if outcome.message:
+        lines.append("")
+        lines.append(outcome.message)
+
+    return "\n".join(lines)
+
+
+def _cmd_recover(args: argparse.Namespace) -> int:
+    if args.run_id is None:
+        target = Path.cwd()
+        run_id = args.path_or_run_id
+    else:
+        target = Path(args.path_or_run_id)
+        run_id = args.run_id
+
+    try:
+        outcome: RecoveryOutcome = recover_run(target, run_id)
+    except OrchError as exc:
+        print(f"Orch could not recover this run: {exc}", file=sys.stderr)
+        return EXIT_RECOVER_REFUSED
+
+    if not outcome.attempted:
+        print(_render_recovery_refusal(outcome))
+        return EXIT_RECOVER_REFUSED
+
+    print(_render_recovery_result(outcome))
+
+    if outcome.manual_attention_paths:
+        return EXIT_RECOVER_INCOMPLETE
+    if outcome.recovered_paths or outcome.lock_released:
+        return EXIT_RECOVER_SUCCEEDED
+    return EXIT_RECOVER_NOT_NEEDED
+
+
 def _cmd_projects(args: argparse.Namespace) -> int:
     registry = ProjectRegistry()
     try:
@@ -721,6 +811,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="The saved plan ID to execute, when the first argument was a project path instead.",
     )
     start_parser.set_defaults(func=_cmd_start)
+
+    recover_parser = subparsers.add_parser(
+        "recover",
+        help="Conservatively recover project filesystem state after a hard-crashed 'orch start'.",
+    )
+    recover_parser.add_argument(
+        "path_or_run_id",
+        help="The run ID to recover, or a project path when a second RUN_ID argument is also given.",
+    )
+    recover_parser.add_argument(
+        "run_id",
+        nargs="?",
+        default=None,
+        help="The run ID to recover, when the first argument was a project path instead.",
+    )
+    recover_parser.set_defaults(func=_cmd_recover)
 
     return parser
 

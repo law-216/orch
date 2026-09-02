@@ -115,6 +115,12 @@ from orch.change_set_validator import validate_change_set
 from orch.command_execution import DEFAULT_COMMAND_TIMEOUT_SECONDS, execute_command_spec
 from orch.config import OrchConfig, load_config
 from orch.errors import InvalidCommandSpecError
+from orch.execution_lock import (
+    ExecutionLockHeldError,
+    ExecutionLockOwnershipError,
+    acquire_execution_lock,
+    release_execution_lock,
+)
 from orch.execution_order import PlanDependencyCycleError, compute_execution_order
 from orch.execution_preflight import ExecutionPreflight, compute_execution_preflight
 from orch.file_application import apply_prepared_change_set, prepare_change_set, rollback_file_changes
@@ -127,7 +133,7 @@ from orch.project_loader import LoadedProject, load_initialized_project
 from orch.project_snapshot import build_project_snapshot
 from orch.providers.change_generation import ChangeGenerationRequest, FileContext
 from orch.providers.router import AnalyzerRouter
-from orch.run_creation import create_run_from_plan
+from orch.run_creation import create_run_from_plan, new_run_id
 from orch.run_model import (
     FileChangeRecord,
     RollbackStatus,
@@ -138,6 +144,7 @@ from orch.run_model import (
     transition_step,
 )
 from orch.run_state import save_run
+from orch.run_summary import FileChangeOutcome, summarize_file_changes
 from orch.self_repository import is_orch_source_repository
 from orch.snapshot_fingerprint import (
     FingerprintComparison,
@@ -190,6 +197,7 @@ class StartRefusalCode(str, Enum):
     PLAN_NOT_ELIGIBLE = "plan_not_eligible"
     UNSUPPORTED_ACTION_TYPE = "unsupported_action_type"
     APPROVAL_FLOW_NOT_IMPLEMENTED = "approval_flow_not_implemented"
+    PROJECT_EXECUTION_LOCKED = "project_execution_locked"
 
 
 @dataclass(frozen=True)
@@ -692,46 +700,135 @@ def start_run(
         change_generators if change_generators is not None else build_provider_chain(resolved_config)
     )
 
-    run = create_run_from_plan(persisted, preflight)
-    save_run(loaded.orch_dir, run)
-    run = dataclasses.replace(run, status=transition_run(run.status, RunStatus.RUNNING), started_at=_utc_now_iso())
-    save_run(loaded.orch_dir, run)
-
-    context = _RunExecutionContext(
-        loaded=loaded,
-        run=run,
-        eligibility=eligibility,
-        expected_fingerprint=preflight.current_fingerprint,
-        change_generators=resolved_generators,
-        config=resolved_config,
-        command_timeout_seconds=command_timeout_seconds,
-        change_generation_timeout_seconds=change_generation_timeout_seconds,
-        max_context_bytes=max_context_bytes,
-    )
-
+    # ONE ACTIVE EXECUTION PER PROJECT: the run_id is generated here, BEFORE
+    # the lock is acquired, and reused for both the lock and the RunRecord
+    # itself -- see `orch.execution_lock`'s "ATOMICITY" for why acquisition
+    # itself (not a separate "is it locked" check) is the authoritative
+    # refusal point. A second, concurrent `orch start` against this project
+    # fails here -- BEFORE any RunRecord exists, before the provider is ever
+    # called, and before any project mutation -- never a silently stolen or
+    # "this looks stale" lock (see that module's "STALENESS").
+    run_id = new_run_id()
     try:
-        for step in execution_order:
-            context.run = _mark_step(context.run, step.step_id, status=StepStatus.RUNNING, started_at=_utc_now_iso(), set_current=True)
-            context.save()
+        acquire_execution_lock(loaded.orch_dir, run_id=run_id, plan_id=persisted.plan_id)
+    except ExecutionLockHeldError as exc:
+        refusal = StartRefusal(
+            StartRefusalCode.PROJECT_EXECUTION_LOCKED,
+            f"Another Orch execution already holds this project's execution lock (run "
+            f"'{exc.lock.run_id}', acquired {exc.lock.acquired_at}). If a previous 'orch start' crashed "
+            f"without cleaning up, run 'orch recover {exc.lock.run_id}' first.",
+        )
+        blocked_eligibility = dataclasses.replace(eligibility, refusals=(refusal,), execution_order=None)
+        return StartOutcome(started=False, eligibility=blocked_eligibility, run=None)
 
-            action = step.proposed_action_type
-            if action == ActionType.READ_FILE:
-                _execute_read_step(loaded.root, step)
-                context.run = _mark_step(context.run, step.step_id, status=StepStatus.SUCCEEDED, completed_at=_utc_now_iso())
+    # `final_run` is set to the run's LAST persisted state on every normal
+    # (in-process) exit path below -- success, a handled failure, or a
+    # handled cancellation -- and is what `finally` inspects to decide
+    # whether the project is actually safe to unlock. It stays `None` only
+    # if an UNEXPECTED exception escapes all of the handling below (a bug,
+    # not a modeled outcome).
+    #
+    # `execution_started` distinguishes two very different reasons
+    # `final_run` might still be `None`: PRE-EXECUTION LOCK-RELEASE WINDOW
+    # -- if `create_run_from_plan`/the first two `save_run` calls
+    # themselves raise (e.g. `RunStateWriteError` from a disk-full/
+    # permission failure), NOTHING has mutated the project and NO durable
+    # `RunRecord` for this `run_id` was ever fully persisted -- the step
+    # loop below never even started. Leaving the lock held in that case
+    # would be worse than useless: `orch recover <run_id>` could never
+    # find a `RunRecord` to act on, permanently blocking this project with
+    # no path to resolution at all. So `finally` releases the lock THIS
+    # run itself just acquired when `execution_started` is still `False`
+    # -- there is no unresolved project mutation to protect. Once
+    # `execution_started` becomes `True` (a durable `RUNNING` `RunRecord`
+    # now exists and the step loop is about to begin), any further
+    # unmodeled exception instead fails closed exactly as before: it is no
+    # longer provable that nothing was mutated, and `orch recover` can now
+    # actually find this run's `RunRecord`.
+    final_run: RunRecord | None = None
+    execution_started = False
+    try:
+        run = create_run_from_plan(persisted, preflight, run_id=run_id)
+        save_run(loaded.orch_dir, run)
+        run = dataclasses.replace(run, status=transition_run(run.status, RunStatus.RUNNING), started_at=_utc_now_iso())
+        save_run(loaded.orch_dir, run)
+        execution_started = True
+
+        context = _RunExecutionContext(
+            loaded=loaded,
+            run=run,
+            eligibility=eligibility,
+            expected_fingerprint=preflight.current_fingerprint,
+            change_generators=resolved_generators,
+            config=resolved_config,
+            command_timeout_seconds=command_timeout_seconds,
+            change_generation_timeout_seconds=change_generation_timeout_seconds,
+            max_context_bytes=max_context_bytes,
+        )
+
+        try:
+            for step in execution_order:
+                context.run = _mark_step(context.run, step.step_id, status=StepStatus.RUNNING, started_at=_utc_now_iso(), set_current=True)
                 context.save()
-            elif action in _MUTATION_ACTION_TYPES:
-                _execute_mutation_step(context, persisted.plan, step)
-            elif action in _COMMAND_ACTION_TYPES:
-                _execute_command_step(context, step)
-            else:  # pragma: no cover -- excluded by check_start_eligibility before a run ever starts
-                raise _StepExecutionFailed(f"Unsupported action type reached the executor: {action.value}")
-    except KeyboardInterrupt:
-        return _finish_with_cancellation(context)
-    except (_StepExecutionFailed, _StaleFingerprintDetected) as exc:
-        return _finish_with_failure(context, str(exc))
 
-    context.run = dataclasses.replace(
-        context.run, status=transition_run(context.run.status, RunStatus.SUCCEEDED), completed_at=_utc_now_iso()
-    )
-    context.save()
-    return StartOutcome(started=True, eligibility=eligibility, run=context.run)
+                action = step.proposed_action_type
+                if action == ActionType.READ_FILE:
+                    _execute_read_step(loaded.root, step)
+                    context.run = _mark_step(context.run, step.step_id, status=StepStatus.SUCCEEDED, completed_at=_utc_now_iso())
+                    context.save()
+                elif action in _MUTATION_ACTION_TYPES:
+                    _execute_mutation_step(context, persisted.plan, step)
+                elif action in _COMMAND_ACTION_TYPES:
+                    _execute_command_step(context, step)
+                else:  # pragma: no cover -- excluded by check_start_eligibility before a run ever starts
+                    raise _StepExecutionFailed(f"Unsupported action type reached the executor: {action.value}")
+        except KeyboardInterrupt:
+            outcome = _finish_with_cancellation(context)
+            final_run = outcome.run
+            return outcome
+        except (_StepExecutionFailed, _StaleFingerprintDetected) as exc:
+            outcome = _finish_with_failure(context, str(exc))
+            final_run = outcome.run
+            return outcome
+
+        context.run = dataclasses.replace(
+            context.run, status=transition_run(context.run.status, RunStatus.SUCCEEDED), completed_at=_utc_now_iso()
+        )
+        context.save()
+        final_run = context.run
+        return StartOutcome(started=True, eligibility=eligibility, run=context.run)
+    finally:
+        # NEVER an unconditional release: a NORMAL (in-process) failure or
+        # cancellation whose own rollback did NOT fully complete (some
+        # Orch-applied file's `rollback_status` is still `FAILED`) leaves
+        # the project in exactly the same unresolved state a hard crash
+        # would -- the lock must stay held so a subsequent `orch start`
+        # still refuses (`PROJECT_EXECUTION_LOCKED`) until `orch recover`
+        # resolves it, exactly like the hard-crash case. `final_run` is
+        # `None` only for an unexpected exception this function did not
+        # model -- fail closed there too (leave it locked) rather than
+        # guess it is safe to release. See `orch.run_summary.summarize_file_changes`:
+        # `RESTORATION_INCOMPLETE` is the ONLY outcome that blocks release;
+        # `NO_CHANGES`/`RESTORED`/`RETAINED` (a successful run's INTENDED
+        # changes, never rolled back) all mean nothing is left unresolved.
+        #
+        # A HARD process kill bypasses this `finally` entirely and leaves
+        # the lock in place on purpose -- that is the durable signal `orch
+        # recover` looks for (see `orch.execution_lock`'s module
+        # docstring). A failure to remove our own lock file here (e.g. a
+        # transient OSError) is deliberately swallowed rather than masking
+        # the run's real outcome -- it just leaves the project locked,
+        # which is the safe (fails-closed) direction.
+        if final_run is not None:
+            safe_to_release = summarize_file_changes(final_run).outcome != FileChangeOutcome.RESTORATION_INCOMPLETE
+        else:
+            # No modeled outcome was ever produced -- see "PRE-EXECUTION
+            # LOCK-RELEASE WINDOW" above. Safe to release ONLY if the
+            # unexpected exception happened before the step loop could
+            # possibly have mutated anything; otherwise fail closed.
+            safe_to_release = not execution_started
+        if safe_to_release:
+            try:
+                release_execution_lock(loaded.orch_dir, run_id=run_id)
+            except (ExecutionLockOwnershipError, OSError):
+                pass

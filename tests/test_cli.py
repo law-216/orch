@@ -1278,3 +1278,260 @@ def test_start_never_raises_orch_error_as_traceback(initialized_project: Path, c
     captured = capsys.readouterr()
     assert "Traceback" not in captured.out
     assert "Traceback" not in captured.err
+
+
+# ---------------------------------------------------------------------------
+# orch recover
+# ---------------------------------------------------------------------------
+
+
+def _recovery_outcome(
+    *,
+    attempted: bool,
+    run=None,
+    refusals=(),
+    recovered_paths=(),
+    already_resolved_paths=(),
+    manual_attention_paths=(),
+    lock_released=False,
+    message="",
+):
+    from orch.crash_recovery import RecoveryEligibility, RecoveryOutcome
+
+    return RecoveryOutcome(
+        attempted=attempted,
+        eligibility=RecoveryEligibility(run=run, refusals=refusals),
+        run=run,
+        recovered_paths=recovered_paths,
+        already_resolved_paths=already_resolved_paths,
+        manual_attention_paths=manual_attention_paths,
+        lock_released=lock_released,
+        message=message,
+    )
+
+
+def test_recover_two_arg_form_path_then_run_id(initialized_project: Path, monkeypatch):
+    from orch.run_model import RunStatus
+
+    received: dict[str, object] = {}
+
+    def _fake_recover_run(target, run_id, **kwargs):
+        received["target"] = target
+        received["run_id"] = run_id
+        run = _run_record(status=RunStatus.FAILED, step_statuses={})
+        return _recovery_outcome(attempted=True, run=run, recovered_paths=("a.py",))
+
+    monkeypatch.setattr(cli, "recover_run", _fake_recover_run)
+
+    exit_code = main(["recover", str(initialized_project), "run-abc123"])
+
+    assert exit_code == cli.EXIT_RECOVER_SUCCEEDED
+    assert str(received["target"]) == str(initialized_project)
+    assert received["run_id"] == "run-abc123"
+
+
+def test_recover_one_arg_form_uses_cwd(initialized_project: Path, monkeypatch):
+    from orch.run_model import RunStatus
+
+    monkeypatch.chdir(initialized_project)
+    run = _run_record(status=RunStatus.FAILED, step_statuses={})
+    monkeypatch.setattr(
+        cli, "recover_run", lambda target, run_id, **k: _recovery_outcome(attempted=True, run=run)
+    )
+
+    exit_code = main(["recover", "run-abc123"])
+
+    assert exit_code == cli.EXIT_RECOVER_NOT_NEEDED
+
+
+def test_recover_refusal_exits_with_refused_code_and_no_traceback(initialized_project: Path, capsys, monkeypatch):
+    from orch.crash_recovery import RecoveryRefusal, RecoveryRefusalCode
+
+    monkeypatch.setattr(
+        cli,
+        "recover_run",
+        lambda target, run_id, **k: _recovery_outcome(
+            attempted=False,
+            refusals=(RecoveryRefusal(RecoveryRefusalCode.RUN_NOT_FOUND, "No saved run with ID 'missing'."),),
+        ),
+    )
+
+    exit_code = main(["recover", str(initialized_project), "missing"])
+
+    assert exit_code == cli.EXIT_RECOVER_REFUSED
+    captured = capsys.readouterr()
+    assert "recovery refused" in captured.out.lower()
+    assert "no files were changed" in captured.out.lower()
+    assert "No saved run with ID 'missing'" in captured.out
+    assert "Traceback" not in captured.out
+
+
+def test_recover_success_reports_succeeded_exit_code_and_restored_files(initialized_project: Path, capsys, monkeypatch):
+    from orch.run_model import RunStatus, StepStatus
+
+    run = _run_record(status=RunStatus.FAILED, step_statuses={"s2": StepStatus.FAILED}, error_message="Execution was interrupted.")
+    monkeypatch.setattr(
+        cli,
+        "recover_run",
+        lambda target, run_id, **k: _recovery_outcome(
+            attempted=True, run=run, recovered_paths=("tests/test_converter.py",), lock_released=True
+        ),
+    )
+
+    exit_code = main(["recover", str(initialized_project), "run-abc123"])
+
+    assert exit_code == cli.EXIT_RECOVER_SUCCEEDED
+    captured = capsys.readouterr()
+    assert "Restored tests/test_converter.py" in captured.out
+    assert "Project restored" in captured.out
+    assert "Execution lock released" in captured.out
+    assert "remains failed/interrupted" in captured.out
+    assert "Traceback" not in captured.out
+
+
+def test_recover_not_needed_when_nothing_to_do(initialized_project: Path, capsys, monkeypatch):
+    from orch.run_model import RunStatus
+
+    run = _run_record(status=RunStatus.SUCCEEDED, step_statuses={})
+    monkeypatch.setattr(
+        cli,
+        "recover_run",
+        lambda target, run_id, **k: _recovery_outcome(
+            attempted=True, run=run, message="Run already succeeded; its changes were retained, not rolled back."
+        ),
+    )
+
+    exit_code = main(["recover", str(initialized_project), "run-abc123"])
+
+    assert exit_code == cli.EXIT_RECOVER_NOT_NEEDED
+    captured = capsys.readouterr()
+    assert "No project file recovery was needed" in captured.out
+    assert "succeeded; its changes remain in place" in captured.out
+
+
+def test_recover_incomplete_reports_manual_attention_and_distinct_exit_code(initialized_project: Path, capsys, monkeypatch):
+    from orch.run_model import RunStatus, StepStatus
+
+    run = _run_record(status=RunStatus.FAILED, step_statuses={"s2": StepStatus.FAILED})
+    monkeypatch.setattr(
+        cli,
+        "recover_run",
+        lambda target, run_id, **k: _recovery_outcome(
+            attempted=True,
+            run=run,
+            recovered_paths=("a.py",),
+            manual_attention_paths=("b.py",),
+            lock_released=False,
+        ),
+    )
+
+    exit_code = main(["recover", str(initialized_project), "run-abc123"])
+
+    assert exit_code == cli.EXIT_RECOVER_INCOMPLETE
+    captured = capsys.readouterr()
+    assert "Restored a.py" in captured.out
+    assert "Could not safely restore b.py" in captured.out
+    assert "Manual attention required" in captured.out
+    assert "will not start another run" in captured.out.lower()
+    assert "Traceback" not in captured.out
+
+
+def test_recover_never_raises_orch_error_as_traceback(initialized_project: Path, capsys, monkeypatch):
+    from orch.errors import RunNotFoundError
+
+    def _raise(target, run_id, **k):
+        raise RunNotFoundError(f"No saved run with ID '{run_id}'.")
+
+    monkeypatch.setattr(cli, "recover_run", _raise)
+
+    exit_code = main(["recover", str(initialized_project), "missing-run"])
+
+    assert exit_code == cli.EXIT_RECOVER_REFUSED
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.out
+    assert "Traceback" not in captured.err
+
+
+def test_recover_refuses_with_clear_message_when_owner_process_is_alive(
+    initialized_project: Path, capsys, monkeypatch
+):
+    from orch.crash_recovery import RecoveryRefusal, RecoveryRefusalCode
+
+    monkeypatch.setattr(
+        cli,
+        "recover_run",
+        lambda target, run_id, **k: _recovery_outcome(
+            attempted=False,
+            refusals=(
+                RecoveryRefusal(
+                    RecoveryRefusalCode.OWNER_PROCESS_ALIVE,
+                    "Run 'abc123' is still owned by an active Orch process (process 4242). "
+                    "Refusing recovery -- no files were changed.",
+                ),
+            ),
+        ),
+    )
+
+    exit_code = main(["recover", str(initialized_project), "abc123"])
+
+    assert exit_code == cli.EXIT_RECOVER_REFUSED
+    captured = capsys.readouterr()
+    assert "still owned by an active Orch process" in captured.out
+    assert "no files were changed" in captured.out.lower()
+    assert "Traceback" not in captured.out
+
+
+def test_recover_refuses_with_clear_message_for_concurrent_recovery(initialized_project: Path, capsys, monkeypatch):
+    from orch.crash_recovery import RecoveryRefusal, RecoveryRefusalCode
+
+    monkeypatch.setattr(
+        cli,
+        "recover_run",
+        lambda target, run_id, **k: _recovery_outcome(
+            attempted=False,
+            refusals=(
+                RecoveryRefusal(
+                    RecoveryRefusalCode.RECOVERY_ALREADY_IN_PROGRESS,
+                    "Another Orch recovery is already in progress for this project (process 4243, "
+                    "recovering run 'abc123').",
+                ),
+            ),
+        ),
+    )
+
+    exit_code = main(["recover", str(initialized_project), "abc123"])
+
+    assert exit_code == cli.EXIT_RECOVER_REFUSED
+    captured = capsys.readouterr()
+    assert "already in progress" in captured.out.lower()
+    assert "Traceback" not in captured.out
+
+
+def test_recover_refuses_with_clear_message_when_owner_liveness_is_unknown(
+    initialized_project: Path, capsys, monkeypatch
+):
+    from orch.crash_recovery import RecoveryRefusal, RecoveryRefusalCode
+
+    monkeypatch.setattr(
+        cli,
+        "recover_run",
+        lambda target, run_id, **k: _recovery_outcome(
+            attempted=False,
+            refusals=(
+                RecoveryRefusal(
+                    RecoveryRefusalCode.OWNER_LIVENESS_UNKNOWN,
+                    "Orch could not determine whether the process that owns run 'abc123' "
+                    "(process 4242 on host 'other-machine') has stopped. Refusing automatic recovery "
+                    "rather than act underneath a possibly still-active execution.",
+                ),
+            ),
+        ),
+    )
+
+    exit_code = main(["recover", str(initialized_project), "abc123"])
+
+    assert exit_code == cli.EXIT_RECOVER_REFUSED
+    captured = capsys.readouterr()
+    assert "could not determine whether the process" in captured.out.lower()
+    assert "no files were changed" in captured.out.lower()
+    assert "Traceback" not in captured.out
