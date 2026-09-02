@@ -1100,10 +1100,18 @@ def _cmd_orchestrate(args: argparse.Namespace) -> int:
     print(f"Orch Orchestration -- bounded, automatic manager/worker iterations (max {args.max_iterations}).")
     print("Stops at goal-complete, a question, an approval pause, a provider pause, or the iteration limit.")
     print("Never spends paid provider usage automatically.")
+    if args.confirm_auto_reload_off:
+        print(
+            "--confirm-auto-reload-off supplied: a real Codex-CLI manager/worker-fallback call may "
+            "proceed under the narrower NO_PAID_FALLBACK policy if every other condition is met."
+        )
     print()
 
     try:
-        session = run_orchestration_cycle(target, goal, max_iterations=args.max_iterations)
+        session = run_orchestration_cycle(
+            target, goal, max_iterations=args.max_iterations,
+            human_auto_reload_confirmed_off=args.confirm_auto_reload_off,
+        )
     except OrchestrationClaimHeldError as exc:
         print(f"Orch could not start a new orchestration: {exc}", file=sys.stderr)
         print("Another Orch operation is already in progress for this project. Retry shortly.", file=sys.stderr)
@@ -1131,7 +1139,9 @@ def _cmd_orchestrate_resume(args: argparse.Namespace) -> int:
         orchestration_id = args.orchestration_id
 
     try:
-        outcome: ResumeOrchestrationOutcome = resume_orchestration_cycle(target, orchestration_id)
+        outcome: ResumeOrchestrationOutcome = resume_orchestration_cycle(
+            target, orchestration_id, human_auto_reload_confirmed_off=args.confirm_auto_reload_off,
+        )
     except OrchError as exc:
         print(f"Orch could not resume this orchestration: {exc}", file=sys.stderr)
         return EXIT_ORCHESTRATE_RESUME_REFUSED
@@ -1411,6 +1421,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MAX_ITERATIONS,
         help=f"Maximum bounded iterations (default {DEFAULT_MAX_ITERATIONS}, hard-capped at {MAX_ITERATIONS_HARD_CAP}).",
     )
+    orchestrate_parser.add_argument(
+        "--confirm-auto-reload-off",
+        action="store_true",
+        default=False,
+        help=(
+            "Explicit, THIS-INVOCATION-ONLY human confirmation that automatic reload/auto-top-up is "
+            "OFF on your OpenAI/ChatGPT account. Required to let a real Codex-CLI-backed manager call "
+            "(and a real Codex worker-fallback call) proceed under the narrower NO_PAID_FALLBACK "
+            "policy instead of the stricter default. Never inferred, never remembered between "
+            "invocations -- you must pass this again every time you want it to apply."
+        ),
+    )
     orchestrate_parser.set_defaults(func=_cmd_orchestrate)
 
     orchestrate_resume_parser = subparsers.add_parser(
@@ -1424,6 +1446,12 @@ def build_parser() -> argparse.ArgumentParser:
     orchestrate_resume_parser.add_argument(
         "orchestration_id", nargs="?", default=None,
         help="The orchestration session ID to resume, when the first argument was a project path instead.",
+    )
+    orchestrate_resume_parser.add_argument(
+        "--confirm-auto-reload-off",
+        action="store_true",
+        default=False,
+        help="See 'orch orchestrate --confirm-auto-reload-off' -- must be re-supplied on every resume that needs it.",
     )
     orchestrate_resume_parser.set_defaults(func=_cmd_orchestrate_resume)
 

@@ -120,10 +120,21 @@ class _RecordingRunner:
         return self.completed
 
 
+def _always_safe_auth_checker(**kwargs) -> tuple[bool, str, dict[str, object]]:
+    """See `tests/test_provider_claude.py`'s identical helper -- this test
+    file's `runner` fake is single-response, so `ClaudeCodeAnalyzer`'s
+    always-on subscription-auth preflight (see that class's "AUTH_CHECKER")
+    needs a deterministic fake here too, not the real `claude auth status`
+    checker.
+    """
+    return True, "", {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "pro"}
+
+
 def _make_analyzer(completed: subprocess.CompletedProcess[str]) -> ClaudeCodeAnalyzer:
     return ClaudeCodeAnalyzer(
         which=lambda name: "C:/fake/claude.exe",
         runner=_RecordingRunner(completed),
+        auth_checker=_always_safe_auth_checker,
         subscription_only=True,
     )
 

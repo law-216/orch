@@ -136,6 +136,13 @@ class OrchestrationEventType(str, Enum):
     HUMAN_INPUT_RECEIVED = "human_input_received"
     ITERATION_LIMIT_REACHED = "iteration_limit_reached"
     DUPLICATE_TASK_STOPPED = "duplicate_task_stopped"
+    # See `orch.providers.codex_account.NoPaidFallbackContext` / `orch
+    # orchestrate --confirm-auto-reload-off`: recorded ONCE, at the start
+    # of a drive that received this flag, so a human confirmation is
+    # visible in this session's own audit trail -- never a substitute for
+    # re-supplying it on every real-provider-invoking call; the flag
+    # itself is never persisted anywhere, only the FACT that it was given.
+    AUTO_RELOAD_CONFIRMATION_SUPPLIED = "auto_reload_confirmation_supplied"
 
 
 _EVENT_ALLOWED_KEYS: frozenset[str] = frozenset({"event_type", "at", "summary", "detail"})

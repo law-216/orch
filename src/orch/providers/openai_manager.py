@@ -88,6 +88,7 @@ class OpenAIManagerProvider(ManagerProvider):
         env_provider: Callable[[], Mapping[str, str]] | None = None,
         subscription_only: bool = True,
         allow_paid_fallback: bool = False,
+        human_auto_reload_confirmed_off: bool = False,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         max_snapshot_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES,
     ) -> None:
@@ -101,6 +102,12 @@ class OpenAIManagerProvider(ManagerProvider):
         self._env_provider = env_provider or (lambda: os.environ)
         self.subscription_only = subscription_only
         self.allow_paid_fallback = allow_paid_fallback
+        # See `CodexAnalyzer`'s identical parameter -- a HUMAN-supplied,
+        # session-scoped assertion (never inferred/AI-supplied/permanent)
+        # that switches this adapter's billing decision to the narrower
+        # NO_PAID_FALLBACK policy. Defaults to False: the strict classifier
+        # remains the default, unchanged, unless explicitly opted into.
+        self.human_auto_reload_confirmed_off = human_auto_reload_confirmed_off
         self.timeout_seconds = timeout_seconds
         self.max_snapshot_bytes = max_snapshot_bytes
 
@@ -146,6 +153,7 @@ class OpenAIManagerProvider(ManagerProvider):
             executable=executable, cwd=cwd, env=env, runner=self._runner,
             timeout_seconds=self.timeout_seconds, subscription_only=True,
             allow_paid_fallback=self.allow_paid_fallback, popen_factory=self._popen_factory,
+            human_auto_reload_confirmed_off=self.human_auto_reload_confirmed_off,
         )
         if result.proceed:
             return None

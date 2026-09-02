@@ -470,16 +470,22 @@ def _clamp_max_iterations(value: int) -> int:
     return value
 
 
-def _default_manager() -> ManagerProvider:
+def _default_manager(*, human_auto_reload_confirmed_off: bool = False) -> ManagerProvider:
     """Orch's default manager provider -- OpenAI/ChatGPT via the Codex CLI
     transport (see `orch.providers.openai_manager`). A local import avoids
     an unconditional dependency on the Codex-CLI-backed adapter for every
     caller of this module (mirrors `orch.project_init.build_provider_chain`'s
     lazy provider construction).
+
+    `human_auto_reload_confirmed_off` is forwarded verbatim to
+    `OpenAIManagerProvider` -- see that class's identical constructor
+    parameter and `run_orchestration_cycle`'s `--confirm-auto-reload-off`
+    wiring. Defaults to False (this adapter's own strict default,
+    unchanged) when the caller does not explicitly opt in.
     """
     from orch.providers.openai_manager import OpenAIManagerProvider
 
-    return OpenAIManagerProvider()
+    return OpenAIManagerProvider(human_auto_reload_confirmed_off=human_auto_reload_confirmed_off)
 
 
 def _is_provider_wait_status(status: ProviderStatus) -> bool:
@@ -675,6 +681,11 @@ class _DriveEnv:
     planning_timeout_seconds: float
     command_timeout_seconds: float
     change_generation_timeout_seconds: float
+    # See module docstring's `--confirm-auto-reload-off` wiring: forwarded
+    # ONLY to a Codex worker-fallback analyzer built here when
+    # `worker_plan_analyzers` was not caller-supplied -- never persisted,
+    # never inferred, defaults to False (unchanged strict behavior).
+    human_auto_reload_confirmed_off: bool = False
 
 
 def _drive(ctx: _Ctx, env: _DriveEnv) -> OrchestrationSession:
@@ -811,12 +822,26 @@ def _advance_worker_completed(ctx: _Ctx, env: _DriveEnv, last: IterationRecord) 
     ctx.add_event(OrchestrationEventType.WORKER_REQUESTED, "Asking the worker to propose an implementation.", task_id=task.task_id)
     ctx.save()
 
-    resolved_worker_analyzers = env.worker_plan_analyzers if env.worker_plan_analyzers is not None else build_provider_chain(env.config)
+    resolved_worker_analyzers = (
+        env.worker_plan_analyzers
+        if env.worker_plan_analyzers is not None
+        else build_provider_chain(env.config, human_auto_reload_confirmed_off=env.human_auto_reload_confirmed_off)
+    )
     routed = run_planning_with_fallback(
         planning_session, analyzers=resolved_worker_analyzers, config=env.config, timeout_seconds=env.planning_timeout_seconds
     )
     worker_provider_name = routed.provider_name or (resolved_worker_analyzers[0].name if resolved_worker_analyzers else "")
-    _record_usage(ctx, provider=worker_provider_name, role="worker", invocation_type="plan", outcome=routed.status)
+    # Record EVERY provider attempt the router made for this call (see
+    # `orch.worker_result`'s "provider_attempts"/"fallback_reason"), not
+    # just the winner -- so `session.provider_usage` is a complete,
+    # chronological audit trail a GUI can render as "Claude usage
+    # unavailable -> Codex fallback -> Codex used successfully" without
+    # parsing any log.
+    if routed.attempts:
+        for attempt in routed.attempts:
+            _record_usage(ctx, provider=attempt.provider_name, role="worker", invocation_type="plan", outcome=attempt.status)
+    else:
+        _record_usage(ctx, provider=worker_provider_name, role="worker", invocation_type="plan", outcome=routed.status)
 
     if _is_provider_wait_status(routed.status):
         _enter_provider_wait(ctx, role="worker", provider=worker_provider_name, invocation_type="plan", status=routed.status, reason=routed.message)
@@ -1173,6 +1198,7 @@ def run_orchestration_cycle(
     planning_timeout_seconds: float = 120.0,
     command_timeout_seconds: float = DEFAULT_COMMAND_TIMEOUT_SECONDS,
     change_generation_timeout_seconds: float = DEFAULT_CHANGE_GENERATION_TIMEOUT_SECONDS,
+    human_auto_reload_confirmed_off: bool = False,
     process_liveness_checker=check_process_liveness,
 ) -> OrchestrationSession:
     """Start a NEW bounded orchestration session and drive it as far as it
@@ -1202,6 +1228,18 @@ def run_orchestration_cycle(
     planning/change-generation calls -- this is how tests inject scripted
     providers without ever invoking a real one.
 
+    `human_auto_reload_confirmed_off` is a HUMAN-supplied, THIS-INVOCATION-ONLY
+    assertion (never inferred, never AI-supplied, never persisted -- see
+    `orch.providers.codex_account.NoPaidFallbackContext`) that the human
+    has confirmed automatic reload/auto-top-up is off on their account.
+    Forwarded to the DEFAULT manager (only when `manager` was not
+    caller-supplied) and to a DEFAULT Codex worker-fallback analyzer (only
+    when `worker_plan_analyzers` was not caller-supplied) -- switching
+    their billing decision from the strict multi-bucket classifier to the
+    narrower NO_PAID_FALLBACK policy for real Codex-CLI calls. Defaults to
+    False: nothing about this call's behavior changes unless a caller (see
+    `orch orchestrate --confirm-auto-reload-off`) explicitly opts in.
+
     Acquires the SAME shared project operation claim `resume_orchestration_cycle`
     uses, and holds it for its ENTIRE drive (see module docstring
     "ORCHESTRATION-SESSION CONCURRENCY CLAIM" -- this override note
@@ -1217,7 +1255,7 @@ def run_orchestration_cycle(
     """
     loaded = load_initialized_project(project_root)
     resolved_config = config if config is not None else load_config()
-    resolved_manager = manager if manager is not None else _default_manager()
+    resolved_manager = manager if manager is not None else _default_manager(human_auto_reload_confirmed_off=human_auto_reload_confirmed_off)
     resolved_engine = engine if engine is not None else PermissionEngine(loaded.root)
 
     orchestration_id = new_orchestration_id()
@@ -1232,6 +1270,11 @@ def run_orchestration_cycle(
             original_goal=goal, max_iterations=_clamp_max_iterations(max_iterations),
         )
         ctx = _Ctx(orch_dir=loaded.orch_dir, session=session)
+        if human_auto_reload_confirmed_off:
+            ctx.add_event(
+                OrchestrationEventType.AUTO_RELOAD_CONFIRMATION_SUPPLIED,
+                "Human confirmed automatic reload/auto-top-up is OFF for this invocation.",
+            )
         ctx.save()
 
         env = _DriveEnv(
@@ -1239,6 +1282,7 @@ def run_orchestration_cycle(
             worker_plan_analyzers=worker_plan_analyzers, worker_change_generators=worker_change_generators,
             manager_timeout_seconds=manager_timeout_seconds, planning_timeout_seconds=planning_timeout_seconds,
             command_timeout_seconds=command_timeout_seconds, change_generation_timeout_seconds=change_generation_timeout_seconds,
+            human_auto_reload_confirmed_off=human_auto_reload_confirmed_off,
         )
         return _drive(ctx, env)
     finally:
@@ -1309,11 +1353,20 @@ def resume_orchestration_cycle(
     planning_timeout_seconds: float = 120.0,
     command_timeout_seconds: float = DEFAULT_COMMAND_TIMEOUT_SECONDS,
     change_generation_timeout_seconds: float = DEFAULT_CHANGE_GENERATION_TIMEOUT_SECONDS,
+    human_auto_reload_confirmed_off: bool = False,
     process_liveness_checker=check_process_liveness,
 ) -> ResumeOrchestrationOutcome:
     """Continue an EXISTING orchestration session from exactly its last
     durable stage -- see module docstring. Never re-asks for the original
     goal (loaded from the session); never repeats a completed stage.
+
+    `human_auto_reload_confirmed_off` mirrors `run_orchestration_cycle`'s
+    identical parameter exactly -- a HUMAN-supplied, THIS-INVOCATION-ONLY
+    assertion, never persisted in `OrchestrationSession` itself. A resumed
+    session that needs another real Codex-CLI call (manager or Codex
+    worker-fallback) must have this re-supplied on EVERY resume call that
+    wants it; it is never carried over automatically from the original
+    `orch orchestrate` invocation.
 
     Validates, in order, before ever acquiring the operation claim: the
     session exists and parses; project identity; self-repository safety;
@@ -1378,7 +1431,7 @@ def resume_orchestration_cycle(
             return ResumeOrchestrationOutcome(resumed=False, refusals=(refusal,), session=fresh_session)
 
         resolved_config = config if config is not None else load_config()
-        resolved_manager = manager if manager is not None else _default_manager()
+        resolved_manager = manager if manager is not None else _default_manager(human_auto_reload_confirmed_off=human_auto_reload_confirmed_off)
         resolved_engine = engine if engine is not None else PermissionEngine(loaded.root)
 
         ctx = _Ctx(orch_dir=loaded.orch_dir, session=fresh_session)
@@ -1386,6 +1439,11 @@ def resume_orchestration_cycle(
         ctx.add_event(OrchestrationEventType.ORCHESTRATION_RESUMED, "Orchestration resumed.")
         if was_provider_wait:
             ctx.add_event(OrchestrationEventType.PROVIDER_WAIT_RESOLVED, "Retrying the paused provider call.")
+        if human_auto_reload_confirmed_off:
+            ctx.add_event(
+                OrchestrationEventType.AUTO_RELOAD_CONFIRMATION_SUPPLIED,
+                "Human confirmed automatic reload/auto-top-up is OFF for this invocation.",
+            )
         ctx.save()
 
         env = _DriveEnv(
@@ -1393,6 +1451,7 @@ def resume_orchestration_cycle(
             worker_plan_analyzers=worker_plan_analyzers, worker_change_generators=worker_change_generators,
             manager_timeout_seconds=manager_timeout_seconds, planning_timeout_seconds=planning_timeout_seconds,
             command_timeout_seconds=command_timeout_seconds, change_generation_timeout_seconds=change_generation_timeout_seconds,
+            human_auto_reload_confirmed_off=human_auto_reload_confirmed_off,
         )
         final_session = _drive(ctx, env)
         return ResumeOrchestrationOutcome(resumed=True, refusals=(), session=final_session)

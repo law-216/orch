@@ -701,32 +701,216 @@ def classify_account_rate_limits(result: AccountRateLimitResult) -> BillingPrefl
     return BillingPreflightResult(proceed=True)
 
 
-def run_billing_preflight(
+# ---------------------------------------------------------------------------
+# NO_PAID_FALLBACK POLICY -- a DISTINCT question from
+# `classify_account_rate_limits`'s "can Orch identify the exact internal
+# subscription bucket a request would use?". This policy instead asks:
+# "can this request silently result in ADDITIONAL PAID USAGE at all?" --
+# see the "No-Paid-Fallback Guard + Live Orchestration Readiness"
+# milestone. The two are never conflated: the strict classifier stays
+# fully available and unweakened (`classify_account_rate_limits`,
+# `run_billing_preflight`'s default behavior); this is an explicit,
+# separately-invoked, narrower policy for first-live-test readiness only.
+#
+# The reasoning this policy relies on, spelled out (never overstated):
+#   - Exact bucket certainty: UNAVAILABLE (`base_model_inference`'s
+#     `spendControlReached` can be `null` -- see module docstring
+#     "MULTI-BUCKET / MODEL-MAPPING AMBIGUITY"; this policy does NOT
+#     require every bucket to be unambiguous).
+#   - Ability for the account to silently consume EXISTING purchased
+#     credits: NONE, but ONLY because `hasCredits=False` and
+#     `balance="0"` are POSITIVELY observed on every bucket that reports
+#     credit info -- if that ever changes, this policy fails closed.
+#   - Ability to AUTOMATICALLY ACQUIRE new credits (auto-reload/auto-top-
+#     up): NOT observable via the app-server protocol at all (no field
+#     exposes it) -- prevented ONLY by a HUMAN's explicit, session-scoped
+#     confirmation that it is off (see `NoPaidFallbackContext`), never by
+#     anything Orch itself can verify from provider output.
+# This is deliberately NOT presented as stronger proof than it is.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class NoPaidFallbackContext:
+    """The one HUMAN-supplied, session-scoped fact this policy needs that
+    no provider can ever supply: whether the human has explicitly
+    confirmed, for THIS session/invocation only, that automatic reload/
+    auto-top-up is OFF on their account.
+
+    This must NEVER be inferred, NEVER supplied by an AI provider, and
+    NEVER treated as a permanent account fact -- a caller must construct a
+    fresh `NoPaidFallbackContext` for each invocation (see
+    `orch.orchestrator`'s `--confirm-auto-reload-off` CLI wiring); nothing
+    in this module persists it anywhere, and it is never read back from
+    disk. Defaults to `False` -- absence always fails closed.
+    """
+
+    human_auto_reload_confirmed_off: bool = False
+
+
+def _credits_block_reason(credits: object) -> str | None:
+    """Inspect one bucket's `credits` sub-object for the NO_PAID_FALLBACK
+    policy specifically. Returns a non-empty block reason if purchased
+    credits are present/ambiguous, or `None` if this bucket positively
+    shows zero spendable credits (or does not track credits at all, which
+    is `None`/not applicable -- see module docstring "CREDITS ARE NEVER
+    THEMSELVES A SIGNAL" for why a missing `credits` sub-object is treated
+    as "not applicable" the same way a missing `secondary` window is,
+    never as "unknown, therefore proceed").
+    """
+    if credits is None:
+        return None  # not applicable for this bucket -- nothing to check.
+    if not isinstance(credits, dict):
+        return "Codex's credit information for a rate-limit bucket was malformed."
+
+    has_credits = credits.get("hasCredits")
+    if not isinstance(has_credits, bool):
+        return "Codex's credit availability could not be positively confirmed as zero."
+    unlimited = credits.get("unlimited")
+    if not isinstance(unlimited, bool):
+        return "Codex's credit availability could not be positively confirmed as zero."
+    if unlimited:
+        return "Codex reports unlimited credit capacity on this account; this policy requires zero spendable credits."
+    if has_credits:
+        return "Codex reports purchased/flexible credits are present on this account."
+
+    balance = credits.get("balance")
+    if balance is not None and str(balance).strip() not in ("", "0", "0.0", "0.00"):
+        return f"Codex reports a non-zero credit balance ('{balance}') on this account."
+    return None
+
+
+def classify_no_paid_fallback(
+    result: AccountRateLimitResult, *, context: NoPaidFallbackContext
+) -> BillingPreflightResult:
+    """The NO_PAID_FALLBACK decision -- see module docstring. PROCEED only
+    when ALL of: the human has confirmed (THIS call) that auto-reload is
+    off; auth is positively ChatGPT (never apiKey/unknown); the plan type
+    is positively identified; the canonical rate-limit window is not
+    explicitly exhausted; and EVERY bucket that reports credit info shows
+    zero, non-unlimited credits. Never requires `spendControlReached`/
+    `rateLimitReachedType` to be unambiguous on every bucket -- that is
+    `classify_account_rate_limits`'s stricter, separate question.
+    """
+    # The human confirmation gate comes FIRST, before even inspecting
+    # provider output -- absence is fail-closed regardless of how healthy
+    # everything else looks (see module docstring "HUMAN AUTO-RELOAD
+    # CONFIRMATION").
+    if not context.human_auto_reload_confirmed_off:
+        return BillingPreflightResult(
+            proceed=False, status=ProviderStatus.BILLING_UNCERTAIN,
+            message=(
+                "Human confirmation that automatic reload/auto-top-up is OFF was not supplied for "
+                "this session; refusing to risk paid usage. This must be explicitly confirmed for "
+                "every invocation -- it is never inferred, never AI-supplied, and never a permanent "
+                "account fact."
+            ),
+        )
+
+    if not result.available:
+        return BillingPreflightResult(
+            proceed=False, status=ProviderStatus.BILLING_UNCERTAIN,
+            message=result.error or "Could not query Codex's account/rate-limit state via the app-server protocol.",
+        )
+
+    account = result.account
+    if not isinstance(account, dict):
+        return BillingPreflightResult(
+            proceed=False, status=ProviderStatus.BILLING_UNCERTAIN,
+            message="Codex's app-server did not report account information.",
+        )
+
+    account_type = account.get("type")
+    if account_type == "apiKey":
+        return BillingPreflightResult(
+            proceed=False, status=ProviderStatus.AUTH_REQUIRED,
+            message="Codex is authenticated with an API key, not a ChatGPT subscription session; Orch will not invoke it in subscription-only mode.",
+        )
+    if account_type != "chatgpt":
+        return BillingPreflightResult(
+            proceed=False, status=ProviderStatus.AUTH_REQUIRED,
+            message=f"Codex's account type ('{account_type or 'unknown'}') is not a ChatGPT subscription session.",
+        )
+
+    plan_type = account.get("planType")
+    if not isinstance(plan_type, str) or not plan_type or plan_type == "unknown":
+        return BillingPreflightResult(
+            proceed=False, status=ProviderStatus.BILLING_UNCERTAIN,
+            message="Codex could not positively identify a ChatGPT subscription plan type.",
+        )
+
+    payload = result.rate_limits_payload
+    if not isinstance(payload, dict):
+        return BillingPreflightResult(
+            proceed=False, status=ProviderStatus.BILLING_UNCERTAIN,
+            message="Codex's app-server did not report rate-limit state.",
+        )
+
+    canonical = payload.get("rateLimits")
+    if not isinstance(canonical, dict):
+        return BillingPreflightResult(
+            proceed=False, status=ProviderStatus.BILLING_UNCERTAIN,
+            message="Codex did not report a canonical rate-limit bucket to evaluate.",
+        )
+
+    # Exhaustion check -- the canonical bucket ONLY (this policy does not
+    # require multi-bucket certainty; see module docstring). A genuinely
+    # exhausted included window is a resumable wait, not a billing block.
+    if canonical.get("rateLimitReachedType") is not None:
+        return BillingPreflightResult(
+            proceed=False, status=ProviderStatus.USAGE_LIMITED,
+            message="Codex's included ChatGPT usage for this account appears to be exhausted (rate limit reached).",
+        )
+    for window_key in ("primary", "secondary"):
+        window = canonical.get(window_key)
+        if isinstance(window, dict):
+            used_percent = window.get("usedPercent")
+            if isinstance(used_percent, int) and not isinstance(used_percent, bool) and used_percent >= 100:
+                return BillingPreflightResult(
+                    proceed=False, status=ProviderStatus.USAGE_LIMITED,
+                    message="Codex's included ChatGPT usage for this account appears to be exhausted.",
+                )
+
+    # Credit check -- across the canonical bucket AND every bucket in
+    # `rateLimitsByLimitId`, if present, since different buckets may
+    # report different credit info and ANY sign of spendable credits
+    # anywhere on the account must block (see module docstring "CREDITS
+    # ARE NEVER THEMSELVES A SIGNAL" -- for THIS policy specifically,
+    # credits are the exact thing being ruled out, unlike the strict
+    # classifier which never inspects them at all).
+    by_limit_id = payload.get("rateLimitsByLimitId")
+    buckets_for_credit_check: list[object] = [canonical]
+    if isinstance(by_limit_id, dict):
+        buckets_for_credit_check.extend(by_limit_id.values())
+
+    for bucket in buckets_for_credit_check:
+        if not isinstance(bucket, dict):
+            return BillingPreflightResult(
+                proceed=False, status=ProviderStatus.BILLING_UNCERTAIN,
+                message="Codex reported a malformed rate-limit bucket.",
+            )
+        block_reason = _credits_block_reason(bucket.get("credits"))
+        if block_reason is not None:
+            return BillingPreflightResult(proceed=False, status=ProviderStatus.BILLING_UNCERTAIN, message=block_reason)
+
+    return BillingPreflightResult(proceed=True)
+
+
+def _run_doctor_auth_check(
     *,
     executable: str,
     cwd: str,
     env: dict[str, str],
     runner: Callable[..., subprocess.CompletedProcess[str]],
     timeout_seconds: float,
-    subscription_only: bool,
-    allow_paid_fallback: bool,
-    popen_factory: Callable[..., object] = subprocess.Popen,
-) -> BillingPreflightResult:
-    """Run `codex doctor --json` for auth/install safety, then (when
-    `allow_paid_fallback` is False) the app-server account/rate-limit
-    preflight for the AUTHORITATIVE usage/billing observation -- the ONE
-    shared subscription/billing safety preflight every Codex-CLI-backed
-    adapter (`CodexAnalyzer`, `OpenAIManagerProvider`) uses, so there is
-    exactly one place that decides this (see module docstring).
-
-    Returns `BillingPreflightResult(proceed=True)` immediately, without
-    running `codex doctor` OR the app-server check, when `subscription_only`
-    is False -- mirrors every adapter's existing "subscription-only mode
-    only" gating exactly.
+) -> BillingPreflightResult | None:
+    """Run `codex doctor --json` and classify auth/install safety ONLY
+    (`_classify_subscription_safety`) -- shared by `run_billing_preflight`
+    and `run_no_paid_fallback_preflight`, so both policies apply the exact
+    same cheap, already-proven auth gate before their DIFFERENT usage/
+    billing-source checks. Returns `None` when safe to proceed to that
+    next check, otherwise a `BillingPreflightResult` to return immediately.
     """
-    if not subscription_only:
-        return BillingPreflightResult(proceed=True)
-
     command = [executable, "doctor", "--json"]
     try:
         result = runner(
@@ -768,6 +952,48 @@ def run_billing_preflight(
     is_safe, reason = _classify_subscription_safety(report)
     if not is_safe:
         return BillingPreflightResult(proceed=False, status=ProviderStatus.AUTH_REQUIRED, message=reason)
+    return None
+
+
+def run_billing_preflight(
+    *,
+    executable: str,
+    cwd: str,
+    env: dict[str, str],
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+    timeout_seconds: float,
+    subscription_only: bool,
+    allow_paid_fallback: bool,
+    popen_factory: Callable[..., object] = subprocess.Popen,
+    human_auto_reload_confirmed_off: bool = False,
+) -> BillingPreflightResult:
+    """Run `codex doctor --json` for auth/install safety, then (when
+    `allow_paid_fallback` is False) the app-server account/rate-limit
+    preflight for the AUTHORITATIVE usage/billing observation -- the ONE
+    shared subscription/billing safety preflight every Codex-CLI-backed
+    adapter (`CodexAnalyzer`, `OpenAIManagerProvider`) uses, so there is
+    exactly one place that decides this (see module docstring).
+
+    Returns `BillingPreflightResult(proceed=True)` immediately, without
+    running `codex doctor` OR the app-server check, when `subscription_only`
+    is False -- mirrors every adapter's existing "subscription-only mode
+    only" gating exactly.
+
+    `human_auto_reload_confirmed_off`, when True, switches the usage/
+    billing-source decision from the STRICT, always-available
+    `classify_account_rate_limits` (proves every reported rate-limit
+    bucket is unambiguous -- see "MULTI-BUCKET / MODEL-MAPPING AMBIGUITY")
+    to the DISTINCT, narrower `classify_no_paid_fallback` (proves this
+    request cannot silently draw on paid usage -- see "NO_PAID_FALLBACK
+    POLICY"). Defaults to False, so EVERY existing caller's behavior is
+    completely unchanged unless it explicitly opts in.
+    """
+    if not subscription_only:
+        return BillingPreflightResult(proceed=True)
+
+    doctor_result = _run_doctor_auth_check(executable=executable, cwd=cwd, env=env, runner=runner, timeout_seconds=timeout_seconds)
+    if doctor_result is not None:
+        return doctor_result
 
     # ChatGPT auth alone is NOT proof the next request stays within
     # included subscription usage (see module docstring "BILLING-SOURCE
@@ -785,6 +1011,43 @@ def run_billing_preflight(
             timeout_seconds=min(timeout_seconds, APP_SERVER_PREFLIGHT_TIMEOUT_SECONDS),
             popen_factory=popen_factory,
         )
+        if human_auto_reload_confirmed_off:
+            return classify_no_paid_fallback(
+                account_result, context=NoPaidFallbackContext(human_auto_reload_confirmed_off=True)
+            )
         return classify_account_rate_limits(account_result)
 
     return BillingPreflightResult(proceed=True)
+
+
+def run_no_paid_fallback_preflight(
+    *,
+    executable: str,
+    cwd: str,
+    env: dict[str, str],
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+    timeout_seconds: float,
+    popen_factory: Callable[..., object] = subprocess.Popen,
+    human_auto_reload_confirmed_off: bool,
+) -> BillingPreflightResult:
+    """Standalone entry point for the NO_PAID_FALLBACK policy -- see module
+    docstring "NO_PAID_FALLBACK POLICY". Equivalent to calling
+    `run_billing_preflight` with `subscription_only=True,
+    allow_paid_fallback=False, human_auto_reload_confirmed_off=<given>`,
+    but named for exactly what it checks -- useful for a standalone
+    readiness check (e.g. `orch orchestrate`'s first-live-test preflight)
+    that is not tied to a specific `CodexAnalyzer`/`OpenAIManagerProvider`
+    instance's own `subscription_only`/`allow_paid_fallback` settings.
+    """
+    doctor_result = _run_doctor_auth_check(executable=executable, cwd=cwd, env=env, runner=runner, timeout_seconds=timeout_seconds)
+    if doctor_result is not None:
+        return doctor_result
+
+    account_result = query_account_rate_limits(
+        executable=executable, cwd=cwd, env=env,
+        timeout_seconds=min(timeout_seconds, APP_SERVER_PREFLIGHT_TIMEOUT_SECONDS),
+        popen_factory=popen_factory,
+    )
+    return classify_no_paid_fallback(
+        account_result, context=NoPaidFallbackContext(human_auto_reload_confirmed_off=human_auto_reload_confirmed_off)
+    )

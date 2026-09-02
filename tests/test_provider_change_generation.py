@@ -115,6 +115,15 @@ class _RecordingRunner:
         return self.completed
 
 
+def _always_safe_auth_checker(**kwargs) -> tuple[bool, str, dict[str, object]]:
+    """See `tests/test_provider_claude.py`'s identical helper -- this
+    file's `runner` fakes are single-response, so `ClaudeCodeAnalyzer`'s
+    always-on subscription-auth preflight needs a deterministic fake here
+    too, not the real `claude auth status` checker.
+    """
+    return True, "", {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "pro"}
+
+
 def _valid_change_set_payload() -> dict[str, object]:
     return {
         "step_id": "s2",
@@ -133,7 +142,7 @@ def test_claude_generate_change_set_success():
     completed = subprocess.CompletedProcess(
         args=[], returncode=0, stdout=_outer_json(result=json.dumps(_valid_change_set_payload())), stderr=""
     )
-    analyzer = ClaudeCodeAnalyzer(which=lambda name: "C:/fake/claude.exe", runner=_RecordingRunner(completed))
+    analyzer = ClaudeCodeAnalyzer(which=lambda name: "C:/fake/claude.exe", runner=_RecordingRunner(completed), auth_checker=_always_safe_auth_checker)
 
     response = analyzer.generate_change_set(_request())
 
@@ -155,7 +164,7 @@ def test_claude_generate_change_set_unavailable_without_calling_runner():
 
 def test_claude_generate_change_set_malformed_json_is_invalid_response():
     completed = subprocess.CompletedProcess(args=[], returncode=0, stdout=_outer_json(result="not json"), stderr="")
-    analyzer = ClaudeCodeAnalyzer(which=lambda name: "C:/fake/claude.exe", runner=_RecordingRunner(completed))
+    analyzer = ClaudeCodeAnalyzer(which=lambda name: "C:/fake/claude.exe", runner=_RecordingRunner(completed), auth_checker=_always_safe_auth_checker)
 
     response = analyzer.generate_change_set(_request())
 
@@ -169,7 +178,7 @@ def test_claude_generate_change_set_unknown_field_is_invalid_response():
     completed = subprocess.CompletedProcess(
         args=[], returncode=0, stdout=_outer_json(result=json.dumps(payload)), stderr=""
     )
-    analyzer = ClaudeCodeAnalyzer(which=lambda name: "C:/fake/claude.exe", runner=_RecordingRunner(completed))
+    analyzer = ClaudeCodeAnalyzer(which=lambda name: "C:/fake/claude.exe", runner=_RecordingRunner(completed), auth_checker=_always_safe_auth_checker)
 
     response = analyzer.generate_change_set(_request())
 
@@ -189,7 +198,7 @@ def test_claude_generate_change_set_wrong_step_id_still_parses_but_validator_mus
     completed = subprocess.CompletedProcess(
         args=[], returncode=0, stdout=_outer_json(result=json.dumps(payload)), stderr=""
     )
-    analyzer = ClaudeCodeAnalyzer(which=lambda name: "C:/fake/claude.exe", runner=_RecordingRunner(completed))
+    analyzer = ClaudeCodeAnalyzer(which=lambda name: "C:/fake/claude.exe", runner=_RecordingRunner(completed), auth_checker=_always_safe_auth_checker)
 
     response = analyzer.generate_change_set(_request())
 
@@ -202,7 +211,7 @@ def test_claude_generate_change_set_never_grants_write_edit_bash_tools():
         args=[], returncode=0, stdout=_outer_json(result=json.dumps(_valid_change_set_payload())), stderr=""
     )
     recorder = _RecordingRunner(completed)
-    analyzer = ClaudeCodeAnalyzer(which=lambda name: "C:/fake/claude.exe", runner=recorder)
+    analyzer = ClaudeCodeAnalyzer(which=lambda name: "C:/fake/claude.exe", runner=recorder, auth_checker=_always_safe_auth_checker)
 
     analyzer.generate_change_set(_request())
 

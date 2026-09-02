@@ -17,6 +17,7 @@ from orch.providers.claude import (
     BLOCKED_ENV_VARS_SUBSCRIPTION_ONLY,
     ClaudeCodeAnalyzer,
     build_child_environment,
+    check_claude_subscription_auth,
 )
 from orch.providers.prompt import (
     HUMAN_ANSWERS_CLOSE_DELIMITER,
@@ -100,17 +101,32 @@ class _RecordingRunner:
         return self.calls[-1]
 
 
+def _always_safe_auth_checker(**kwargs) -> tuple[bool, str, dict[str, object]]:
+    """Default `auth_checker` for tests that were not written to exercise
+    the subscription-auth preflight itself (see
+    `orch.providers.claude.ClaudeCodeAnalyzer`'s "AUTH_CHECKER") --
+    deterministically reports a positively-verified subscription session,
+    so those tests' single-response `runner` fake never needs to also
+    simulate `claude auth status --json`. Tests that DO want to exercise
+    the preflight (see the "check_claude_subscription_auth" section
+    below) pass their own `auth_checker` explicitly.
+    """
+    return True, "", {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "pro"}
+
+
 def _make_analyzer(
     *,
     runner: _RecordingRunner | None = None,
     which_result: str | None = "C:/fake/claude.exe",
     subscription_only: bool = True,
+    auth_checker=None,
     env_provider=None,
 ) -> tuple[ClaudeCodeAnalyzer, _RecordingRunner]:
     recorder = runner if runner is not None else _RecordingRunner()
     analyzer = ClaudeCodeAnalyzer(
         which=lambda name: which_result,
         runner=recorder,
+        auth_checker=auth_checker or _always_safe_auth_checker,
         subscription_only=subscription_only,
         env_provider=env_provider,
     )
@@ -1138,3 +1154,213 @@ def test_plan_command_specs_are_never_executed(basic_project: Path):
     for call in recorder.calls:
         command_str = " ".join(str(c) for c in call["command"])
         assert "rm -rf" not in command_str
+
+
+# ---------------------------------------------------------------------------
+# check_claude_subscription_auth -- read-only auth-source audit, never
+# wired into ClaudeCodeAnalyzer's own calls (see that function's
+# docstring). No real subprocess launch in any of these.
+# ---------------------------------------------------------------------------
+
+
+def _auth_status_runner(stdout: str, *, returncode: int = 0) -> _RecordingRunner:
+    return _RecordingRunner(subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=""))
+
+
+def test_check_claude_subscription_auth_recognizes_subscription_session():
+    runner = _auth_status_runner(json.dumps({
+        "loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+        "email": "user@example.com", "orgId": "org-1", "orgName": "org", "subscriptionType": "pro",
+    }))
+    is_safe, reason, details = check_claude_subscription_auth(executable="claude", cwd=".", env={}, runner=runner)
+
+    assert is_safe is True
+    assert reason == ""
+    assert details["authMethod"] == "claude.ai"
+    assert details["subscriptionType"] == "pro"
+    assert "email" not in details and "orgId" not in details  # never redacted-in
+
+
+def test_check_claude_subscription_auth_fails_closed_when_not_logged_in():
+    runner = _auth_status_runner(json.dumps({"loggedIn": False, "authMethod": None}))
+    is_safe, reason, _ = check_claude_subscription_auth(executable="claude", cwd=".", env={}, runner=runner)
+
+    assert is_safe is False
+    assert "not logged in" in reason.lower()
+
+
+def test_check_claude_subscription_auth_fails_closed_for_unrecognized_auth_method():
+    runner = _auth_status_runner(json.dumps({"loggedIn": True, "authMethod": "apiKey"}))
+    is_safe, reason, details = check_claude_subscription_auth(executable="claude", cwd=".", env={}, runner=runner)
+
+    assert is_safe is False
+    assert "apiKey" in reason
+    assert details["authMethod"] == "apiKey"
+
+
+def test_check_claude_subscription_auth_fails_closed_on_malformed_json():
+    runner = _auth_status_runner("not json {{{")
+    is_safe, reason, _ = check_claude_subscription_auth(executable="claude", cwd=".", env={}, runner=runner)
+
+    assert is_safe is False
+    assert "could not be parsed" in reason.lower()
+
+
+def test_check_claude_subscription_auth_fails_closed_when_executable_missing():
+    def _raise(*args, **kwargs):
+        raise FileNotFoundError("no such file")
+
+    is_safe, reason, _ = check_claude_subscription_auth(executable="claude", cwd=".", env={}, runner=_raise)
+
+    assert is_safe is False
+    assert "could not be launched" in reason.lower()
+
+
+def test_check_claude_subscription_auth_fails_closed_for_unrecognized_subscription_type():
+    """Item D: `authMethod` is correctly `claude.ai` (a REAL subscription
+    session), but `subscriptionType` is not on the known-included
+    allowlist -- must still fail closed, never guessed as safe.
+    """
+    runner = _auth_status_runner(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "enterprise"}))
+    is_safe, reason, details = check_claude_subscription_auth(executable="claude", cwd=".", env={}, runner=runner)
+
+    assert is_safe is False
+    assert "enterprise" in reason
+    assert details["authMethod"] == "claude.ai"  # auth source itself WAS verified
+
+
+# ---------------------------------------------------------------------------
+# ClaudeCodeAnalyzer's WIRED-IN subscription-auth preflight -- see that
+# class's "AUTH_CHECKER". Items A-G of the "One final provider-safety
+# hardening pass" milestone.
+# ---------------------------------------------------------------------------
+
+
+def _safe_checker(**kwargs):
+    return True, "", {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "pro"}
+
+
+def _not_logged_in_checker(**kwargs):
+    return False, "Claude Code is not logged in.", {"loggedIn": False, "authMethod": None, "subscriptionType": None}
+
+
+def _api_key_checker(**kwargs):
+    return False, "Claude Code's auth method ('apiKey') is not a recognized subscription session.", {"loggedIn": True, "authMethod": "apiKey", "subscriptionType": None}
+
+
+def _unknown_subscription_checker(**kwargs):
+    return False, "Claude Code's subscription type ('enterprise') is not a recognized included plan.", {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "enterprise"}
+
+
+def _malformed_checker(**kwargs):
+    return False, "Claude Code's auth-status output could not be parsed.", {}
+
+
+def test_a_valid_subscription_auth_permits_the_real_invocation(basic_project: Path):
+    inner = _valid_inner_analysis()
+    completed = subprocess.CompletedProcess(args=[], returncode=0, stdout=_outer_json(result=json.dumps(inner)), stderr="")
+    recorder = _RecordingRunner(completed)
+    analyzer, recorder = _make_analyzer(runner=recorder, auth_checker=_safe_checker)
+    snapshot = build_project_snapshot(basic_project)
+
+    response = analyzer.analyze(AnalysisRequest(snapshot=snapshot))
+
+    assert response.status == ProviderStatus.SUCCESS
+    assert len(recorder.calls) == 1  # the real `-p ...` invocation happened
+
+
+def test_b_not_logged_in_blocks_the_real_invocation(basic_project: Path):
+    recorder = _RecordingRunner()
+    analyzer, recorder = _make_analyzer(runner=recorder, auth_checker=_not_logged_in_checker)
+    snapshot = build_project_snapshot(basic_project)
+
+    response = analyzer.analyze(AnalysisRequest(snapshot=snapshot))
+
+    assert response.status == ProviderStatus.AUTH_REQUIRED
+    assert recorder.calls == []  # no real Claude invocation was ever made
+
+
+def test_c_api_key_auth_blocks_the_real_invocation(basic_project: Path):
+    recorder = _RecordingRunner()
+    analyzer, recorder = _make_analyzer(runner=recorder, auth_checker=_api_key_checker)
+    snapshot = build_project_snapshot(basic_project)
+
+    response = analyzer.analyze(AnalysisRequest(snapshot=snapshot))
+
+    assert response.status == ProviderStatus.AUTH_REQUIRED
+    assert recorder.calls == []
+
+
+def test_d_unrecognized_subscription_type_fails_closed_as_billing_uncertain(basic_project: Path):
+    """The auth SOURCE is genuinely verified (`claude.ai`), so this is
+    reported as `BILLING_UNCERTAIN` (Orch just won't guess the plan tier
+    is included), never `AUTH_REQUIRED` -- distinct from B/C above.
+    """
+    recorder = _RecordingRunner()
+    analyzer, recorder = _make_analyzer(runner=recorder, auth_checker=_unknown_subscription_checker)
+    snapshot = build_project_snapshot(basic_project)
+
+    response = analyzer.analyze(AnalysisRequest(snapshot=snapshot))
+
+    assert response.status == ProviderStatus.BILLING_UNCERTAIN
+    assert recorder.calls == []
+
+
+def test_e_malformed_auth_status_fails_closed(basic_project: Path):
+    recorder = _RecordingRunner()
+    analyzer, recorder = _make_analyzer(runner=recorder, auth_checker=_malformed_checker)
+    snapshot = build_project_snapshot(basic_project)
+
+    response = analyzer.analyze(AnalysisRequest(snapshot=snapshot))
+
+    assert response.status == ProviderStatus.AUTH_REQUIRED
+    assert recorder.calls == []
+
+
+def test_f_usage_limit_after_valid_auth_is_reported_distinctly(basic_project: Path):
+    """Usage-limit is a SEPARATE, LATER signal from auth -- auth passes
+    (the real invocation is attempted), and Claude itself then reports a
+    usage-limit condition. Must never be conflated with an auth failure,
+    so `orch.providers.router.AnalyzerRouter` still sees this as a normal
+    provider-level failure eligible for Codex fallback.
+    """
+    completed = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="Error: usage limit reached for this session.")
+    recorder = _RecordingRunner(completed)
+    analyzer, recorder = _make_analyzer(runner=recorder, auth_checker=_safe_checker)
+    snapshot = build_project_snapshot(basic_project)
+
+    response = analyzer.analyze(AnalysisRequest(snapshot=snapshot))
+
+    assert response.status == ProviderStatus.USAGE_LIMITED
+    assert len(recorder.calls) == 1  # auth passed -- the real invocation WAS attempted
+
+
+def test_g_plan_and_generate_change_set_also_enforce_the_auth_preflight(basic_project: Path):
+    """The preflight is wired into ALL FOUR real entry points, not just
+    `analyze` -- `plan()` and `generate_change_set()` must refuse
+    identically.
+    """
+    from orch.providers.change_generation import ChangeGenerationRequest, FileContext
+    from orch.plan_model import PlanStep, ProjectPlan
+    from orch.permissions import ActionType
+    from orch.providers.base import PlanRequest
+
+    recorder = _RecordingRunner()
+    analyzer, recorder = _make_analyzer(runner=recorder, auth_checker=_not_logged_in_checker)
+    snapshot = build_project_snapshot(basic_project)
+
+    plan_response = analyzer.plan(PlanRequest(goal="goal", project=_profile(basic_project), snapshot=snapshot))
+    assert plan_response.status == ProviderStatus.AUTH_REQUIRED
+    assert recorder.calls == []
+
+    step = PlanStep(
+        step_id="s1", title="t", description="d", proposed_action_type=ActionType.EDIT_FILE,
+        target_paths=("a.py",), command_spec=None, rationale="", depends_on=(),
+    )
+    plan = ProjectPlan(schema_version=2, goal="goal", summary="s", steps=(step,))
+    request = ChangeGenerationRequest(
+        goal="goal", plan=plan, step=step, dependency_context=(), target_context=(FileContext(relative_path="a.py", content="", truncated=False, existed=False),), project_rules=(),
+    )
+    change_response = analyzer.generate_change_set(request)
+    assert change_response.status == ProviderStatus.AUTH_REQUIRED
+    assert recorder.calls == []

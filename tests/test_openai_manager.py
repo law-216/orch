@@ -365,6 +365,68 @@ def test_app_server_positively_confirms_included_usage_permits_manager_call_with
     assert len(runner.calls) == 2
 
 
+def _ambiguous_multi_bucket_app_server_lines() -> list[str]:
+    """Mirrors the REAL installed Codex CLI's actual observed shape: a
+    fully healthy canonical `codex` bucket, PLUS an additional
+    `base_model_inference` bucket with `spendControlReached: null` --
+    blocks the STRICT classifier (`classify_account_rate_limits`) but not
+    the narrower NO_PAID_FALLBACK policy (`classify_no_paid_fallback`,
+    which only inspects the canonical bucket for exhaustion).
+    """
+    codex_bucket = _healthy_rate_limit_bucket()
+    ambiguous_bucket = _healthy_rate_limit_bucket(limitId="base_model_inference", limitName="gpt-reserve", spendControlReached=None, credits=None)
+    return _app_server_lines(
+        account={"type": "chatgpt", "planType": "plus", "email": None},
+        rate_limits_result={
+            "rateLimits": codex_bucket,
+            "rateLimitsByLimitId": {"codex": codex_bucket, "base_model_inference": ambiguous_bucket},
+        },
+    )
+
+
+def test_no_paid_fallback_preflight_permits_manager_call_when_confirmed(project_root: Path):
+    """Item 12 ("No-Paid-Fallback Guard + Live Orchestration Readiness"):
+    when the human has supplied `human_auto_reload_confirmed_off=True` for
+    this session AND the account shows zero spendable credits, a real
+    manager call proceeds -- WITHOUT needing every rate-limit bucket to be
+    unambiguous (the STRICT classifier's separate, stricter question; see
+    `orch.providers.codex_account`'s "NO_PAID_FALLBACK POLICY"). Uses the
+    REAL account's exact observed shape (one ambiguous additional bucket)
+    to prove this genuinely differs from the strict classifier's result,
+    not just a trivially-healthy fixture. The invocation itself stays
+    fully fake -- no real model call.
+    """
+    runner = _FakeRunner(doctor_report=_SAFE_DOCTOR_REPORT, exec_message=_decision_json())
+    popen_factory = _app_server_popen(_ambiguous_multi_bucket_app_server_lines())
+    provider = OpenAIManagerProvider(
+        which=lambda name: "/usr/bin/codex", runner=runner, popen_factory=popen_factory,
+        human_auto_reload_confirmed_off=True,
+    )
+
+    response = provider.analyze_goal(_goal_request(project_root))
+
+    assert response.status == ProviderStatus.SUCCESS
+    assert response.decision is not None
+    assert len(runner.calls) == 2
+
+
+def test_no_paid_fallback_preflight_blocks_manager_call_without_confirmation(project_root: Path):
+    """The complementary case: `human_auto_reload_confirmed_off` defaults
+    to False, so this adapter's default behavior is UNCHANGED -- a real
+    manager call still refuses, even with the SAME account shape that
+    `test_no_paid_fallback_preflight_permits_manager_call_when_confirmed`
+    proves DOES succeed once confirmed.
+    """
+    runner = _FakeRunner(doctor_report=_SAFE_DOCTOR_REPORT, exec_message=_decision_json())
+    popen_factory = _app_server_popen(_ambiguous_multi_bucket_app_server_lines())
+    provider = OpenAIManagerProvider(which=lambda name: "/usr/bin/codex", runner=runner, popen_factory=popen_factory)
+
+    response = provider.analyze_goal(_goal_request(project_root))
+
+    assert response.status == ProviderStatus.BILLING_UNCERTAIN
+    assert response.decision is None
+
+
 @pytest.mark.parametrize(
     "field_name,field_value",
     [

@@ -273,6 +273,7 @@ class CodexAnalyzer(ProjectAnalyzer):
         env_provider: Callable[[], Mapping[str, str]] | None = None,
         subscription_only: bool = True,
         allow_paid_fallback: bool = False,
+        human_auto_reload_confirmed_off: bool = False,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         max_snapshot_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES,
     ) -> None:
@@ -295,6 +296,17 @@ class CodexAnalyzer(ProjectAnalyzer):
         # included-only usage -- see `orch.providers.codex_account`'s
         # module docstring "BILLING-SOURCE SAFETY".
         self.allow_paid_fallback = allow_paid_fallback
+        # A HUMAN-supplied, session-scoped assertion (never inferred, never
+        # AI-supplied, never a permanent account fact -- see
+        # `orch.providers.codex_account.NoPaidFallbackContext`) that
+        # switches the billing decision from the strict, always-available
+        # multi-bucket classifier to the narrower NO_PAID_FALLBACK policy
+        # (proves no PAID usage is possible, not that Orch knows the exact
+        # bucket). Defaults to False -- the strict classifier remains this
+        # adapter's default behavior, completely unchanged, unless a
+        # caller explicitly opts in (e.g. `orch orchestrate
+        # --confirm-auto-reload-off`).
+        self.human_auto_reload_confirmed_off = human_auto_reload_confirmed_off
         self.timeout_seconds = timeout_seconds
         self.max_snapshot_bytes = max_snapshot_bytes
 
@@ -627,6 +639,7 @@ class CodexAnalyzer(ProjectAnalyzer):
             executable=executable, cwd=cwd, env=env, runner=self._runner,
             timeout_seconds=self.timeout_seconds, subscription_only=True,
             allow_paid_fallback=self.allow_paid_fallback, popen_factory=self._popen_factory,
+            human_auto_reload_confirmed_off=self.human_auto_reload_confirmed_off,
         )
         if result.proceed:
             return None

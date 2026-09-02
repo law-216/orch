@@ -169,7 +169,9 @@ def run_project_analysis(
     return resolved_analyzer.analyze(request)
 
 
-def _provider_specific_kwargs(name: str, config: OrchConfig) -> dict[str, object]:
+def _provider_specific_kwargs(
+    name: str, config: OrchConfig, *, human_auto_reload_confirmed_off: bool = False
+) -> dict[str, object]:
     """Constructor kwargs only a specific provider's class accepts.
 
     Every provider shares `subscription_only`; a few need extra,
@@ -179,9 +181,18 @@ def _provider_specific_kwargs(name: str, config: OrchConfig) -> dict[str, object
     -- not inside the generic, provider-agnostic router or the provider
     factory itself -- since this is ordinary constructor plumbing, not
     selection/failover logic.
+
+    `human_auto_reload_confirmed_off` is likewise Codex-only (see
+    `orch.providers.codex.CodexAnalyzer`'s identical constructor
+    parameter) -- a HUMAN-supplied, session-scoped assertion, never a
+    config default; this function only forwards whatever `build_provider_chain`
+    was explicitly given, never invents or persists it.
     """
     if name == "codex":
-        return {"allow_paid_fallback": config.billing.allow_paid_fallback}
+        return {
+            "allow_paid_fallback": config.billing.allow_paid_fallback,
+            "human_auto_reload_confirmed_off": human_auto_reload_confirmed_off,
+        }
     return {}
 
 
@@ -189,6 +200,7 @@ def build_provider_chain(
     config: OrchConfig | None = None,
     *,
     analyzer_kwargs: dict[str, object] | None = None,
+    human_auto_reload_confirmed_off: bool = False,
 ) -> list[ProjectAnalyzer]:
     """Build the ordered analyzer chain (primary, then fallbacks) from config.
 
@@ -198,6 +210,12 @@ def build_provider_chain(
     `config.billing.subscription_only` unless explicitly overridden.
     Duplicate provider names (e.g. a fallback that repeats the primary)
     are collapsed to their first occurrence.
+
+    `human_auto_reload_confirmed_off` is forwarded ONLY to a Codex entry in
+    the chain (see `_provider_specific_kwargs`) -- Claude's constructor has
+    no such parameter. Defaults to False, so every existing caller's
+    behavior is unchanged unless it explicitly opts in (see
+    `orch.orchestrator`'s `--confirm-auto-reload-off` wiring).
     """
     resolved_config = config if config is not None else load_config()
     base_kwargs: dict[str, object] = dict(analyzer_kwargs or {})
@@ -210,7 +228,10 @@ def build_provider_chain(
 
     analyzers: list[ProjectAnalyzer] = []
     for name in names:
-        kwargs = {**_provider_specific_kwargs(name, resolved_config), **base_kwargs}
+        kwargs = {
+            **_provider_specific_kwargs(name, resolved_config, human_auto_reload_confirmed_off=human_auto_reload_confirmed_off),
+            **base_kwargs,
+        }
         analyzers.append(create_analyzer(name, **kwargs))
     return analyzers
 

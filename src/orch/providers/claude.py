@@ -198,12 +198,117 @@ def build_child_environment(
     return child_env
 
 
+# Values `claude auth status --json`'s `authMethod` field is confirmed
+# (against the real installed `claude` CLI, no model call) to report for a
+# genuine Claude.ai/Claude Code SUBSCRIPTION session, as opposed to
+# `ANTHROPIC_API_KEY`/`apiKeyHelper`-based billing (see that command's
+# own `--bare` mode documentation, which explicitly separates "OAuth and
+# keychain" from "ANTHROPIC_API_KEY or apiKeyHelper"). Deliberately an
+# allowlist, not a blocklist: an unrecognized/future value fails closed,
+# exactly like `orch.providers.codex_account`'s "BIAS TOWARD FAIL-CLOSED".
+_SUBSCRIPTION_AUTH_METHODS: frozenset[str] = frozenset({"claude.ai"})
+
+# `subscriptionType` values confirmed (against the real installed CLI, no
+# model call) to be a genuine, INCLUDED Claude subscription plan.
+# Deliberately minimal -- "do not guess unknown auth types" (see this
+# milestone's report): add a new value here ONLY after confirming it
+# against a real account of that exact subscription type; until then, an
+# unrecognized type (even with a verified `authMethod == "claude.ai"`)
+# fails closed rather than being silently treated as safe.
+_KNOWN_INCLUDED_SUBSCRIPTION_TYPES: frozenset[str] = frozenset({"pro"})
+
+
+def check_claude_subscription_auth(
+    *,
+    executable: str,
+    cwd: str,
+    env: dict[str, str],
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+) -> tuple[bool, str, dict[str, object]]:
+    """Read-only, no-model-call audit of the LOCAL Claude Code CLI's
+    authentication source, via `claude auth status --json` (a real,
+    documented, machine-readable command -- confirmed against the
+    installed CLI).
+
+    Returns `(is_safe, reason, details)`: `is_safe=True` only when
+    `loggedIn=True`, `authMethod` is a recognized subscription value (see
+    `_SUBSCRIPTION_AUTH_METHODS`), AND `subscriptionType` is a known,
+    verified INCLUDED plan (see `_KNOWN_INCLUDED_SUBSCRIPTION_TYPES`) --
+    anything missing, malformed, or unrecognized (including an
+    API-key-based `authMethod` or an unrecognized subscription tier) fails
+    closed with `is_safe=False`. `details` is a small, bounded, redacted
+    mapping (`authMethod`, `subscriptionType`, `loggedIn` -- never an
+    email, org ID, or token) suitable both for a readiness report and for
+    a caller (see `ClaudeCodeAnalyzer._run_auth_check`) to distinguish
+    "auth source itself unverified" from "auth source verified, but plan
+    tier unrecognized".
+
+    Wired into `ClaudeCodeAnalyzer.analyze`/`reconcile`/`plan`/
+    `generate_change_set` via the injectable `auth_checker` constructor
+    parameter (production default is this exact function) -- see that
+    class's docstring "AUTH_CHECKER".
+    """
+    command = [executable, "auth", "status", "--json"]
+    try:
+        result = runner(
+            command, cwd=cwd, env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout_seconds,
+        )
+    except FileNotFoundError:
+        return False, "Claude Code executable could not be launched for the auth-status check.", {}
+    except subprocess.TimeoutExpired:
+        return False, "Could not verify Claude Code's authentication status in time.", {}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"Could not verify Claude Code's authentication status: {exc}", {}
+
+    try:
+        status = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return False, "Claude Code's auth-status output could not be parsed.", {}
+    if not isinstance(status, dict):
+        return False, "Claude Code's auth-status output was not a JSON object.", {}
+
+    logged_in = status.get("loggedIn")
+    auth_method = status.get("authMethod")
+    subscription_type = status.get("subscriptionType")
+    details = {
+        "loggedIn": logged_in if isinstance(logged_in, bool) else None,
+        "authMethod": auth_method if isinstance(auth_method, str) else None,
+        "subscriptionType": subscription_type if isinstance(subscription_type, str) else None,
+    }
+
+    if logged_in is not True:
+        return False, "Claude Code is not logged in.", details
+    if not isinstance(auth_method, str) or auth_method not in _SUBSCRIPTION_AUTH_METHODS:
+        return False, f"Claude Code's auth method ('{auth_method or 'unknown'}') is not a recognized subscription session.", details
+    if not isinstance(subscription_type, str) or subscription_type not in _KNOWN_INCLUDED_SUBSCRIPTION_TYPES:
+        return False, f"Claude Code's subscription type ('{subscription_type or 'unknown'}') is not a recognized included plan.", details
+    return True, "", details
+
+
 class ClaudeCodeAnalyzer(ProjectAnalyzer):
     """Claude Code CLI-based `ProjectAnalyzer` for read-only project analysis.
 
     Subprocess execution is injectable via `runner` and executable
     resolution via `which`, so tests never need a real Claude Code
     installation or a real subprocess call.
+
+    AUTH_CHECKER: when `subscription_only` is True (the default), EVERY
+    real invocation (`analyze`/`reconcile`/`plan`/`generate_change_set`)
+    is preceded by a subscription-authentication preflight via the
+    injectable `auth_checker` parameter (production default:
+    `check_claude_subscription_auth`) -- mirrors
+    `orch.providers.codex.CodexAnalyzer`'s always-on `codex doctor --json`
+    preflight exactly: refuse BEFORE ever launching a real Claude model
+    call, never after. `auth_checker` is called with THIS analyzer's own
+    `runner`/`timeout_seconds`, so tests that inject a fake `runner`
+    without caring about the auth preflight specifically should ALSO
+    inject a deterministic `auth_checker` (see
+    `tests/test_provider_claude.py`'s shared `_make_analyzer` helper,
+    which does this by default) -- this is a clean, explicit test seam,
+    never a production weakening: the PRODUCTION default is always the
+    real, real-CLI-verified `check_claude_subscription_auth`.
     """
 
     name = "claude"
@@ -214,6 +319,7 @@ class ClaudeCodeAnalyzer(ProjectAnalyzer):
         executable: str | None = None,
         which: Callable[[str], str | None] = shutil.which,
         runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+        auth_checker: Callable[..., tuple[bool, str, dict[str, object]]] = check_claude_subscription_auth,
         env_provider: Callable[[], Mapping[str, str]] | None = None,
         subscription_only: bool = True,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
@@ -222,6 +328,10 @@ class ClaudeCodeAnalyzer(ProjectAnalyzer):
         self._executable_name = executable or DEFAULT_EXECUTABLE_NAME
         self._which = which
         self._runner = runner
+        # See class docstring "AUTH_CHECKER". Same call signature as
+        # `check_claude_subscription_auth` -- `(executable, cwd, env,
+        # runner, timeout_seconds) -> (is_safe, reason, details)`.
+        self.auth_checker = auth_checker
         self._env_provider = env_provider or (lambda: os.environ)
         self.subscription_only = subscription_only
         self.timeout_seconds = timeout_seconds
@@ -229,6 +339,33 @@ class ClaudeCodeAnalyzer(ProjectAnalyzer):
 
     def _resolve_executable(self) -> str | None:
         return self._which(self._executable_name)
+
+    def _run_auth_check(self, executable: str, cwd: str, env: dict[str, str]) -> AnalysisResponse | None:
+        """Subscription-authentication preflight. Returns `None` when safe
+        to proceed, otherwise a controlled `AnalysisResponse` to return
+        immediately, WITHOUT ever invoking a real Claude model call.
+
+        Status mapping: any check-level failure where the auth SOURCE
+        itself is not a positively-verified subscription session (not
+        logged in, wrong/unknown `authMethod`, launch/timeout/parse
+        failure) -> `AUTH_REQUIRED`. A positively-verified subscription
+        auth source (`authMethod == "claude.ai"`, `loggedIn == True`)
+        whose `subscriptionType` is not on the known-included allowlist
+        -> `BILLING_UNCERTAIN` (the auth itself is real; Orch just will
+        not guess that an unrecognized plan tier is safe).
+        """
+        is_safe, reason, details = self.auth_checker(
+            executable=executable, cwd=cwd, env=env, runner=self._runner, timeout_seconds=self.timeout_seconds,
+        )
+        if is_safe:
+            return None
+
+        auth_source_verified = details.get("authMethod") in _SUBSCRIPTION_AUTH_METHODS and details.get("loggedIn") is True
+        status = ProviderStatus.BILLING_UNCERTAIN if auth_source_verified else ProviderStatus.AUTH_REQUIRED
+        return AnalysisResponse(
+            status=status, provider_name=self.name,
+            message=reason or "Claude Code's subscription authentication could not be verified; refusing to risk unintended billing.",
+        )
 
     def check_availability(self) -> ProviderAvailability:
         resolved = self._resolve_executable()
@@ -342,6 +479,11 @@ class ClaudeCodeAnalyzer(ProjectAnalyzer):
 
         scratch_dir = tempfile.mkdtemp(prefix="orch-claude-planning-")
         try:
+            if self.subscription_only:
+                auth_response = self._run_auth_check(executable, scratch_dir, child_env)
+                if auth_response is not None:
+                    return _as_plan_response(auth_response)
+
             outcome = self._run_subprocess(command, scratch_dir, child_env)
         finally:
             shutil.rmtree(scratch_dir, ignore_errors=True)
@@ -382,6 +524,17 @@ class ClaudeCodeAnalyzer(ProjectAnalyzer):
 
         scratch_dir = tempfile.mkdtemp(prefix="orch-claude-changegen-")
         try:
+            if self.subscription_only:
+                auth_response = self._run_auth_check(executable, scratch_dir, child_env)
+                if auth_response is not None:
+                    return ChangeGenerationResponse(
+                        status=auth_response.status,
+                        provider_name=auth_response.provider_name,
+                        session_id=auth_response.session_id,
+                        message=auth_response.message,
+                        diagnostic=auth_response.diagnostic,
+                    )
+
             outcome = self._run_subprocess(command, scratch_dir, child_env)
         finally:
             shutil.rmtree(scratch_dir, ignore_errors=True)
@@ -529,6 +682,11 @@ class ClaudeCodeAnalyzer(ProjectAnalyzer):
         # --add-dir -- see module docstring "Isolation for this analysis mode".
         scratch_dir = tempfile.mkdtemp(prefix=scratch_prefix)
         try:
+            if self.subscription_only:
+                auth_response = self._run_auth_check(executable, scratch_dir, child_env)
+                if auth_response is not None:
+                    return auth_response
+
             outcome = self._run_subprocess(command, scratch_dir, child_env)
         finally:
             shutil.rmtree(scratch_dir, ignore_errors=True)
