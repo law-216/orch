@@ -18,24 +18,40 @@ role, never the worker -- it uses its OWN manager-specific prompts
 `ChangeSet`/`ProjectPlan`. It is not a renamed `CodexAnalyzer`.
 
 BILLING SAFETY (read before touching this file): exactly like
-`CodexAnalyzer`, `orch.providers.codex_account`'s verified-signal list is
-EMPTY as of this writing (no released Codex CLI version exposes a
-verified, machine-readable signal that the next request would draw only
-on included ChatGPT subscription allowance -- see that module's
-"BILLING-SOURCE SAFETY" for the full investigation, re-verified against a
-fresh `codex doctor --json`/`--help` inspection for the "Subscription-Safe
-Real OpenAI Manager Transport" milestone). That means, in
-`subscription_only=True, allow_paid_fallback=False` mode (Orch's
-documented default), a real manager call through this adapter ALWAYS
-currently returns `ProviderStatus.BILLING_UNCERTAIN` before ever invoking
-`codex exec` -- this is the intended, fail-closed behavior Orch's billing
-policy requires, not a bug or an unfinished stub. The transport/prompt/
-parsing code below is fully implemented and exercised by this module's own
-tests (with an injected doctor-check response that DOES pass, to prove the
-rest of the pipeline is real) so that a future, version-verified billing
-signal (added to `orch.providers.codex_account._VERIFIED_INCLUDED_USAGE_SIGNALS`)
-makes a real manager call work immediately, with no further change needed
-here.
+`CodexAnalyzer`, `orch.providers.codex_account`'s `codex doctor --json`
+-based verified-signal list (`_VERIFIED_INCLUDED_USAGE_SIGNALS`) is EMPTY
+as of this writing -- no released Codex CLI version exposes a verified,
+machine-readable DOCTOR-REPORT field confirming the next request would
+draw only on included ChatGPT subscription allowance (see that module's
+"BILLING-SOURCE SAFETY"). That mechanism alone would make every real
+manager call return `ProviderStatus.BILLING_UNCERTAIN` -- but it is NOT
+the only gate `run_billing_preflight` applies. The AUTHORITATIVE signal is
+`orch.providers.codex_account`'s app-server account/rate-limit preflight
+(`query_account_rate_limits`/`classify_account_rate_limits`, or
+`classify_no_paid_fallback` when a caller passes
+`human_auto_reload_confirmed_off=True` -- see `orch orchestrate
+--confirm-auto-reload-off`), which DOES let a real `codex exec` manager
+call proceed once it positively confirms a healthy ChatGPT-subscription
+account (see that module's "APP-SERVER ACCOUNT/RATE-LIMIT PREFLIGHT" /
+"NO_PAID_FALLBACK POLICY"). So, in `subscription_only=True,
+allow_paid_fallback=False` mode (Orch's documented default), a real
+manager call through this adapter returns `BILLING_UNCERTAIN` ONLY when
+the app-server preflight itself cannot be queried or cannot positively
+confirm safety (e.g. in a test environment where it is deliberately left
+unmocked) -- it is not an unconditional, permanent block. This is exactly
+what the first real live-orchestration session
+(`060c1af6b84e4c5eafe65a39ce2a13dd`) demonstrated: the app-server preflight
+passed and a real `codex exec` manager-decision call WAS attempted (it
+then failed at the transport layer on a stale, unsupported
+`--ask-for-approval` CLI flag -- see `orch.providers.codex_cli_compat`,
+added to prevent that class of failure from recurring silently). The
+transport/prompt/parsing code below is fully implemented and exercised by
+this module's own tests (with an injected doctor-check/app-server response
+that DOES pass, to prove the rest of the pipeline is real); a future,
+version-verified DOCTOR-REPORT billing signal (added to
+`orch.providers.codex_account._VERIFIED_INCLUDED_USAGE_SIGNALS`) would
+simply be an ADDITIONAL way to pass this gate, not a prerequisite for the
+one that already works today.
 """
 
 from __future__ import annotations
@@ -58,6 +74,11 @@ from orch.providers.codex_account import (
     _strip_markdown_fence,
     build_child_environment,
     run_billing_preflight,
+)
+from orch.providers.codex_cli_compat import (
+    DEFAULT_CAPABILITY_CHECK_TIMEOUT_SECONDS,
+    CliCapabilityResult,
+    check_codex_exec_capabilities,
 )
 from orch.providers.manager_base import ManagerEvaluationRequest, ManagerGoalRequest, ManagerProvider, ManagerResponse
 from orch.providers.manager_prompt import build_manager_evaluation_prompt, build_manager_goal_prompt
@@ -110,6 +131,10 @@ class OpenAIManagerProvider(ManagerProvider):
         self.human_auto_reload_confirmed_off = human_auto_reload_confirmed_off
         self.timeout_seconds = timeout_seconds
         self.max_snapshot_bytes = max_snapshot_bytes
+        # Memoized `codex_cli_compat.check_codex_exec_capabilities` result --
+        # see `_check_cli_capabilities` and `CodexAnalyzer`'s identical
+        # field. Computed at most once per instance's lifetime.
+        self._exec_capability_result: CliCapabilityResult | None = None
 
     def _resolve_executable(self) -> str | None:
         return self._which(self._executable_name)
@@ -128,8 +153,6 @@ class OpenAIManagerProvider(ManagerProvider):
             "--json",
             "--sandbox",
             "read-only",
-            "--ask-for-approval",
-            "never",
             "--skip-git-repo-check",
             "--ignore-user-config",
             "--ignore-rules",
@@ -137,6 +160,26 @@ class OpenAIManagerProvider(ManagerProvider):
             "--output-last-message",
             output_last_message_path,
         ]
+
+    def _check_cli_capabilities(self, executable: str) -> ManagerResponse | None:
+        """CLI-capability preflight -- see `orch.providers.codex_cli_compat`
+        module docstring and `CodexAnalyzer._check_cli_capabilities`'s
+        identical counterpart. Returns `None` when safe to proceed to a
+        real `codex exec` invocation, otherwise a controlled
+        `ManagerResponse` (`UNAVAILABLE`) to return immediately instead.
+        """
+        if self._exec_capability_result is None:
+            self._exec_capability_result = check_codex_exec_capabilities(
+                executable=executable,
+                runner=self._runner,
+                timeout_seconds=min(self.timeout_seconds, DEFAULT_CAPABILITY_CHECK_TIMEOUT_SECONDS),
+            )
+        result = self._exec_capability_result
+        if result.proceed:
+            return None
+        return ManagerResponse(
+            status=result.status, provider_name=self.name, message=result.message, diagnostic=result.diagnostic
+        )
 
     def _run_doctor_check(self, executable: str, cwd: str, env: dict[str, str]) -> ManagerResponse | None:
         """Subscription/billing safety preflight. Returns `None` when safe
@@ -225,6 +268,10 @@ class OpenAIManagerProvider(ManagerProvider):
                 safety_response = self._run_doctor_check(executable, scratch_dir, child_env)
                 if safety_response is not None:
                     return safety_response
+
+            capability_response = self._check_cli_capabilities(executable)
+            if capability_response is not None:
+                return capability_response
 
             output_last_message_path = str(Path(scratch_dir) / "orch-openai-manager-output.txt")
             command = self._build_exec_command(executable, output_last_message_path)

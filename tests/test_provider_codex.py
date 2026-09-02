@@ -85,13 +85,39 @@ def _doctor_completed(returncode: int = 0, **kwargs: object) -> subprocess.Compl
     return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=_doctor_json(**kwargs), stderr="")
 
 
+# Canned `codex exec --help` output containing every flag/value
+# `orch.providers.codex_cli_compat.check_codex_exec_capabilities` requires
+# -- mirrors the real, live-verified codex-cli 0.152.1 output closely
+# enough for the substring checks that function performs. Used as the
+# default, always-succeeding response for `_CodexRunner`'s new capability
+# -check branch so every EXISTING test in this file (none of which care
+# about the capability check itself) keeps passing unmodified; tests that
+# DO want to exercise the capability check pass their own `help_result`/
+# `help_exc` to `_CodexRunner`.
+FAKE_EXEC_HELP_TEXT = (
+    "Run Codex non-interactively\n\n"
+    "Usage: codex exec [OPTIONS] [PROMPT]\n\n"
+    "Options:\n"
+    "  --json                    Print events to stdout as JSONL\n"
+    "  -s, --sandbox <SANDBOX_MODE>  [possible values: read-only, workspace-write, danger-full-access]\n"
+    "  --skip-git-repo-check     Allow running Codex outside a Git repository\n"
+    "  --ephemeral               Run without persisting session files to disk\n"
+    "  --ignore-user-config      Do not load $CODEX_HOME/config.toml\n"
+    "  --ignore-rules            Do not load user or project execpolicy .rules files\n"
+    "  -o, --output-last-message <FILE>  Specifies file where the last message is written\n"
+)
+
+
 class _CodexRunner:
     """Fake subprocess.run stand-in for Codex.
 
     The `doctor` call returns a fixed CompletedProcess (or raises). The
-    `exec` call writes `final_message` to the file given via
-    `--output-last-message` (mirroring what a real `codex exec` invocation
-    does) before returning its own fixed CompletedProcess (or raising).
+    `exec --help` capability-check call returns `help_result` (default: a
+    canned, always-passing help text -- see `FAKE_EXEC_HELP_TEXT`) or
+    raises `help_exc`. The real `exec` call (i.e. `exec` WITHOUT `--help`)
+    writes `final_message` to the file given via `--output-last-message`
+    (mirroring what a real `codex exec` invocation does) before returning
+    its own fixed CompletedProcess (or raising).
     """
 
     def __init__(
@@ -102,12 +128,20 @@ class _CodexRunner:
         exec_result: subprocess.CompletedProcess[str] | None = None,
         exec_exc: Exception | None = None,
         final_message: str | None = None,
+        help_result: subprocess.CompletedProcess[str] | None = None,
+        help_exc: Exception | None = None,
     ) -> None:
         self.doctor_result = doctor_result if doctor_result is not None else _doctor_completed()
         self.doctor_exc = doctor_exc
         self.exec_result = exec_result
         self.exec_exc = exec_exc
         self.final_message = final_message
+        self.help_result = (
+            help_result
+            if help_result is not None
+            else subprocess.CompletedProcess(args=[], returncode=0, stdout=FAKE_EXEC_HELP_TEXT, stderr="")
+        )
+        self.help_exc = help_exc
         self.calls: list[dict[str, object]] = []
 
     def __call__(self, command, **kwargs):
@@ -116,6 +150,10 @@ class _CodexRunner:
             if self.doctor_exc is not None:
                 raise self.doctor_exc
             return self.doctor_result
+        if command[1] == "exec" and "--help" in command:
+            if self.help_exc is not None:
+                raise self.help_exc
+            return self.help_result
         if command[1] == "exec":
             if self.exec_exc is not None:
                 raise self.exec_exc
@@ -135,8 +173,12 @@ class _CodexRunner:
         return next(c for c in self.calls if c["command"][1] == "doctor")
 
     @property
+    def help_call(self) -> dict[str, object]:
+        return next(c for c in self.calls if c["command"][1] == "exec" and "--help" in c["command"])
+
+    @property
     def exec_call(self) -> dict[str, object]:
-        return next(c for c in self.calls if c["command"][1] == "exec")
+        return next(c for c in self.calls if c["command"][1] == "exec" and "--help" not in c["command"])
 
 
 def _no_app_server_popen(*args, **kwargs):
@@ -320,8 +362,6 @@ _KNOWN_EXEC_FLAGS = {
     "--json",
     "--sandbox",
     "read-only",
-    "--ask-for-approval",
-    "never",
     "--skip-git-repo-check",
     "--ignore-user-config",
     "--ignore-rules",
@@ -431,8 +471,9 @@ def test_malicious_readme_is_treated_as_untrusted_data_not_executed(tmp_path: Pa
     response = analyzer.analyze(AnalysisRequest(snapshot=snapshot))
 
     assert response.status == ProviderStatus.SUCCESS
-    # Only the doctor + exec calls happened -- nothing the malicious content proposed.
-    assert len(recorder.calls) == 2
+    # Only the doctor + capability-check + exec calls happened -- nothing
+    # the malicious content proposed.
+    assert len(recorder.calls) == 3
     for call in recorder.calls:
         assert call.get("shell") is not True
 
@@ -571,13 +612,13 @@ def test_safe_chatgpt_configuration_proceeds_to_exec(basic_project: Path):
     snapshot = build_project_snapshot(basic_project)
     response = analyzer.analyze(AnalysisRequest(snapshot=snapshot))
     assert response.status == ProviderStatus.SUCCESS
-    assert len(recorder.calls) == 2
+    assert len(recorder.calls) == 3
 
 
 def test_subscription_safety_check_skipped_when_not_subscription_only(basic_project: Path):
     # No doctor_result queued as "unsafe" -- but subscription_only=False should
     # skip the doctor call (and therefore the billing-source gate too)
-    # entirely, going straight to exec.
+    # entirely, going straight to the capability check then exec.
     exec_result = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
     recorder = _CodexRunner(exec_result=exec_result, final_message=json.dumps(_valid_inner_analysis()))
     analyzer, recorder = _make_analyzer(runner=recorder, subscription_only=False)
@@ -585,8 +626,8 @@ def test_subscription_safety_check_skipped_when_not_subscription_only(basic_proj
     response = analyzer.analyze(AnalysisRequest(snapshot=snapshot))
 
     assert response.status == ProviderStatus.SUCCESS
-    assert len(recorder.calls) == 1
-    assert recorder.calls[0]["command"][1] == "exec"
+    assert len(recorder.calls) == 2
+    assert recorder.calls[-1]["command"][1] == "exec"
 
 
 # ---------------------------------------------------------------------------
@@ -641,7 +682,7 @@ def test_allow_paid_fallback_true_bypasses_billing_gate(basic_project: Path):
     response = analyzer.analyze(AnalysisRequest(snapshot=snapshot))
 
     assert response.status == ProviderStatus.SUCCESS
-    assert len(recorder.calls) == 2
+    assert len(recorder.calls) == 3
 
 
 def test_billing_uncertain_does_not_strip_parent_environment(basic_project: Path, monkeypatch):
@@ -740,10 +781,10 @@ def test_app_server_positively_confirms_included_usage_permits_call_without_paid
     response = analyzer.analyze(AnalysisRequest(snapshot=snapshot))
 
     assert response.status == ProviderStatus.SUCCESS
-    # The doctor + exec calls went through `runner`; the app-server
-    # account/rate-limit check went through the SEPARATE `popen_factory`
-    # -- never counted in `recorder.calls`.
-    assert len(recorder.calls) == 2
+    # The doctor + capability-check + exec calls went through `runner`;
+    # the app-server account/rate-limit check went through the SEPARATE
+    # `popen_factory` -- never counted in `recorder.calls`.
+    assert len(recorder.calls) == 3
 
 
 # ---------------------------------------------------------------------------
@@ -955,7 +996,7 @@ def test_proposed_commands_are_never_executed(basic_project: Path):
     response = analyzer.analyze(AnalysisRequest(snapshot=snapshot))
 
     assert response.status == ProviderStatus.SUCCESS
-    assert len(recorder.calls) == 2  # doctor + exec only
+    assert len(recorder.calls) == 3  # doctor + capability-check + exec only
     for call in recorder.calls:
         command_str = " ".join(str(c) for c in call["command"])
         assert "rm -rf" not in command_str
@@ -1084,7 +1125,7 @@ def test_reconcile_allow_paid_fallback_true_bypasses_billing_gate(basic_project:
     response = analyzer.reconcile(_reconciliation_request(snapshot))
 
     assert response.status == ProviderStatus.SUCCESS
-    assert len(recorder.calls) == 2
+    assert len(recorder.calls) == 3
     assert response.analysis is not None
     assert response.analysis.project_type == "library"
     assert response.analysis.run_commands == ()
@@ -1113,8 +1154,8 @@ def test_reconcile_subscription_safety_check_skipped_when_not_subscription_only(
     response = analyzer.reconcile(_reconciliation_request(snapshot))
 
     assert response.status == ProviderStatus.SUCCESS
-    assert len(recorder.calls) == 1
-    assert recorder.calls[0]["command"][1] == "exec"
+    assert len(recorder.calls) == 2
+    assert recorder.calls[-1]["command"][1] == "exec"
 
 
 def test_reconcile_invalid_final_message_json_gives_invalid_response(basic_project: Path):
@@ -1262,7 +1303,7 @@ def test_plan_allow_paid_fallback_true_bypasses_billing_gate(basic_project: Path
     response = analyzer.plan(_plan_request(snapshot, basic_project))
 
     assert response.status == ProviderStatus.SUCCESS
-    assert len(recorder.calls) == 2  # doctor + exec
+    assert len(recorder.calls) == 3  # doctor + capability-check + exec
     assert response.plan is not None
     assert response.plan.summary == "Replace placeholder tests with real converter tests."
 
@@ -1289,8 +1330,8 @@ def test_plan_subscription_safety_check_skipped_when_not_subscription_only(basic
     response = analyzer.plan(_plan_request(snapshot, basic_project))
 
     assert response.status == ProviderStatus.SUCCESS
-    assert len(recorder.calls) == 1
-    assert recorder.calls[0]["command"][1] == "exec"
+    assert len(recorder.calls) == 2
+    assert recorder.calls[-1]["command"][1] == "exec"
 
 
 def test_plan_unknown_action_type_gives_invalid_response(basic_project: Path):

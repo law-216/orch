@@ -50,25 +50,49 @@ _UNSAFE_DOCTOR_REPORT_API_KEY = {
 }
 
 
+# Canned `codex exec --help` output containing every flag/value
+# `orch.providers.codex_cli_compat.check_codex_exec_capabilities` requires
+# -- see `tests/test_provider_codex.py`'s identical constant.
+_FAKE_EXEC_HELP_TEXT = (
+    "Usage: codex exec [OPTIONS] [PROMPT]\n"
+    "  --json  -s, --sandbox <SANDBOX_MODE> [possible values: read-only, workspace-write, danger-full-access]\n"
+    "  --skip-git-repo-check  --ignore-user-config  --ignore-rules  --ephemeral\n"
+    "  -o, --output-last-message <FILE>\n"
+)
+
+
 class _FakeRunner:
     """Routes a fake `subprocess.run`-shaped call based on whether the
-    command is `codex doctor` or `codex exec`, mirroring the exact
-    call shape `OpenAIManagerProvider` uses -- see `orch.providers.codex`'s
-    identical testing posture for `CodexAnalyzer` (no dedicated transport
-    test file exists yet for that adapter; this is the first one for the
-    Codex-CLI-backed transport in this codebase).
+    command is `codex doctor`, the `codex exec --help` capability check, or
+    a real `codex exec` invocation, mirroring the exact call shape
+    `OpenAIManagerProvider` uses -- see `orch.providers.codex`'s identical
+    testing posture for `CodexAnalyzer`.
     """
 
-    def __init__(self, *, doctor_report: dict, exec_message: str | None, exec_returncode: int = 0):
+    def __init__(
+        self,
+        *,
+        doctor_report: dict,
+        exec_message: str | None,
+        exec_returncode: int = 0,
+        help_result: subprocess.CompletedProcess[str] | None = None,
+    ):
         self.doctor_report = doctor_report
         self.exec_message = exec_message
         self.exec_returncode = exec_returncode
+        self.help_result = (
+            help_result
+            if help_result is not None
+            else subprocess.CompletedProcess(args=[], returncode=0, stdout=_FAKE_EXEC_HELP_TEXT, stderr="")
+        )
         self.calls: list[list[str]] = []
 
     def __call__(self, command, **kwargs):
         self.calls.append(command)
         if "doctor" in command:
             return subprocess.CompletedProcess(command, 0, stdout=json.dumps(self.doctor_report), stderr="")
+        if "--help" in command:
+            return self.help_result
 
         # `codex exec ... --output-last-message <path>`: the path is the
         # last argv entry -- see `_build_exec_command`.
@@ -360,9 +384,10 @@ def test_app_server_positively_confirms_included_usage_permits_manager_call_with
 
     assert response.status == ProviderStatus.SUCCESS
     assert response.decision is not None
-    # The doctor + exec calls went through `runner`; the app-server
-    # account/rate-limit check went through the SEPARATE `popen_factory`.
-    assert len(runner.calls) == 2
+    # The doctor + capability-check + exec calls went through `runner`;
+    # the app-server account/rate-limit check went through the SEPARATE
+    # `popen_factory`.
+    assert len(runner.calls) == 3
 
 
 def _ambiguous_multi_bucket_app_server_lines() -> list[str]:
@@ -407,7 +432,7 @@ def test_no_paid_fallback_preflight_permits_manager_call_when_confirmed(project_
 
     assert response.status == ProviderStatus.SUCCESS
     assert response.decision is not None
-    assert len(runner.calls) == 2
+    assert len(runner.calls) == 3
 
 
 def test_no_paid_fallback_preflight_blocks_manager_call_without_confirmation(project_root: Path):
@@ -506,6 +531,8 @@ def test_usage_limit_during_exec_maps_to_usage_limited(project_root: Path):
             self.calls.append(command)
             if "doctor" in command:
                 return subprocess.CompletedProcess(command, 0, stdout=json.dumps(self.doctor_report), stderr="")
+            if "--help" in command:
+                return subprocess.CompletedProcess(args=[], returncode=0, stdout=_FAKE_EXEC_HELP_TEXT, stderr="")
             return subprocess.CompletedProcess(
                 command, 1, stdout="", stderr="Error: usage limit reached. Resets at 2026-09-05T00:00:00Z."
             )
@@ -535,6 +562,8 @@ def test_exec_time_auth_required_is_reported_correctly(project_root: Path):
             self.calls.append(command)
             if "doctor" in command:
                 return subprocess.CompletedProcess(command, 0, stdout=json.dumps(self.doctor_report), stderr="")
+            if "--help" in command:
+                return subprocess.CompletedProcess(args=[], returncode=0, stdout=_FAKE_EXEC_HELP_TEXT, stderr="")
             return subprocess.CompletedProcess(command, 1, stdout="", stderr="Error: not logged in. Run `codex login`.")
 
     runner = _AuthFailsAtExecRunner(doctor_report=_SAFE_DOCTOR_REPORT)
@@ -543,7 +572,7 @@ def test_exec_time_auth_required_is_reported_correctly(project_root: Path):
     response = provider.analyze_goal(_goal_request(project_root))
 
     assert response.status == ProviderStatus.AUTH_REQUIRED
-    assert len(runner.calls) == 2
+    assert len(runner.calls) == 3
 
 
 def test_allow_paid_fallback_defaults_to_false():

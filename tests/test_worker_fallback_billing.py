@@ -109,6 +109,17 @@ class _CodexRunner:
         self.calls.append(command)
         if command[1] == "doctor":
             return subprocess.CompletedProcess(command, 0, stdout=json.dumps(self.doctor_report), stderr="")
+        if command[1] == "exec" and "--help" in command:
+            # Canned, always-passing `codex exec --help` output -- see
+            # `orch.providers.codex_cli_compat.check_codex_exec_capabilities`
+            # and `tests/test_provider_codex.py`'s identical fake.
+            help_text = (
+                "Usage: codex exec [OPTIONS] [PROMPT]\n"
+                "  --json  -s, --sandbox <SANDBOX_MODE> [possible values: read-only, workspace-write, danger-full-access]\n"
+                "  --skip-git-repo-check  --ignore-user-config  --ignore-rules  --ephemeral\n"
+                "  -o, --output-last-message <FILE>\n"
+            )
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout=help_text, stderr="")
         if command[1] == "exec":
             if self.final_message is not None:
                 idx = command.index("--output-last-message")

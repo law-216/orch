@@ -243,6 +243,17 @@ def _doctor_completed() -> subprocess.CompletedProcess[str]:
     )
 
 
+# Canned `codex exec --help` output containing every flag/value
+# `orch.providers.codex_cli_compat.check_codex_exec_capabilities` requires
+# -- see `tests/test_provider_codex.py`'s identical constant.
+_FAKE_EXEC_HELP_TEXT = (
+    "Usage: codex exec [OPTIONS] [PROMPT]\n"
+    "  --json  -s, --sandbox <SANDBOX_MODE> [possible values: read-only, workspace-write, danger-full-access]\n"
+    "  --skip-git-repo-check  --ignore-user-config  --ignore-rules  --ephemeral\n"
+    "  -o, --output-last-message <FILE>\n"
+)
+
+
 class _CodexRunner:
     def __init__(self, *, exec_result: subprocess.CompletedProcess[str], final_message: str | None):
         self.exec_result = exec_result
@@ -253,6 +264,8 @@ class _CodexRunner:
         self.calls.append({"command": command, **kwargs})
         if command[1] == "doctor":
             return _doctor_completed()
+        if command[1] == "exec" and "--help" in command:
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout=_FAKE_EXEC_HELP_TEXT, stderr="")
         if command[1] == "exec":
             if self.final_message is not None:
                 idx = command.index("--output-last-message")

@@ -379,6 +379,7 @@ from pathlib import Path
 
 from orch.command_execution import DEFAULT_COMMAND_TIMEOUT_SECONDS
 from orch.config import OrchConfig, load_config
+from orch.diagnostic_text import bounded_diagnostic
 from orch.errors import (
     OrchestrationClaimHeldError,
     OrchestrationNotFoundError,
@@ -567,7 +568,13 @@ def _fail_on_manager_response(ctx: _Ctx, response: ManagerResponse, *, stage: st
         if status == OrchestrationStatus.MANAGER_DECISION_INVALID
         else OrchestrationEventType.MANAGER_PROVIDER_FAILED
     )
-    ctx.add_event(event_type, f"Manager could not {stage}: {response.status.value}.", status=response.status.value)
+    ctx.add_event(
+        event_type,
+        f"Manager could not {stage}: {response.status.value}.",
+        provider=response.provider_name,
+        status=response.status.value,
+        diagnostic=bounded_diagnostic(response.diagnostic),
+    )
     _finish(ctx, status=status, error_message=response.message or f"Manager failed to {stage}.")
 
 
@@ -850,7 +857,13 @@ def _advance_worker_completed(ctx: _Ctx, env: _DriveEnv, last: IterationRecord) 
     if not routed.success or routed.plan is None:
         worker_result = worker_result_from_plan_response(task.task_id, routed, plan_id=None)
         ctx.session = _replace(ctx.session, worker_results=ctx.session.worker_results + (worker_result,))
-        ctx.add_event(OrchestrationEventType.WORKER_RESULT_RECEIVED, "Worker could not produce a plan.", kind=worker_result.kind.value)
+        ctx.add_event(
+            OrchestrationEventType.WORKER_RESULT_RECEIVED,
+            "Worker could not produce a plan.",
+            kind=worker_result.kind.value,
+            provider=worker_result.provider_name,
+            diagnostic=bounded_diagnostic(worker_result.diagnostic),
+        )
         _finish(ctx, status=OrchestrationStatus.WORKER_PROVIDER_FAILED, error_message=worker_result.message)
         return "STOP"
 

@@ -10,9 +10,13 @@ Codex session (OpenAI documents that Codex can be signed in with a ChatGPT
 account, with usage following the ChatGPT plan).
 
 CONFIRMED CLI CAPABILITIES THIS ADAPTER RELIES ON (inspected from the
-locally installed ``codex-cli 0.151.0`` via ``codex --help``,
+locally installed ``codex-cli 0.152.1`` via ``codex --help``,
 ``codex exec --help``, ``codex login status``, and ``codex doctor --json``
--- never invented, and never assumed unavailable):
+-- never invented, and never assumed unavailable; re-verified against a
+live ``codex exec --help`` after ``codex-cli`` 0.151.0 -> 0.152.1 silently
+dropped ``-a/--ask-for-approval`` from ``exec``'s flag surface -- see
+``orch.providers.codex_cli_compat``, which now checks this at runtime
+instead of hard-coding a version number):
   - ``codex exec [PROMPT]`` is the documented non-interactive entry point.
     ``-`` (or omitting the prompt argument) makes it read the prompt from
     stdin instead of argv, which this adapter uses so an arbitrarily large
@@ -24,10 +28,23 @@ locally installed ``codex-cli 0.151.0`` via ``codex --help``,
     event stream.
   - ``-s/--sandbox read-only`` is a real, documented sandbox mode
     (`[possible values: read-only, workspace-write, danger-full-access]`).
-  - ``-a/--ask-for-approval never`` avoids any interactive approval prompt
-    (documented: "Execution failures are immediately returned to the
-    model" instead of blocking for human input), which matters because
-    this adapter's subprocess has no interactive terminal attached.
+  - ``codex exec`` has NO interactive-approval flag at all as of
+    ``codex-cli 0.152.1`` -- ``-a/--ask-for-approval`` was removed from
+    ``codex exec --help`` (it survives only as a top-level/interactive-mode
+    flag, which this adapter never invokes). This is not a safety
+    regression: ``codex exec``'s subprocess has no interactive terminal
+    attached, so there was never anything for an approval prompt to block
+    on; execution failures are simply returned to the model, exactly the
+    behavior the old ``never`` policy asked for explicitly. This adapter
+    does NOT compensate by passing ``--approve-for-me`` (routes approvals
+    through automatic review under the broader WORKSPACE-WRITE sandbox) or
+    ``--dangerously-bypass-approvals-and-sandbox`` (skips sandboxing
+    entirely) -- neither is needed, and both would weaken the
+    ``--sandbox read-only`` isolation this adapter requires. See
+    `orch.providers.codex_cli_compat` for the runtime preflight that
+    confirms the CLI flags this adapter actually needs are still
+    supported, rather than hard-coding another version assumption that
+    would go stale on the next Codex release.
   - ``--skip-git-repo-check`` allows running outside a Git repository,
     which Orch's disposable scratch directory is.
   - ``--ignore-user-config`` skips loading ``$CODEX_HOME/config.toml``
@@ -201,6 +218,11 @@ from orch.providers.codex_account import (
     build_child_environment,
     run_billing_preflight,
 )
+from orch.providers.codex_cli_compat import (
+    DEFAULT_CAPABILITY_CHECK_TIMEOUT_SECONDS,
+    CliCapabilityResult,
+    check_codex_exec_capabilities,
+)
 from orch.providers.prompt import (
     build_analysis_prompt,
     build_change_generation_prompt,
@@ -309,6 +331,13 @@ class CodexAnalyzer(ProjectAnalyzer):
         self.human_auto_reload_confirmed_off = human_auto_reload_confirmed_off
         self.timeout_seconds = timeout_seconds
         self.max_snapshot_bytes = max_snapshot_bytes
+        # Memoized `codex_cli_compat.check_codex_exec_capabilities` result --
+        # see `_check_cli_capabilities`. `None` means "not checked yet this
+        # instance's lifetime"; computed at most once per `CodexAnalyzer`
+        # instance (a long-lived orchestration loop reuses one instance
+        # across many calls, and the installed CLI's flag surface cannot
+        # change mid-process), never persisted across instances/processes.
+        self._exec_capability_result: CliCapabilityResult | None = None
 
     def _resolve_executable(self) -> str | None:
         return self._which(self._executable_name)
@@ -330,8 +359,6 @@ class CodexAnalyzer(ProjectAnalyzer):
             "--json",
             "--sandbox",
             "read-only",
-            "--ask-for-approval",
-            "never",
             "--skip-git-repo-check",
             "--ignore-user-config",
             "--ignore-rules",
@@ -339,6 +366,29 @@ class CodexAnalyzer(ProjectAnalyzer):
             "--output-last-message",
             output_last_message_path,
         ]
+
+    def _check_cli_capabilities(self, executable: str) -> AnalysisResponse | None:
+        """CLI-capability preflight -- see `orch.providers.codex_cli_compat`
+        module docstring. Returns `None` when safe to proceed to a real
+        `codex exec` invocation, otherwise a controlled `AnalysisResponse`
+        (`UNAVAILABLE`) to return immediately instead. `plan()`/
+        `generate_change_set()` convert this into their own response type
+        the same way they already convert `_run_doctor_check`'s result.
+        Memoized on `self` (see `__init__`) so a long-lived instance only
+        pays this cost once, not on every call.
+        """
+        if self._exec_capability_result is None:
+            self._exec_capability_result = check_codex_exec_capabilities(
+                executable=executable,
+                runner=self._runner,
+                timeout_seconds=min(self.timeout_seconds, DEFAULT_CAPABILITY_CHECK_TIMEOUT_SECONDS),
+            )
+        result = self._exec_capability_result
+        if result.proceed:
+            return None
+        return AnalysisResponse(
+            status=result.status, provider_name=self.name, message=result.message, diagnostic=result.diagnostic
+        )
 
     def analyze(self, request: AnalysisRequest) -> AnalysisResponse:
         availability = self.check_availability()
@@ -438,6 +488,10 @@ class CodexAnalyzer(ProjectAnalyzer):
                 if safety_response is not None:
                     return _as_plan_response(safety_response)
 
+            capability_response = self._check_cli_capabilities(executable)
+            if capability_response is not None:
+                return _as_plan_response(capability_response)
+
             output_last_message_path = str(Path(scratch_dir) / "orch-codex-output.txt")
             command = self._build_exec_command(executable, output_last_message_path)
             outcome = self._run_exec_subprocess(command, scratch_dir, child_env, prompt)
@@ -483,6 +537,16 @@ class CodexAnalyzer(ProjectAnalyzer):
                         message=safety_response.message,
                         diagnostic=safety_response.diagnostic,
                     )
+
+            capability_response = self._check_cli_capabilities(executable)
+            if capability_response is not None:
+                return ChangeGenerationResponse(
+                    status=capability_response.status,
+                    provider_name=capability_response.provider_name,
+                    session_id=capability_response.session_id,
+                    message=capability_response.message,
+                    diagnostic=capability_response.diagnostic,
+                )
 
             output_last_message_path = str(Path(scratch_dir) / "orch-codex-output.txt")
             command = self._build_exec_command(executable, output_last_message_path)
@@ -612,6 +676,10 @@ class CodexAnalyzer(ProjectAnalyzer):
                 safety_response = self._run_doctor_check(executable, scratch_dir, child_env)
                 if safety_response is not None:
                     return safety_response
+
+            capability_response = self._check_cli_capabilities(executable)
+            if capability_response is not None:
+                return capability_response
 
             output_last_message_path = str(Path(scratch_dir) / "orch-codex-output.txt")
             command = self._build_exec_command(executable, output_last_message_path)

@@ -266,6 +266,89 @@ def test_worker_provider_failure_is_recorded(project_root: Path, registry: Proje
 
 
 # ---------------------------------------------------------------------------
+# E2. Provider failure diagnostics are persisted durably, bounded, and
+# sanitized -- see `orch.diagnostic_text.bounded_diagnostic`. Before this,
+# a `ManagerResponse`/`PlanResponse.diagnostic` (the actual CLI/parser
+# error text a provider captured) was computed but then dropped on the
+# floor before ever reaching the durable `OrchestrationSession` -- only a
+# bare `error_message`/status label survived, which is exactly what made
+# the first real live-orchestration failure
+# (`060c1af6b84e4c5eafe65a39ce2a13dd`) hard to diagnose from session state
+# alone.
+# ---------------------------------------------------------------------------
+
+
+def test_manager_provider_failure_diagnostic_is_persisted_bounded_and_sanitized(project_root: Path, registry: ProjectRegistry):
+    _initialize(project_root, registry)
+    raw_diagnostic = (
+        "error: unexpected argument '--example' found\n\n"
+        "Usage: codex exec [OPTIONS] [PROMPT]\n"
+        "OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz123456 leaked-in-stderr\n"
+        + ("word " * 300)
+    )
+    manager = _ScriptedManager(
+        [
+            ManagerResponse(
+                status=ProviderStatus.FAILED,
+                provider_name="openai",
+                message="Codex exited with an error during a manager decision.",
+                diagnostic=raw_diagnostic,
+            )
+        ]
+    )
+
+    session = run_orchestration_cycle(project_root, "goal", manager=manager, worker_plan_analyzers=[])
+
+    assert session.status == OrchestrationStatus.MANAGER_PROVIDER_FAILED
+    failure_events = [e for e in session.events if e.event_type == OrchestrationEventType.MANAGER_PROVIDER_FAILED]
+    assert len(failure_events) == 1
+    detail = failure_events[0].detail
+
+    assert detail["provider"] == "openai"
+    assert detail["status"] == "failed"
+    diagnostic = detail["diagnostic"]
+    # Preserves the useful CLI parser error...
+    assert "unexpected argument" in diagnostic
+    assert "--example" in diagnostic
+    # ...but never the secret, and never the full unbounded text.
+    assert "sk-abcdefghijklmnopqrstuvwxyz123456" not in diagnostic
+    assert len(diagnostic) <= 500
+    assert len(diagnostic) < len(raw_diagnostic)
+
+
+def test_worker_provider_failure_diagnostic_is_persisted_bounded_and_sanitized(project_root: Path, registry: ProjectRegistry):
+    _initialize(project_root, registry)
+    manager = _ScriptedManager([_success_response(_delegate())])
+    raw_diagnostic = (
+        "error: unexpected argument '--example' found\n"
+        "ANTHROPIC_API_KEY=sk-ant-abcdefghijklmnopqrstuvwxyz123456\n"
+        + ("word " * 300)
+    )
+    failing_analyzer = _ScriptedPlanAnalyzer(
+        [
+            PlanResponse(
+                status=ProviderStatus.FAILED, provider_name="claude", message="claude crashed", diagnostic=raw_diagnostic
+            )
+        ]
+    )
+
+    session = run_orchestration_cycle(project_root, "goal", manager=manager, worker_plan_analyzers=[failing_analyzer])
+
+    assert session.status == OrchestrationStatus.WORKER_PROVIDER_FAILED
+    worker_result = session.worker_results[0]
+    assert "unexpected argument" in worker_result.diagnostic
+    assert "sk-ant-abcdefghijklmnopqrstuvwxyz123456" not in worker_result.diagnostic
+    assert len(worker_result.diagnostic) <= 500
+
+    result_events = [e for e in session.events if e.event_type == OrchestrationEventType.WORKER_RESULT_RECEIVED]
+    assert len(result_events) == 1
+    detail = result_events[0].detail
+    assert detail["provider"] == "claude"
+    assert "unexpected argument" in detail["diagnostic"]
+    assert "sk-ant-abcdefghijklmnopqrstuvwxyz123456" not in detail["diagnostic"]
+
+
+# ---------------------------------------------------------------------------
 # F. Manager evaluation failure -> worker/execution evidence remains persisted.
 # ---------------------------------------------------------------------------
 

@@ -26,6 +26,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
+from orch.diagnostic_text import bounded_diagnostic
 from orch.errors import OrchestrationStateCorruptionError
 from orch.providers.base import ProviderStatus
 from orch.providers.router import RoutedPlanResult
@@ -160,6 +161,26 @@ def _distinct_provider_sequence(attempts) -> tuple[str, ...]:
     return tuple(sequence)
 
 
+def _bounded_attempts_diagnostic(attempts) -> str:
+    """Bounded, durable-safe diagnostic summary for a failed worker call:
+    every attempt's `provider: status` label (a GUI-cheap, always-present
+    audit trail), plus the LAST attempt's own raw diagnostic text (the
+    actual CLI/parser error, if the provider captured one) -- routed
+    through `bounded_diagnostic` (see `orch.diagnostic_text`) so neither
+    piece can grow unbounded or leak an obvious secret into durable
+    storage. Earlier attempts' own diagnostic text is intentionally
+    omitted (their status label is already recorded) to keep this bounded
+    to roughly one screen's worth of text.
+    """
+    labels = "; ".join(f"{a.provider_name}: {a.status.value}" for a in attempts)
+    last_diagnostic = attempts[-1].diagnostic if attempts else ""
+    if last_diagnostic:
+        combined = f"{labels} | {last_diagnostic}" if labels else last_diagnostic
+    else:
+        combined = labels
+    return bounded_diagnostic(combined)
+
+
 def _fallback_reason(attempts, *, final_provider: str) -> str:
     """Bounded summary of why any provider(s) BEFORE `final_provider` in
     `attempts` were skipped -- empty when `final_provider` was the only
@@ -201,7 +222,7 @@ def worker_result_from_plan_response(task_id: str, routed: RoutedPlanResult, *, 
         )
 
     last_status = routed.status
-    diagnostic = "; ".join(f"{a.provider_name}: {a.status.value}" for a in routed.attempts)
+    diagnostic = _bounded_attempts_diagnostic(routed.attempts)
     final_provider = routed.attempts[-1].provider_name if routed.attempts else ""
     return WorkerResult(
         task_id=task_id,
