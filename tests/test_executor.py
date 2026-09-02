@@ -781,15 +781,49 @@ def test_install_dependency_action_type_cannot_start(project_root: Path, registr
     assert any(r.code == StartRefusalCode.UNSUPPORTED_ACTION_TYPE for r in outcome.eligibility.refusals)
 
 
-def test_approval_required_step_cannot_start(project_root: Path, registry: ProjectRegistry):
+def test_approval_required_step_pauses_run_instead_of_refusing_start(project_root: Path, registry: ProjectRegistry):
+    """A plan whose only issue is one `HUMAN_APPROVAL_REQUIRED` step must
+    now START -- see this milestone's "AUTOMATIC STEPS BEFORE APPROVAL".
+    Automatic predecessors execute; the approval-required step durably
+    pauses the run instead of refusing eligibility outright.
+    """
+    from orch.approval_model import ApprovalStatus
+    from orch.run_model import StepStatus
+
     plan_dict = _plan_dict(command_argv=(PYTHON, "-c", "pass"))
     plan_dict["steps"][1]["target_paths"] = ["../outside.txt"]
     persisted = _persist_plan(project_root, registry, plan_dict)
+    generator = _ScriptedChangeGenerator([])  # would raise if ever called -- s2 never executes
 
-    outcome = start_run(project_root, persisted.plan_id)
+    outcome = start_run(project_root, persisted.plan_id, change_generators=[generator])
 
-    assert outcome.started is False
-    assert any(r.code == StartRefusalCode.APPROVAL_FLOW_NOT_IMPLEMENTED for r in outcome.eligibility.refusals)
+    assert outcome.started is True
+    run = outcome.run
+    assert run.status == RunStatus.WAITING_FOR_APPROVAL
+    assert run.current_step_id == "s2"
+
+    step_statuses = {s.step_id: s.status for s in run.steps}
+    assert step_statuses["s1"] == StepStatus.SUCCEEDED
+    assert step_statuses["s2"] == StepStatus.WAITING_FOR_APPROVAL
+    assert step_statuses["s3"] == StepStatus.PENDING  # never reached
+    assert generator.requests == []
+
+    assert len(run.approval_requests) == 1
+    approval = run.approval_requests[0]
+    assert approval.status == ApprovalStatus.PENDING
+    assert approval.run_id == run.run_id
+    assert approval.plan_id == run.plan_id
+    assert approval.step_id == "s2"
+    assert approval.targets == ("../outside.txt",)
+    assert run.pause_fingerprint is not None
+
+    from orch.execution_lock import read_execution_lock
+    from orch.project_loader import load_initialized_project
+
+    loaded = load_initialized_project(project_root)
+    lock = read_execution_lock(loaded.orch_dir)
+    assert lock is not None  # PROJECT MUST REMAIN RESERVED WHILE WAITING
+    assert lock.run_id == run.run_id
 
 
 def test_denied_step_cannot_start(project_root: Path, registry: ProjectRegistry):

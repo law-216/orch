@@ -78,7 +78,17 @@ from pathlib import Path
 from orch import __version__
 from orch.crash_recovery import RecoveryOutcome, recover_run
 from orch.errors import OrchError, ProjectNotInitializedError
-from orch.executor import StartEligibility, StartOutcome, start_run
+from orch.executor import (
+    ApprovalDecisionOutcome,
+    RejectionOutcome,
+    ResumeOutcome,
+    StartEligibility,
+    StartOutcome,
+    approve_run,
+    reject_run,
+    resume_run,
+    start_run,
+)
 from orch.interactive_init import InteractiveInitOutcome, InteractiveInitResult, run_interactive_initialization
 from orch.pending_analysis import save_pending_analysis
 from orch.plan_loader import load_plan
@@ -116,6 +126,7 @@ EXIT_START_REFUSED = 10
 EXIT_START_EXECUTION_FAILED = 11
 EXIT_START_CANCELLED = 12
 EXIT_START_ROLLBACK_FAILED = 13
+EXIT_START_WAITING_FOR_APPROVAL = 14
 
 # `orch recover`'s own exit codes -- deliberately a separate family from
 # `orch start`'s (above), since a caller/GUI needs to tell "there was
@@ -127,6 +138,38 @@ EXIT_RECOVER_SUCCEEDED = 20
 EXIT_RECOVER_NOT_NEEDED = 21
 EXIT_RECOVER_INCOMPLETE = 22
 EXIT_RECOVER_REFUSED = 23
+
+# `orch approve` -- never executes anything (see `orch.executor.approve_run`'s
+# "APPROVE DOES NOT EXECUTE"), so its exit codes are deliberately simple:
+# a NEW decision recorded, the SAME decision already recorded (idempotent
+# no-op, not an error), or refused outright (unknown run, wrong project,
+# not waiting, or the opposite decision already final).
+EXIT_APPROVE_RECORDED = 30
+EXIT_APPROVE_ALREADY_DECIDED = 31
+EXIT_APPROVE_REFUSED = 32
+
+# `orch reject` additionally rolls back this run's own prior Orch-applied
+# file changes -- see `orch.executor.reject_run`. Distinguishes a fully
+# completed rejection+rollback from one whose rollback could not fully
+# complete (project stays locked; `orch recover` may resolve it later),
+# from the SAME idempotent-no-op/refused shape `orch approve` has.
+EXIT_REJECT_COMPLETED = 40
+EXIT_REJECT_INCOMPLETE_ROLLBACK = 41
+EXIT_REJECT_ALREADY_DECIDED = 42
+EXIT_REJECT_REFUSED = 43
+
+# `orch resume` -- a separate family from `orch start`'s, even though a
+# resumed run can reach the exact same final states, since a caller/GUI
+# needs to tell "this was a resume attempt" apart from "this was an
+# initial start" from the exit code alone. `PAUSED_AGAIN` is distinct from
+# every other outcome: a LATER approval-required step was reached (see
+# module docstring "MULTIPLE APPROVALS") -- not a failure, not done yet.
+EXIT_RESUME_SUCCEEDED = 50
+EXIT_RESUME_PAUSED_AGAIN = 51
+EXIT_RESUME_EXECUTION_FAILED = 52
+EXIT_RESUME_CANCELLED = 53
+EXIT_RESUME_ROLLBACK_FAILED = 54
+EXIT_RESUME_REFUSED = 55
 
 
 def _yes_no(value: bool) -> str:
@@ -551,8 +594,57 @@ def _render_start_refusal(eligibility: StartEligibility) -> str:
     return "\n".join(lines)
 
 
+def _render_pause(run: RunRecord, titles: dict[str, str]) -> str:
+    """Dedicated rendering for `run.status == WAITING_FOR_APPROVAL` --
+    shared by `orch start` and `orch resume`, since either can pause at an
+    approval-required step (see `orch.executor`'s "MULTIPLE APPROVALS").
+    """
+    lines = ["Orch Run", ""]
+    for step in run.steps:
+        mark = _STEP_STATUS_MARKS.get(step.status, "?")
+        lines.append(f"  [{mark}] {titles.get(step.step_id, step.step_id)}")
+    lines.append("")
+    lines.append("! Approval required")
+    lines.append("")
+
+    current_id = run.current_step_id
+    step_state = next((s for s in run.steps if s.step_id == current_id), None) if current_id is not None else None
+    approval = None
+    if step_state is not None and step_state.approval_id is not None:
+        approval = next((a for a in run.approval_requests if a.approval_id == step_state.approval_id), None)
+
+    if step_state is not None:
+        lines.append("Step:")
+        lines.append(f"  {titles.get(step_state.step_id, step_state.step_id)}")
+        lines.append("")
+
+    if approval is not None:
+        lines.append("Reason:")
+        lines.append(f"  {approval.reason}")
+        lines.append("")
+        lines.append("Targets:")
+        if approval.targets:
+            lines.extend(f"  - {t}" for t in approval.targets)
+        else:
+            lines.append("  (none)")
+        lines.append("")
+
+    lines.append("Run:")
+    lines.append(f"  {run.run_id}")
+    lines.append("")
+    lines.append("Approve:")
+    lines.append(f"  orch approve {run.run_id}")
+    lines.append("")
+    lines.append("Reject:")
+    lines.append(f"  orch reject {run.run_id}")
+    return "\n".join(lines)
+
+
 def _render_run_result(run: RunRecord, plan: ProjectPlan | None) -> str:
     titles = {step.step_id: step.title for step in plan.steps} if plan is not None else {}
+
+    if run.status == RunStatus.WAITING_FOR_APPROVAL:
+        return _render_pause(run, titles)
 
     lines = ["Orch Run", ""]
     lines.append("Plan:")
@@ -650,11 +742,177 @@ def _cmd_start(args: argparse.Namespace) -> int:
 
     if run.status == RunStatus.SUCCEEDED:
         return EXIT_SUCCESS
+    if run.status == RunStatus.WAITING_FOR_APPROVAL:
+        return EXIT_START_WAITING_FOR_APPROVAL
     if summarize_file_changes(run).outcome == FileChangeOutcome.RESTORATION_INCOMPLETE:
         return EXIT_START_ROLLBACK_FAILED
     if run.status == RunStatus.CANCELLED:
         return EXIT_START_CANCELLED
     return EXIT_START_EXECUTION_FAILED
+
+
+def _parse_run_id_args(args: argparse.Namespace) -> tuple[Path, str]:
+    """Shared two-arg-form parsing for `orch approve`/`orch reject`/
+    `orch resume` -- mirrors `orch recover`'s identical convention: an
+    explicit run ID only, never guessed.
+    """
+    if args.run_id is None:
+        return Path.cwd(), args.path_or_run_id
+    return Path(args.path_or_run_id), args.run_id
+
+
+def _render_approval_decision(outcome: ApprovalDecisionOutcome, *, verb: str, past_participle: str) -> str:
+    lines = [f"Orch {verb.capitalize()}", ""]
+
+    if outcome.refusals:
+        lines.append(f"{verb.capitalize()} refused:")
+        lines.extend(f"  - {r.message}" for r in outcome.refusals)
+        return "\n".join(lines)
+
+    if outcome.already_decided:
+        status = outcome.approval.status.value if outcome.approval is not None else "decided"
+        lines.append(f"This approval was already {status}.")
+    else:
+        lines.append(f"Approval {past_participle}.")
+
+    if outcome.run is not None:
+        lines.append("")
+        lines.append("Run:")
+        lines.append(f"  {outcome.run.run_id}")
+        if verb == "approve" and not outcome.already_decided:
+            lines.append("")
+            lines.append("Resume with:")
+            lines.append(f"  orch resume {outcome.run.run_id}")
+    return "\n".join(lines)
+
+
+def _cmd_approve(args: argparse.Namespace) -> int:
+    target, run_id = _parse_run_id_args(args)
+
+    try:
+        outcome: ApprovalDecisionOutcome = approve_run(target, run_id, note=args.note)
+    except OrchError as exc:
+        print(f"Orch could not record this approval: {exc}", file=sys.stderr)
+        return EXIT_APPROVE_REFUSED
+
+    print(_render_approval_decision(outcome, verb="approve", past_participle="recorded"))
+
+    if outcome.refusals:
+        return EXIT_APPROVE_REFUSED
+    if outcome.already_decided:
+        return EXIT_APPROVE_ALREADY_DECIDED
+    return EXIT_APPROVE_RECORDED
+
+
+def _render_rejection_result(outcome: RejectionOutcome) -> str:
+    lines = ["Orch Rejection", ""]
+
+    if outcome.refusals and not outcome.rejected:
+        lines.append("Rejection refused:")
+        lines.extend(f"  - {r.message}" for r in outcome.refusals)
+        return "\n".join(lines)
+
+    if outcome.already_decided:
+        lines.append("This approval was already rejected.")
+        if outcome.run is not None:
+            lines.append("")
+            lines.append("Run:")
+            lines.append(f"  {outcome.run.run_id}")
+        return "\n".join(lines)
+
+    lines.append("Approval rejected.")
+    lines.append("")
+    lines.append("The task was cancelled.")
+    lines.append("")
+
+    if outcome.refusals:
+        # Rejected, but rollback itself could not even be attempted safely
+        # (e.g. the execution lock no longer matches) -- see `reject_run`.
+        lines.extend(f"  ! {r.message}" for r in outcome.refusals)
+        lines.append("")
+        lines.append("Orch will not start another run until recovery is resolved.")
+    elif outcome.manual_attention_paths:
+        lines.append("Manual attention required:")
+        lines.extend(f"  - {p}" for p in outcome.manual_attention_paths)
+        lines.append("")
+        lines.append("Orch will not start another run until recovery is resolved.")
+    else:
+        if outcome.rolled_back_paths:
+            lines.append("Project changes were restored.")
+        else:
+            lines.append("No project files needed to be restored.")
+        if outcome.lock_released:
+            lines.append("Execution lock released.")
+
+    if outcome.run is not None:
+        lines.append("")
+        lines.append("Run:")
+        lines.append(f"  {outcome.run.run_id}")
+    return "\n".join(lines)
+
+
+def _cmd_reject(args: argparse.Namespace) -> int:
+    target, run_id = _parse_run_id_args(args)
+
+    try:
+        outcome: RejectionOutcome = reject_run(target, run_id, note=args.note)
+    except OrchError as exc:
+        print(f"Orch could not record this rejection: {exc}", file=sys.stderr)
+        return EXIT_REJECT_REFUSED
+
+    print(_render_rejection_result(outcome))
+
+    if not outcome.rejected:
+        if outcome.already_decided:
+            return EXIT_REJECT_ALREADY_DECIDED
+        return EXIT_REJECT_REFUSED
+    if outcome.manual_attention_paths or outcome.refusals:
+        return EXIT_REJECT_INCOMPLETE_ROLLBACK
+    return EXIT_REJECT_COMPLETED
+
+
+def _render_resume_refusal(outcome: ResumeOutcome) -> str:
+    lines = ["Orch Resume", "", "Resume refused:"]
+    lines.extend(f"  - {r.message}" for r in outcome.refusals)
+    lines.append("")
+    lines.append("No files were changed. No command was executed.")
+    return "\n".join(lines)
+
+
+def _cmd_resume(args: argparse.Namespace) -> int:
+    target, run_id = _parse_run_id_args(args)
+
+    try:
+        outcome: ResumeOutcome = resume_run(target, run_id)
+    except OrchError as exc:
+        print(f"Orch could not resume this run: {exc}", file=sys.stderr)
+        return EXIT_RESUME_REFUSED
+
+    if not outcome.resumed:
+        print(_render_resume_refusal(outcome))
+        return EXIT_RESUME_REFUSED
+
+    run = outcome.run
+    assert run is not None
+
+    plan: ProjectPlan | None = None
+    try:
+        loaded = load_initialized_project(target)
+        plan = load_plan(loaded.orch_dir, run.plan_id).plan
+    except OrchError:
+        pass  # Display-only lookup; the resume itself already completed either way.
+
+    print(_render_run_result(run, plan))
+
+    if run.status == RunStatus.SUCCEEDED:
+        return EXIT_RESUME_SUCCEEDED
+    if run.status == RunStatus.WAITING_FOR_APPROVAL:
+        return EXIT_RESUME_PAUSED_AGAIN
+    if summarize_file_changes(run).outcome == FileChangeOutcome.RESTORATION_INCOMPLETE:
+        return EXIT_RESUME_ROLLBACK_FAILED
+    if run.status == RunStatus.CANCELLED:
+        return EXIT_RESUME_CANCELLED
+    return EXIT_RESUME_EXECUTION_FAILED
 
 
 def _render_recovery_refusal(outcome: RecoveryOutcome) -> str:
@@ -827,6 +1085,44 @@ def build_parser() -> argparse.ArgumentParser:
         help="The run ID to recover, when the first argument was a project path instead.",
     )
     recover_parser.set_defaults(func=_cmd_recover)
+
+    approve_parser = subparsers.add_parser(
+        "approve", help="Durably record human approval of a paused run's current step (never executes)."
+    )
+    approve_parser.add_argument(
+        "path_or_run_id",
+        help="The run ID to approve, or a project path when a second RUN_ID argument is also given.",
+    )
+    approve_parser.add_argument(
+        "run_id", nargs="?", default=None, help="The run ID to approve, when the first argument was a project path instead."
+    )
+    approve_parser.add_argument("--note", default=None, help="Optional human-readable note recorded with the decision.")
+    approve_parser.set_defaults(func=_cmd_approve)
+
+    reject_parser = subparsers.add_parser(
+        "reject", help="Durably record human rejection of a paused run's current step and roll back prior changes."
+    )
+    reject_parser.add_argument(
+        "path_or_run_id",
+        help="The run ID to reject, or a project path when a second RUN_ID argument is also given.",
+    )
+    reject_parser.add_argument(
+        "run_id", nargs="?", default=None, help="The run ID to reject, when the first argument was a project path instead."
+    )
+    reject_parser.add_argument("--note", default=None, help="Optional human-readable note recorded with the decision.")
+    reject_parser.set_defaults(func=_cmd_reject)
+
+    resume_parser = subparsers.add_parser(
+        "resume", help="Resume a paused run after its current step's approval was recorded as approved."
+    )
+    resume_parser.add_argument(
+        "path_or_run_id",
+        help="The run ID to resume, or a project path when a second RUN_ID argument is also given.",
+    )
+    resume_parser.add_argument(
+        "run_id", nargs="?", default=None, help="The run ID to resume, when the first argument was a project path instead."
+    )
+    resume_parser.set_defaults(func=_cmd_resume)
 
     return parser
 

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from orch.approval_model import ApprovalRequest, ApprovalStatus
 from orch.change_set import FileChangeOperation
 from orch.crash_recovery import RecoveryRefusalCode, recover_run
 from orch.execution_lock import acquire_execution_lock, read_execution_lock
@@ -158,6 +159,8 @@ def _build_run(
     status: RunStatus,
     current_step_id: str | None,
     steps: list[RunStepState],
+    approval_requests: tuple[ApprovalRequest, ...] = (),
+    pause_fingerprint=None,
 ) -> RunRecord:
     fingerprint = compute_snapshot_fingerprint(build_project_snapshot(loaded.root), loaded.profile)
     return RunRecord(
@@ -174,6 +177,8 @@ def _build_run(
         steps=tuple(steps),
         current_step_id=current_step_id,
         fingerprint_at_start=fingerprint,
+        pause_fingerprint=pause_fingerprint,
+        approval_requests=approval_requests,
     )
 
 
@@ -1420,3 +1425,216 @@ def test_completed_command_step_does_not_block_file_recovery(project_root: Path,
     assert outcome.recovered_paths == ("tests/test_converter.py",)
     assert target.read_bytes() == original
     assert outcome.lock_released is True
+
+
+# ---------------------------------------------------------------------------
+# 44. Crash recovery does not eat an intentional approval pause
+# ---------------------------------------------------------------------------
+
+
+def test_recovery_does_not_touch_a_valid_intentional_pause(project_root: Path, registry: ProjectRegistry):
+    """`WAITING_FOR_APPROVAL` plus a valid PENDING approval plus a matching
+    execution lock whose owner is now DEAD (exactly what a normal `orch
+    start` exiting after creating a pause looks like) must NEVER be
+    treated as a crash -- see `orch.crash_recovery`'s "INTENTIONAL PAUSE
+    VS. CRASH".
+    """
+    loaded = _initialize(project_root, registry)
+    original = b"original\n"
+    applied = b"applied and intentional (a prior AUTOMATIC step)\n"
+    target = project_root / "tests" / "test_converter.py"
+    target.write_bytes(applied)
+
+    run_id = "run-intentional-pause"
+    record = _edit_record(loaded, run_id, "s1", "tests/test_converter.py", original=original, applied=applied)
+    step1 = RunStepState(step_id="s1", status=StepStatus.SUCCEEDED, file_changes=(record,))
+
+    approval = ApprovalRequest(
+        approval_id="appr-1", run_id=run_id, plan_id="plan-1", step_id="s2", action_type="edit_file",
+        targets=("src/converter.py",), command_spec=None, reason="requires approval",
+        requested_at="2026-01-01T00:00:02+00:00", status=ApprovalStatus.PENDING,
+    )
+    step2 = RunStepState(step_id="s2", status=StepStatus.WAITING_FOR_APPROVAL, approval_id="appr-1")
+
+    pause_fp = compute_snapshot_fingerprint(build_project_snapshot(loaded.root), loaded.profile)
+    run = _build_run(
+        loaded, run_id, status=RunStatus.WAITING_FOR_APPROVAL, current_step_id="s2", steps=[step1, step2],
+        approval_requests=(approval,), pause_fingerprint=pause_fp,
+    )
+    save_run(loaded.orch_dir, run)
+    acquire_execution_lock(loaded.orch_dir, run_id=run_id, plan_id="plan-1")
+
+    outcome = recover_run(project_root, run_id, process_liveness_checker=_dead)
+
+    assert outcome.attempted is True
+    assert outcome.recovered_paths == ()
+    assert outcome.already_resolved_paths == ()
+    assert outcome.manual_attention_paths == ()
+    assert outcome.lock_released is False  # the project remains reserved for approve/reject/resume
+    assert "not a crash" in outcome.message.lower() or "intentionally paused" in outcome.message.lower()
+
+    # The predecessor's intentional mutation is untouched -- never rolled back.
+    assert target.read_bytes() == applied
+
+    reloaded = load_run(loaded.orch_dir, run_id)
+    assert reloaded.status == RunStatus.WAITING_FOR_APPROVAL  # never finalized as crashed
+    assert reloaded.steps[1].status == StepStatus.WAITING_FOR_APPROVAL
+    assert reloaded.approval_requests[0].status == ApprovalStatus.PENDING
+
+    assert read_execution_lock(loaded.orch_dir) is not None
+
+
+def test_recovery_does_not_touch_an_approved_intentional_pause(project_root: Path, registry: ProjectRegistry):
+    """Scenario C: `WAITING_FOR_APPROVAL` plus an APPROVED (not yet
+    resumed) request is STILL an intentional pause -- recovery must wait
+    for explicit `orch resume`, never act on its own.
+    """
+    loaded = _initialize(project_root, registry)
+    run_id = "run-approved-pause"
+    approval = ApprovalRequest(
+        approval_id="appr-1", run_id=run_id, plan_id="plan-1", step_id="s1", action_type="edit_file",
+        targets=("src/converter.py",), command_spec=None, reason="requires approval",
+        requested_at="2026-01-01T00:00:00+00:00", status=ApprovalStatus.APPROVED, decided_at="2026-01-01T00:00:05+00:00",
+    )
+    step1 = RunStepState(step_id="s1", status=StepStatus.WAITING_FOR_APPROVAL, approval_id="appr-1")
+    pause_fp = compute_snapshot_fingerprint(build_project_snapshot(loaded.root), loaded.profile)
+    run = _build_run(
+        loaded, run_id, status=RunStatus.WAITING_FOR_APPROVAL, current_step_id="s1", steps=[step1],
+        approval_requests=(approval,), pause_fingerprint=pause_fp,
+    )
+    save_run(loaded.orch_dir, run)
+    acquire_execution_lock(loaded.orch_dir, run_id=run_id, plan_id="plan-1")
+
+    outcome = recover_run(project_root, run_id, process_liveness_checker=_dead)
+
+    assert outcome.attempted is True
+    assert outcome.lock_released is False
+    reloaded = load_run(loaded.orch_dir, run_id)
+    assert reloaded.status == RunStatus.WAITING_FOR_APPROVAL
+    assert read_execution_lock(loaded.orch_dir) is not None
+
+
+def test_recovery_falls_through_for_rejected_but_still_waiting_run(project_root: Path, registry: ProjectRegistry):
+    """Scenario E: a `REJECTED` approval coexisting with `WAITING_FOR_APPROVAL`
+    is exactly what a hard crash mid-`orch reject` leaves behind (see
+    `orch.executor.reject_run`'s docstring) -- never treated as a clean
+    intentional pause. Recovery must fall through to the normal,
+    liveness-gated crash path and finish the interrupted rollback.
+    """
+    loaded = _initialize(project_root, registry)
+    applied = b"generated\n"
+    target = project_root / "src" / "generated.py"
+    target.write_bytes(applied)  # Orch created this file; not yet rolled back
+
+    run_id = "run-crashed-mid-reject"
+    record = _create_record("src/generated.py", applied=applied)
+    step1 = RunStepState(step_id="s1", status=StepStatus.SUCCEEDED, file_changes=(record,))
+
+    approval = ApprovalRequest(
+        approval_id="appr-1", run_id=run_id, plan_id="plan-1", step_id="s2", action_type="edit_file",
+        targets=("tests/test_converter.py",), command_spec=None, reason="requires approval",
+        requested_at="2026-01-01T00:00:02+00:00", status=ApprovalStatus.REJECTED, decided_at="2026-01-01T00:00:05+00:00",
+    )
+    step2 = RunStepState(step_id="s2", status=StepStatus.WAITING_FOR_APPROVAL, approval_id="appr-1")
+
+    pause_fp = compute_snapshot_fingerprint(build_project_snapshot(loaded.root), loaded.profile)
+    run = _build_run(
+        loaded, run_id, status=RunStatus.WAITING_FOR_APPROVAL, current_step_id="s2", steps=[step1, step2],
+        approval_requests=(approval,), pause_fingerprint=pause_fp,
+    )
+    save_run(loaded.orch_dir, run)
+    acquire_execution_lock(loaded.orch_dir, run_id=run_id, plan_id="plan-1")
+
+    outcome = recover_run(project_root, run_id, process_liveness_checker=_dead)
+
+    # Falls through to the NORMAL crash-recovery path: the created file is
+    # rolled back (removed), and the run is finalized as FAILED, never left
+    # claiming an intentional pause.
+    assert outcome.attempted is True
+    assert outcome.recovered_paths == ("src/generated.py",)
+    assert not target.exists()
+    assert outcome.lock_released is True
+    reloaded = load_run(loaded.orch_dir, run_id)
+    assert reloaded.status == RunStatus.FAILED
+
+
+def test_recovery_falls_through_when_pause_fingerprint_missing(project_root: Path, registry: ProjectRegistry):
+    """A `WAITING_FOR_APPROVAL` run with NO durable pause checkpoint is
+    inconsistent with a clean pause -- fails closed into the normal
+    liveness-gated path rather than being trusted.
+    """
+    loaded = _initialize(project_root, registry)
+    run_id = "run-no-checkpoint"
+    approval = ApprovalRequest(
+        approval_id="appr-1", run_id=run_id, plan_id="plan-1", step_id="s1", action_type="edit_file",
+        targets=("src/converter.py",), command_spec=None, reason="requires approval",
+        requested_at="2026-01-01T00:00:00+00:00", status=ApprovalStatus.PENDING,
+    )
+    step1 = RunStepState(step_id="s1", status=StepStatus.WAITING_FOR_APPROVAL, approval_id="appr-1")
+    run = _build_run(
+        loaded, run_id, status=RunStatus.WAITING_FOR_APPROVAL, current_step_id="s1", steps=[step1],
+        approval_requests=(approval,), pause_fingerprint=None,
+    )
+    save_run(loaded.orch_dir, run)
+    acquire_execution_lock(loaded.orch_dir, run_id=run_id, plan_id="plan-1")
+
+    outcome = recover_run(project_root, run_id, process_liveness_checker=_dead)
+
+    # No files were ever APPLIED for this run, so the normal path finds
+    # nothing to recover either -- but critically, it does NOT take the
+    # "nothing to recover, leave the lock" intentional-pause shortcut; it
+    # finalizes the run via the ordinary interrupted-run path instead.
+    reloaded = load_run(loaded.orch_dir, run_id)
+    assert reloaded.status == RunStatus.FAILED
+    assert outcome.lock_released is True
+
+
+# ---------------------------------------------------------------------------
+# 45. Resume, then crash -- normal crash recovery applies
+# ---------------------------------------------------------------------------
+
+
+def test_resumed_run_that_then_crashes_recovers_normally(project_root: Path, registry: ProjectRegistry):
+    """After `orch resume` reclaims execution ownership and the run moves
+    back to `RUNNING`, a hard crash from that point on must be recovered
+    exactly like any other interrupted `RUNNING` run -- no special,
+    unsafe exception for a previously-paused-then-resumed run.
+    """
+    loaded = _initialize(project_root, registry)
+    original = b"original\n"
+    applied = b"applied by the approved, now-resumed step\n"
+    target = project_root / "tests" / "test_converter.py"
+    target.write_bytes(applied)
+
+    run_id = "run-resumed-then-crashed"
+    approval = ApprovalRequest(
+        approval_id="appr-1", run_id=run_id, plan_id="plan-1", step_id="s1", action_type="edit_file",
+        targets=("tests/test_converter.py",), command_spec=None, reason="requires approval",
+        requested_at="2026-01-01T00:00:00+00:00", status=ApprovalStatus.APPROVED, decided_at="2026-01-01T00:00:01+00:00",
+    )
+    # The approved step is now RUNNING (resume already reclaimed ownership
+    # and re-entered the step loop) -- not WAITING_FOR_APPROVAL anymore.
+    record = _edit_record(loaded, run_id, "s1", "tests/test_converter.py", original=original, applied=applied)
+    step1 = RunStepState(step_id="s1", status=StepStatus.SUCCEEDED, file_changes=(record,))
+    step2 = RunStepState(step_id="s2", status=StepStatus.RUNNING)
+
+    run = _build_run(
+        loaded, run_id, status=RunStatus.RUNNING, current_step_id="s2", steps=[step1, step2],
+        approval_requests=(approval,),
+    )
+    save_run(loaded.orch_dir, run)
+    # The lock's process_id now belongs to the RESUME process (not the
+    # original pausing one) -- also dead, exactly like any other crash.
+    acquire_execution_lock(loaded.orch_dir, run_id=run_id, plan_id="plan-1")
+
+    outcome = recover_run(project_root, run_id, process_liveness_checker=_dead)
+
+    assert outcome.attempted is True
+    assert outcome.recovered_paths == ("tests/test_converter.py",)
+    assert target.read_bytes() == original
+    assert outcome.lock_released is True
+    reloaded = load_run(loaded.orch_dir, run_id)
+    assert reloaded.status == RunStatus.FAILED  # never SUCCEEDED -- genuinely interrupted
+    assert reloaded.steps[1].status == StepStatus.FAILED
+    # The approval itself remains part of the durable audit history, untouched.
+    assert reloaded.approval_requests[0].status == ApprovalStatus.APPROVED

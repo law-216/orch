@@ -141,7 +141,11 @@ producing a false `DEAD` verdict.
 CONCURRENT RECOVERY MUTEX: two `orch recover` invocations against the
 same project must never both act at once -- see `orch.recovery_claim`,
 a second, independent atomic exclusive-create primitive (like
-`orch.execution_lock`, but scoped to serializing RECOVERY ITSELF). A
+`orch.execution_lock`, but scoped to serializing RECOVERY ITSELF). The
+SAME claim file is also acquired by `orch approve`/`orch resume`/
+`orch reject` (see `orch.executor`'s "CONCURRENCY") -- so a live claim
+encountered here may belong to one of those operations, not necessarily
+another recovery attempt; refusal messages are worded accordingly. A
 recovery claim is acquired (see `_claim_recovery_or_refuse`) only AFTER
 the execution lock's owner has already been proven dead (or was never
 this run's own lock to begin with), and is ALWAYS released once this
@@ -173,6 +177,34 @@ that was left `RUNNING`, reporting every previously-`APPLIED` file as
 needing manual attention and leaving the execution lock in place. This is
 deliberately coarser than per-file recovery elsewhere in this module --
 see that function's docstring.
+
+INTENTIONAL PAUSE VS. CRASH: `RunStatus.WAITING_FOR_APPROVAL` plus a
+present execution lock is ALSO exactly what a run durably, deliberately
+paused for human approval looks like (see `orch.executor`'s "AUTOMATIC
+STEPS BEFORE APPROVAL" and "PROJECT MUST REMAIN RESERVED WHILE WAITING")
+-- not just an interrupted `RUNNING` execution. `orch start`/`orch resume`
+are EXPECTED to exit normally after creating such a pause, so the
+process recorded on the lock legitimately becomes `DEAD` in the
+completely ordinary case, not a crashed one. `recover_run` checks for
+this FIRST, before any liveness-based crash-recovery logic runs at all
+(see `_is_valid_intentional_pause`): a coherent pause is reported as
+"nothing to recover" without ever touching a file, the `RunRecord`, or
+the execution lock -- the lock must stay held so the project remains
+reserved for `orch approve`/`orch reject`/`orch resume`, exactly as if
+recovery had never been invoked.
+
+GENUINELY CORRUPTED WAITING STATES: this short-circuit is narrow on
+purpose -- see `_is_valid_intentional_pause`/`_has_failed_rollback_evidence`.
+Any inconsistency (a `REJECTED` approval that somehow left the run
+`WAITING_FOR_APPROVAL` anyway -- see `orch.executor.reject_run`'s
+docstring for how a hard crash mid-rejection produces exactly this
+state -- a missing pause checkpoint, a `FileChangeRecord` already showing
+`RollbackStatus.FAILED`, or an execution lock that does not match this
+run) is NEVER treated as an intentional pause. It falls straight through
+to the same liveness-gated crash-recovery logic used for a genuinely
+interrupted `RUNNING` run, completely unweakened -- which, for the
+mid-rejection case specifically, correctly finishes the interrupted
+rollback and finalizes the run as `FAILED` (never `SUCCEEDED`).
 """
 
 from __future__ import annotations
@@ -187,6 +219,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable
 
+from orch.approval_model import ApprovalStatus
 from orch.change_set import FileChangeOperation
 from orch.errors import RunNotFoundError, RunStateCorruptionError
 from orch.execution_lock import (
@@ -674,6 +707,53 @@ def _applied_paths_needing_recovery(run: RunRecord) -> tuple[str, ...]:
     )
 
 
+def _has_failed_rollback_evidence(run: RunRecord) -> bool:
+    """True if ANY `FileChangeRecord` across `run` already shows
+    `RollbackStatus.FAILED` -- concrete evidence of an unresolved
+    mutation/recovery problem that a clean intentional pause should never
+    exhibit (see `recover_run`'s "INTENTIONAL PAUSE IS NOT A CRASH": a
+    `WAITING_FOR_APPROVAL` run only ever gets here having succeeded or
+    paused cleanly -- nothing was ever rolled back for it). Its presence
+    means something is inconsistent, so recovery must fall through to the
+    normal, liveness-gated path rather than assume the pause is fine.
+    """
+    return any(
+        record.rollback_status == RollbackStatus.FAILED for step in run.steps for record in step.file_changes
+    )
+
+
+def _is_valid_intentional_pause(run: RunRecord) -> bool:
+    """True if `run`'s `WAITING_FOR_APPROVAL` state is internally coherent
+    -- a genuine, durable pause `orch.executor` itself created, not a
+    corrupted or tampered-with state.
+
+    Requires: a current step exists and is itself `WAITING_FOR_APPROVAL`
+    with an `approval_id`; that `ApprovalRequest` exists, belongs to this
+    exact `run_id`/`plan_id`/`step_id`, and is `PENDING` or `APPROVED`
+    (never `REJECTED` -- a rejection always finalizes the run away from
+    `WAITING_FOR_APPROVAL`, so a `REJECTED` approval coexisting with this
+    status is itself a sign of an interrupted/inconsistent rejection, not
+    a clean pause -- see `orch.executor.reject_run`); and a durable pause
+    fingerprint was captured. This intentionally does NOT re-verify the
+    approval's full binding against the live `PlanStep` (targets,
+    `command_spec`) -- this module has no `ProjectPlan` loaded, and that
+    level of verification is `orch.executor.resume_run`'s job, not
+    crash-recovery's; this check only needs to establish "is there
+    coherent evidence of an intentional pause," not "is it safe to
+    resume."
+    """
+    current_id = run.current_step_id
+    if current_id is None or run.pause_fingerprint is None:
+        return False
+    step = next((s for s in run.steps if s.step_id == current_id), None)
+    if step is None or step.status != StepStatus.WAITING_FOR_APPROVAL or step.approval_id is None:
+        return False
+    approval = next((a for a in run.approval_requests if a.approval_id == step.approval_id), None)
+    if approval is None or approval.status == ApprovalStatus.REJECTED:
+        return False
+    return approval.run_id == run.run_id and approval.plan_id == run.plan_id and approval.step_id == step.step_id
+
+
 def _refuse_due_to_possible_active_command(loaded: LoadedProject, run: RunRecord) -> RecoveryOutcome:
     """See module docstring "COMMAND-STEP HARD CRASH": the run's current
     step is a command-bearing step that was left `RUNNING`, so NO file is
@@ -866,8 +946,11 @@ def _claim_recovery_or_refuse(
                 continue
             refusal = RecoveryRefusal(
                 RecoveryRefusalCode.RECOVERY_ALREADY_IN_PROGRESS,
-                f"Another Orch recovery is already in progress for this project (process "
-                f"{exc.claim.process_id}, recovering run '{exc.claim.run_id}').",
+                # This claim is shared with `orch approve`/`orch resume`/`orch reject`
+                # (see `orch.executor`'s "CONCURRENCY") -- the current holder may not
+                # actually be a recovery attempt, so the message must not claim it is.
+                f"Another Orch recovery/approval/resume operation is already in progress for this "
+                f"project (process {exc.claim.process_id}, run '{exc.claim.run_id}').",
             )
             return None, refusal
         except RecoveryClaimCorruptionError as exc:
@@ -931,6 +1014,41 @@ def recover_run(
         )
         eligibility = RecoveryEligibility(run=run, refusals=(refusal,), lock=lock, lock_unreadable=lock_unreadable)
         return RecoveryOutcome(attempted=False, eligibility=eligibility, run=run)
+
+    # INTENTIONAL PAUSE IS NOT A CRASH -- see module docstring "INTENTIONAL
+    # PAUSE VS. CRASH". A `WAITING_FOR_APPROVAL` run with a coherent
+    # pending/approved approval, a durable pause checkpoint, and a
+    # matching execution lock is `orch.executor.start_run`/`resume_run`
+    # deliberately stopping and handing control back to a human -- never
+    # treated as a crash merely because its process has since exited (see
+    # `orch.executor`'s "PROJECT MUST REMAIN RESERVED WHILE WAITING"). This
+    # short-circuit reports "nothing to recover" WITHOUT touching a single
+    # file, the `RunRecord`, or the execution lock, and ONLY fires when
+    # EVERY one of those conditions holds -- any inconsistency (a
+    # `REJECTED` approval that somehow left the run `WAITING_FOR_APPROVAL`
+    # anyway, a missing pause checkpoint, a `FileChangeRecord` already
+    # showing `RollbackStatus.FAILED`, or a lock that does not match) falls
+    # straight through to the SAME liveness-gated crash-recovery logic
+    # below, unweakened -- see module docstring "GENUINELY CORRUPTED
+    # WAITING STATES".
+    if (
+        run.status == RunStatus.WAITING_FOR_APPROVAL
+        and not lock_unreadable
+        and lock is not None
+        and lock.run_id == run_id
+        and _is_valid_intentional_pause(run)
+        and not _has_failed_rollback_evidence(run)
+    ):
+        eligibility = RecoveryEligibility(run=run, refusals=())
+        return RecoveryOutcome(
+            attempted=True,
+            eligibility=eligibility,
+            run=run,
+            message=(
+                "This run is intentionally paused, waiting for human approval -- not a crash. "
+                "Use 'orch approve'/'orch reject' and then 'orch resume' to continue."
+            ),
+        )
 
     # RECOVERY MUST NOT ATTACK A LIVE ORCH RUN -- see module docstring.
     #

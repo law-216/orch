@@ -277,6 +277,52 @@ def acquire_execution_lock(orch_dir: Path | str, *, run_id: str, plan_id: str) -
     )
 
 
+def reacquire_execution_lock_for_resume(orch_dir: Path | str, *, run_id: str, plan_id: str) -> ExecutionLock:
+    """Atomically REFRESH process ownership of an EXISTING execution lock
+    for `run_id`/`plan_id` -- used by `orch.executor.resume_run` when a
+    paused run's original process has exited (see that module's
+    "EXECUTION LOCK HANDOFF ON RESUME").
+
+    This is NOT a fresh acquisition: it never creates a lock from nothing
+    and never changes which run/plan the lock identifies -- only
+    `process_id`/`host`/`acquired_at` are refreshed to the CALLING
+    process. Raises `ExecutionLockOwnershipError` if no lock exists, or if
+    the existing lock's `run_id`/`plan_id` do not match exactly (never
+    silently claims a lock for a different run).
+
+    CONCURRENCY: unlike `acquire_execution_lock`, this does NOT use
+    `O_CREAT | O_EXCL` -- it reads, verifies, then atomically replaces (a
+    tmp-file-then-`os.replace`, exactly like `orch.run_state.save_run`).
+    This is safe ONLY because the caller MUST already hold this project's
+    exclusive resume/recovery claim (see `orch.recovery_claim`) before
+    ever calling this -- that claim, not an `O_EXCL` primitive here, is
+    what serializes concurrent resume attempts and makes a plain
+    read-verify-replace race-free.
+    """
+    existing = read_execution_lock(orch_dir)
+    if existing is None:
+        raise ExecutionLockOwnershipError(f"No execution lock exists for run '{run_id}' to resume.")
+    if existing.run_id != run_id or existing.plan_id != plan_id:
+        raise ExecutionLockOwnershipError(
+            f"Execution lock belongs to run '{existing.run_id}' (plan '{existing.plan_id}'), not "
+            f"run '{run_id}' (plan '{plan_id}')."
+        )
+
+    refreshed = ExecutionLock(
+        schema_version=EXECUTION_LOCK_SCHEMA_VERSION,
+        run_id=run_id,
+        plan_id=plan_id,
+        acquired_at=_utc_now_iso(),
+        process_id=os.getpid(),
+        host=_current_host(),
+    )
+    path = execution_lock_path(orch_dir)
+    tmp_path = path.with_name(f"{path.name}.resume-tmp-{os.getpid()}")
+    tmp_path.write_bytes(json.dumps(refreshed.to_dict(), indent=2).encode("utf-8"))
+    os.replace(tmp_path, path)
+    return refreshed
+
+
 def release_execution_lock(orch_dir: Path | str, *, run_id: str) -> None:
     """Release the project's execution lock, but ONLY if `run_id` owns it.
 

@@ -11,8 +11,11 @@ def _request(**overrides) -> ApprovalRequest:
     defaults: dict[str, object] = dict(
         approval_id="a1",
         run_id="r1",
+        plan_id="p1",
         step_id="s1",
         action_type="deploy",
+        targets=("config/legacy.json",),
+        command_spec=None,
         reason="Deployment requires human approval.",
         requested_at="2026-01-01T00:00:00+00:00",
     )
@@ -111,7 +114,7 @@ def test_unrecognized_status_rejected():
 
 
 @pytest.mark.parametrize(
-    "key", ["approval_id", "run_id", "step_id", "action_type", "reason", "requested_at"]
+    "key", ["approval_id", "run_id", "plan_id", "step_id", "action_type", "reason", "requested_at"]
 )
 def test_missing_required_field_rejected(key):
     data = _request().to_dict()

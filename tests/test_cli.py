@@ -12,6 +12,7 @@ from orch.project_profile import build_project_profile
 from orch.project_registry import ProjectRegistry, RegisteredProject
 from orch.providers.base import ProviderStatus
 from orch.providers.router import ProviderAttempt, RoutedAnalysisResult, RoutedPlanResult
+from orch.run_model import RunStatus, StepStatus
 
 
 @pytest.fixture(autouse=True)
@@ -930,15 +931,27 @@ def _fingerprint():
     return SnapshotFingerprint(tree_digest="a" * 64, profile_digest="b" * 64, coverage_complete=True)
 
 
-def _run_record(*, status, step_statuses: dict[str, "object"], error_message: str = "", file_changes=None, command_result=None):
+def _run_record(
+    *,
+    status,
+    step_statuses: dict[str, "object"],
+    error_message: str = "",
+    file_changes=None,
+    command_result=None,
+    current_step_id=None,
+    approval_ids=None,
+    approval_requests=(),
+):
     from orch.run_model import RunRecord, RunStatus, RunStepState
 
+    approval_ids = approval_ids or {}
     steps = tuple(
         RunStepState(
             step_id=step_id,
             status=step_status,
             file_changes=(file_changes.get(step_id, ()) if file_changes else ()),
             command_result=(command_result.get(step_id) if command_result else None),
+            approval_id=approval_ids.get(step_id),
         )
         for step_id, step_status in step_statuses.items()
     )
@@ -954,9 +967,10 @@ def _run_record(*, status, step_statuses: dict[str, "object"], error_message: st
         completed_at="2026-01-01T00:00:02+00:00",
         status=status,
         steps=steps,
-        current_step_id=None,
+        current_step_id=current_step_id,
         fingerprint_at_start=_fingerprint(),
         error_message=error_message,
+        approval_requests=approval_requests,
     )
 
 
@@ -1534,4 +1548,373 @@ def test_recover_refuses_with_clear_message_when_owner_liveness_is_unknown(
     captured = capsys.readouterr()
     assert "could not determine whether the process" in captured.out.lower()
     assert "no files were changed" in captured.out.lower()
+
+
+# ---------------------------------------------------------------------------
+# orch start pausing for approval
+# ---------------------------------------------------------------------------
+
+
+def test_start_pause_shows_approval_details_and_waiting_exit_code(initialized_project: Path, capsys, monkeypatch):
+    from orch.approval_model import ApprovalRequest, ApprovalStatus
+    from orch.run_model import RunStatus, StepStatus
+
+    approval = ApprovalRequest(
+        approval_id="appr-1", run_id="run-abc123", plan_id="plan-1", step_id="s2", action_type="edit_file",
+        targets=("config/legacy.json",), command_spec=None,
+        reason="This action requires human approval.", requested_at="2026-01-01T00:00:02+00:00",
+    )
+    run = _run_record(
+        status=RunStatus.WAITING_FOR_APPROVAL,
+        step_statuses={"s1": StepStatus.SUCCEEDED, "s2": StepStatus.WAITING_FOR_APPROVAL, "s3": StepStatus.PENDING},
+        current_step_id="s2",
+        approval_ids={"s2": "appr-1"},
+        approval_requests=(approval,),
+    )
+    monkeypatch.setattr(cli, "start_run", lambda target, plan_id, **k: _start_outcome(started=True, run=run))
+
+    exit_code = main(["start", str(initialized_project), "plan-1"])
+
+    assert exit_code == cli.EXIT_START_WAITING_FOR_APPROVAL
+    captured = capsys.readouterr()
+    assert "Approval required" in captured.out
+    assert "This action requires human approval." in captured.out
+    assert "config/legacy.json" in captured.out
+    assert "orch approve run-abc123" in captured.out
+    assert "orch reject run-abc123" in captured.out
+    assert "Traceback" not in captured.out
+
+
+# ---------------------------------------------------------------------------
+# orch approve
+# ---------------------------------------------------------------------------
+
+
+def _approval_outcome(*, decided: bool, already_decided: bool = False, refusals=(), run=None, approval=None):
+    from orch.executor import ApprovalDecisionOutcome
+
+    return ApprovalDecisionOutcome(decided=decided, already_decided=already_decided, refusals=refusals, run=run, approval=approval)
+
+
+def test_approve_two_arg_form_path_then_run_id(initialized_project: Path, monkeypatch):
+    received: dict[str, object] = {}
+
+    def _fake_approve_run(target, run_id, **kwargs):
+        received["target"] = target
+        received["run_id"] = run_id
+        received["note"] = kwargs.get("note")
+        return _approval_outcome(decided=True, run=_run_record(status=RunStatus.WAITING_FOR_APPROVAL, step_statuses={}))
+
+    monkeypatch.setattr(cli, "approve_run", _fake_approve_run)
+
+    exit_code = main(["approve", str(initialized_project), "run-abc123"])
+
+    assert exit_code == cli.EXIT_APPROVE_RECORDED
+    assert str(received["target"]) == str(initialized_project)
+    assert received["run_id"] == "run-abc123"
+    assert received["note"] is None
+
+
+def test_approve_one_arg_form_uses_cwd(initialized_project: Path, monkeypatch):
+    monkeypatch.chdir(initialized_project)
+    monkeypatch.setattr(
+        cli, "approve_run",
+        lambda target, run_id, **k: _approval_outcome(decided=True, run=_run_record(status=RunStatus.WAITING_FOR_APPROVAL, step_statuses={})),
+    )
+
+    exit_code = main(["approve", "run-abc123"])
+
+    assert exit_code == cli.EXIT_APPROVE_RECORDED
+
+
+def test_approve_with_note_passes_it_through(initialized_project: Path, monkeypatch):
+    received: dict[str, object] = {}
+
+    def _fake_approve_run(target, run_id, **kwargs):
+        received["note"] = kwargs.get("note")
+        return _approval_outcome(decided=True, run=_run_record(status=RunStatus.WAITING_FOR_APPROVAL, step_statuses={}))
+
+    monkeypatch.setattr(cli, "approve_run", _fake_approve_run)
+
+    main(["approve", str(initialized_project), "run-abc123", "--note", "looks fine"])
+
+    assert received["note"] == "looks fine"
+
+
+def test_approve_recorded_shows_resume_hint(initialized_project: Path, capsys, monkeypatch):
+    run = _run_record(status=RunStatus.WAITING_FOR_APPROVAL, step_statuses={})
+    monkeypatch.setattr(cli, "approve_run", lambda target, run_id, **k: _approval_outcome(decided=True, run=run))
+
+    exit_code = main(["approve", str(initialized_project), "run-abc123"])
+
+    assert exit_code == cli.EXIT_APPROVE_RECORDED
+    captured = capsys.readouterr()
+    assert "Approval recorded" in captured.out
+    assert "orch resume run-abc123" in captured.out
+    assert "Traceback" not in captured.out
+
+
+def test_approve_already_decided_reports_distinct_exit_code(initialized_project: Path, capsys, monkeypatch):
+    from orch.approval_model import ApprovalRequest, ApprovalStatus
+
+    approval = ApprovalRequest(
+        approval_id="appr-1", run_id="run-abc123", plan_id="plan-1", step_id="s2", action_type="edit_file",
+        targets=(), command_spec=None, reason="r", requested_at="2026-01-01T00:00:00+00:00",
+        status=ApprovalStatus.APPROVED, decided_at="2026-01-01T00:00:05+00:00",
+    )
+    run = _run_record(status=RunStatus.WAITING_FOR_APPROVAL, step_statuses={})
+    monkeypatch.setattr(
+        cli, "approve_run", lambda target, run_id, **k: _approval_outcome(decided=False, already_decided=True, run=run, approval=approval)
+    )
+
+    exit_code = main(["approve", str(initialized_project), "run-abc123"])
+
+    assert exit_code == cli.EXIT_APPROVE_ALREADY_DECIDED
+    captured = capsys.readouterr()
+    assert "already approved" in captured.out.lower()
+
+
+def test_approve_refused_exit_code_and_no_traceback(initialized_project: Path, capsys, monkeypatch):
+    from orch.executor import ApprovalDecisionRefusal, ApprovalDecisionRefusalCode
+
+    monkeypatch.setattr(
+        cli, "approve_run",
+        lambda target, run_id, **k: _approval_outcome(
+            decided=False,
+            refusals=(ApprovalDecisionRefusal(ApprovalDecisionRefusalCode.RUN_NOT_FOUND, "No saved run with ID 'missing'."),),
+        ),
+    )
+
+    exit_code = main(["approve", str(initialized_project), "missing"])
+
+    assert exit_code == cli.EXIT_APPROVE_REFUSED
+    captured = capsys.readouterr()
+    assert "refused" in captured.out.lower()
+    assert "No saved run with ID 'missing'" in captured.out
+    assert "Traceback" not in captured.out
+
+
+def test_approve_never_raises_orch_error_as_traceback(initialized_project: Path, capsys, monkeypatch):
+    from orch.errors import RunNotFoundError
+
+    def _raise(target, run_id, **k):
+        raise RunNotFoundError(f"No saved run with ID '{run_id}'.")
+
+    monkeypatch.setattr(cli, "approve_run", _raise)
+
+    exit_code = main(["approve", str(initialized_project), "missing-run"])
+
+    assert exit_code == cli.EXIT_APPROVE_REFUSED
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.out
+    assert "Traceback" not in captured.err
+
+
+# ---------------------------------------------------------------------------
+# orch reject
+# ---------------------------------------------------------------------------
+
+
+def _rejection_outcome(
+    *, rejected: bool, already_decided: bool = False, refusals=(), run=None, approval=None,
+    rolled_back_paths=(), manual_attention_paths=(), lock_released=False,
+):
+    from orch.executor import RejectionOutcome
+
+    return RejectionOutcome(
+        rejected=rejected, already_decided=already_decided, refusals=refusals, run=run, approval=approval,
+        rolled_back_paths=rolled_back_paths, manual_attention_paths=manual_attention_paths, lock_released=lock_released,
+    )
+
+
+def test_reject_completed_reports_completed_exit_code(initialized_project: Path, capsys, monkeypatch):
+    run = _run_record(status=RunStatus.CANCELLED, step_statuses={})
+    monkeypatch.setattr(
+        cli, "reject_run",
+        lambda target, run_id, **k: _rejection_outcome(rejected=True, run=run, rolled_back_paths=("a.py",), lock_released=True),
+    )
+
+    exit_code = main(["reject", str(initialized_project), "run-abc123"])
+
+    assert exit_code == cli.EXIT_REJECT_COMPLETED
+    captured = capsys.readouterr()
+    assert "Approval rejected" in captured.out
+    assert "restored" in captured.out.lower()
+    assert "Traceback" not in captured.out
+
+
+def test_reject_incomplete_rollback_reports_distinct_exit_code(initialized_project: Path, capsys, monkeypatch):
+    run = _run_record(status=RunStatus.CANCELLED, step_statuses={})
+    monkeypatch.setattr(
+        cli, "reject_run",
+        lambda target, run_id, **k: _rejection_outcome(rejected=True, run=run, manual_attention_paths=("b.py",), lock_released=False),
+    )
+
+    exit_code = main(["reject", str(initialized_project), "run-abc123"])
+
+    assert exit_code == cli.EXIT_REJECT_INCOMPLETE_ROLLBACK
+    captured = capsys.readouterr()
+    assert "manual attention" in captured.out.lower()
+    assert "will not start another run" in captured.out.lower()
+
+
+def test_reject_already_decided_reports_distinct_exit_code(initialized_project: Path, capsys, monkeypatch):
+    run = _run_record(status=RunStatus.CANCELLED, step_statuses={})
+    monkeypatch.setattr(
+        cli, "reject_run", lambda target, run_id, **k: _rejection_outcome(rejected=False, already_decided=True, run=run)
+    )
+
+    exit_code = main(["reject", str(initialized_project), "run-abc123"])
+
+    assert exit_code == cli.EXIT_REJECT_ALREADY_DECIDED
+    captured = capsys.readouterr()
+    assert "already rejected" in captured.out.lower()
+
+
+def test_reject_refused_exit_code_and_no_traceback(initialized_project: Path, capsys, monkeypatch):
+    from orch.executor import ApprovalDecisionRefusal, ApprovalDecisionRefusalCode
+
+    monkeypatch.setattr(
+        cli, "reject_run",
+        lambda target, run_id, **k: _rejection_outcome(
+            rejected=False,
+            refusals=(ApprovalDecisionRefusal(ApprovalDecisionRefusalCode.NOT_WAITING_FOR_APPROVAL, "Run is not waiting."),),
+        ),
+    )
+
+    exit_code = main(["reject", str(initialized_project), "run-abc123"])
+
+    assert exit_code == cli.EXIT_REJECT_REFUSED
+    captured = capsys.readouterr()
+    assert "refused" in captured.out.lower()
+    assert "Traceback" not in captured.out
+
+
+def test_reject_never_raises_orch_error_as_traceback(initialized_project: Path, capsys, monkeypatch):
+    from orch.errors import RunNotFoundError
+
+    def _raise(target, run_id, **k):
+        raise RunNotFoundError(f"No saved run with ID '{run_id}'.")
+
+    monkeypatch.setattr(cli, "reject_run", _raise)
+
+    exit_code = main(["reject", str(initialized_project), "missing-run"])
+
+    assert exit_code == cli.EXIT_REJECT_REFUSED
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.out
+    assert "Traceback" not in captured.err
+
+
+# ---------------------------------------------------------------------------
+# orch resume
+# ---------------------------------------------------------------------------
+
+
+def _resume_outcome(*, resumed: bool, run=None, refusals=()):
+    from orch.executor import ResumeOutcome
+
+    return ResumeOutcome(resumed=resumed, refusals=refusals, run=run)
+
+
+def test_resume_two_arg_form_path_then_run_id(initialized_project: Path, monkeypatch):
+    received: dict[str, object] = {}
+
+    def _fake_resume_run(target, run_id, **kwargs):
+        received["target"] = target
+        received["run_id"] = run_id
+        run = _run_record(status=RunStatus.SUCCEEDED, step_statuses={})
+        return _resume_outcome(resumed=True, run=run)
+
+    monkeypatch.setattr(cli, "resume_run", _fake_resume_run)
+
+    exit_code = main(["resume", str(initialized_project), "run-abc123"])
+
+    assert exit_code == cli.EXIT_RESUME_SUCCEEDED
+    assert str(received["target"]) == str(initialized_project)
+    assert received["run_id"] == "run-abc123"
+
+
+def test_resume_one_arg_form_uses_cwd(initialized_project: Path, monkeypatch):
+    monkeypatch.chdir(initialized_project)
+    monkeypatch.setattr(
+        cli, "resume_run",
+        lambda target, run_id, **k: _resume_outcome(resumed=True, run=_run_record(status=RunStatus.SUCCEEDED, step_statuses={})),
+    )
+
+    exit_code = main(["resume", "run-abc123"])
+
+    assert exit_code == cli.EXIT_RESUME_SUCCEEDED
+
+
+def test_resume_succeeded_exit_code(initialized_project: Path, capsys, monkeypatch):
+    run = _run_record(status=RunStatus.SUCCEEDED, step_statuses={"s1": StepStatus.SUCCEEDED, "s2": StepStatus.SUCCEEDED})
+    monkeypatch.setattr(cli, "resume_run", lambda target, run_id, **k: _resume_outcome(resumed=True, run=run))
+
+    exit_code = main(["resume", str(initialized_project), "run-abc123"])
+
+    assert exit_code == cli.EXIT_RESUME_SUCCEEDED
+    captured = capsys.readouterr()
+    assert "Run completed successfully" in captured.out
+
+
+def test_resume_paused_again_reports_distinct_exit_code(initialized_project: Path, capsys, monkeypatch):
+    from orch.approval_model import ApprovalRequest
+
+    approval = ApprovalRequest(
+        approval_id="appr-2", run_id="run-abc123", plan_id="plan-1", step_id="s4", action_type="delete_file",
+        targets=("src/generated.py",), command_spec=None, reason="requires approval",
+        requested_at="2026-01-01T00:00:02+00:00",
+    )
+    run = _run_record(
+        status=RunStatus.WAITING_FOR_APPROVAL,
+        step_statuses={"s2": StepStatus.SUCCEEDED, "s4": StepStatus.WAITING_FOR_APPROVAL},
+        current_step_id="s4",
+        approval_ids={"s4": "appr-2"},
+        approval_requests=(approval,),
+    )
+    monkeypatch.setattr(cli, "resume_run", lambda target, run_id, **k: _resume_outcome(resumed=True, run=run))
+
+    exit_code = main(["resume", str(initialized_project), "run-abc123"])
+
+    assert exit_code == cli.EXIT_RESUME_PAUSED_AGAIN
+    captured = capsys.readouterr()
+    assert "Approval required" in captured.out
+    assert "orch approve run-abc123" in captured.out
+
+
+def test_resume_refused_exit_code_and_no_traceback(initialized_project: Path, capsys, monkeypatch):
+    from orch.executor import ResumeRefusal, ResumeRefusalCode
+
+    monkeypatch.setattr(
+        cli, "resume_run",
+        lambda target, run_id, **k: _resume_outcome(
+            resumed=False,
+            refusals=(ResumeRefusal(ResumeRefusalCode.PAUSE_FINGERPRINT_CHANGED, "The project changed while waiting."),),
+        ),
+    )
+
+    exit_code = main(["resume", str(initialized_project), "run-abc123"])
+
+    assert exit_code == cli.EXIT_RESUME_REFUSED
+    captured = capsys.readouterr()
+    assert "refused" in captured.out.lower()
+    assert "The project changed while waiting." in captured.out
+    assert "Traceback" not in captured.out
+
+
+def test_resume_never_raises_orch_error_as_traceback(initialized_project: Path, capsys, monkeypatch):
+    from orch.errors import RunNotFoundError
+
+    def _raise(target, run_id, **k):
+        raise RunNotFoundError(f"No saved run with ID '{run_id}'.")
+
+    monkeypatch.setattr(cli, "resume_run", _raise)
+
+    exit_code = main(["resume", str(initialized_project), "missing-run"])
+
+    assert exit_code == cli.EXIT_RESUME_REFUSED
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.out
+    assert "Traceback" not in captured.err
     assert "Traceback" not in captured.out

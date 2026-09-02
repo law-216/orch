@@ -40,6 +40,18 @@ claim looks old (see `orch.crash_recovery`'s "RECOVERY-CLAIM CRASH").
 match EXACTLY what was inspected before removing it, closing the window
 where a legitimate new claim could appear between the liveness check and
 the removal.
+
+REUSED AS A GENERAL PROJECT-OPERATION CLAIM: `orch.executor` also
+acquires this SAME claim (via `acquire_recovery_claim`/
+`clear_dead_recovery_claim`/`release_recovery_claim`, unchanged) to
+serialize `orch approve`/`orch resume`/`orch reject` against each other
+and against `orch recover` -- see `orch.executor`'s "CONCURRENCY". The
+type/field/exception names here stayed "recovery"-scoped deliberately
+(this module predates that reuse, and a rename would touch every
+importer for naming aesthetics alone); callers that acquire this claim
+for a non-recovery operation are responsible for phrasing their own
+user-facing refusal messages generally, since `RecoveryClaimHeldError`'s
+own default message still describes the holder as "recovering" a run.
 """
 
 from __future__ import annotations

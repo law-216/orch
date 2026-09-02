@@ -234,8 +234,11 @@ def test_run_record_with_approvals_round_trips():
     approval = ApprovalRequest(
         approval_id="a1",
         run_id="r1",
+        plan_id="p1",
         step_id="s1",
         action_type="deploy",
+        targets=("config/legacy.json",),
+        command_spec=None,
         reason="needs approval",
         requested_at="2026-01-01T00:00:00+00:00",
     )

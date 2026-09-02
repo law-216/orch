@@ -383,8 +383,10 @@ eligible preflight (`src/orch/run_creation.py`, which copies an
 already-validated v2 `command_spec` verbatim into the run -- never
 derived, tokenized, or reinterpreted) and persisted under
 `.orch/state/runs/` (`src/orch/run_state.py`, `src/orch/run_loader.py`); a
-structured `ApprovalRequest` model for a future human-in-the-loop GUI
-(`src/orch/approval_model.py`); and a `ChangeSet`/`FileChange` contract
+structured `ApprovalRequest` model, exactly bound to one run/plan/step/
+action-type/target-set (and `CommandSpec`, where applicable), that
+`orch approve`/`orch reject`/`orch resume` act on and a future GUI can
+render directly (`src/orch/approval_model.py`); and a `ChangeSet`/`FileChange` contract
 and deterministic validator (`src/orch/change_set.py`,
 `src/orch/change_set_validator.py`) that every mutation `orch start`
 applies must pass first.
@@ -411,10 +413,15 @@ Orch command that can actually change a project or run a command
   operations, deployment, financial actions, etc.) is refused before any
   mutation -- never silently skipped or reinterpreted as a shell command.
   These are deliberately deferred to a later milestone.
-- **No interactive approval yet**: if any step currently resolves to
-  `HUMAN_APPROVAL_REQUIRED` under Orch's permission policy, `orch start`
-  refuses outright (`APPROVAL_FLOW_NOT_IMPLEMENTED`) rather than
-  auto-approving it or asking once and proceeding anyway.
+- **A step requiring human approval durably pauses the run, never
+  auto-approves it.** If a step's CURRENT permission classification is
+  `HUMAN_APPROVAL_REQUIRED`, `orch start` executes every automatic
+  predecessor and then durably pauses (`WAITING_FOR_APPROVAL`) at that
+  step, creating a structured `ApprovalRequest` and returning control to
+  the human -- see "`orch approve`/`orch reject`/`orch resume`" below.
+  It never guesses, never proceeds without an explicit decision, and
+  never treats a `DENIED` step this way (that always refuses outright,
+  before any mutation).
 - **Self-modification blocked**: `orch start` refuses to execute against
   Orch's own source repository, exactly like `orch init`'s equivalent
   safeguard.
@@ -574,21 +581,117 @@ start` already wrote before touching any project file:
   file mutations, never a command's side effects, and never proves a
   launched child process has actually stopped (see above).
 
+### `orch approve` / `orch reject` / `orch resume` -- human approval + durable pause
+
+```
+orch approve RUN_ID [--note "..."]
+orch reject RUN_ID [--note "..."]
+orch resume RUN_ID
+```
+
+A step whose CURRENT permission classification is `HUMAN_APPROVAL_REQUIRED`
+no longer refuses `orch start` outright -- automatic predecessor steps
+execute normally, and the run durably PAUSES (`RunStatus.WAITING_FOR_APPROVAL`)
+at the first such step, exactly like a real crash would look on disk,
+except this one is intentional (`src/orch/executor.py`,
+`src/orch/approval_model.py`).
+
+The mechanism exists now; what triggers it is still narrow. The executor
+only ever supports `read_file`/`create_file`/`edit_file`/`delete_file`/
+`run_tests`/`run_build`/`run_linter` (see "Not yet implemented" below),
+and today's default `PermissionEngine` policy does not classify any of
+those as `HUMAN_APPROVAL_REQUIRED` in ordinary use -- a target path
+outside the project root is the one realistic way to hit it today, and
+that also fails `ChangeSet` validation regardless of approval, so it is
+not a useful demonstration of a step that can actually succeed once
+approved. No artificial trigger was added just to exercise this feature;
+tests instead inject a custom `action_policy` to exercise the full
+pause/approve/resume cycle. A future milestone that adds executor support
+for a genuinely consequential action type (Git push, deployment, a cloud
+infrastructure change) is what will make `HUMAN_APPROVAL_REQUIRED` common
+in practice -- an unsupported action type stays refused outright
+regardless of approval, never silently made executable by it:
+
+- **Approval is never permission escalation.** An `ApprovalRequest` is
+  bound EXACTLY to one run/plan/step/action-type/target-set (and
+  `CommandSpec`, where applicable) -- it can satisfy `HUMAN_APPROVAL_REQUIRED`
+  for that EXACT step and nothing else. It can never convert a `DENIED`
+  step into an allowed one, make an executor-unsupported action type
+  supported, authorize a changed step/targets/command, or bypass path
+  safety, project rules, billing safeguards, self-repository protection,
+  or current permission recomputation.
+- **`orch approve`/`orch reject` never execute anything.** They only
+  durably record the human's decision (`orch.run_model.decide_approval`)
+  -- a step never starts editing files or running commands just because
+  it was approved. Both are idempotent: repeating the SAME decision is a
+  harmless no-op; a decision, once `APPROVED` or `REJECTED`, is final and
+  can never flip via a later opposite command.
+- **`orch reject`** rolls back this run's own prior Orch-applied file
+  changes (reusing the same rollback machinery as a normal failed run)
+  and finalizes the run as `CANCELLED`. If that rollback cannot fully
+  complete, the execution lock is deliberately left in place -- exactly
+  like an incomplete rollback after a normal failure -- until `orch
+  recover` resolves it.
+- **`orch resume` revalidates everything before touching anything**:
+  project identity, self-repository safety, the approval's EXACT
+  binding against the live plan step, whether the action type is still
+  executor-supported, current project rules, the step's freshly
+  recomputed permission (a prior approval can satisfy a step that is
+  STILL `HUMAN_APPROVAL_REQUIRED`, or one that has since relaxed to
+  `AUTOMATIC` -- but a newer `DENIED` always wins, never overridden by an
+  old approval), and a durable PAUSE fingerprint captured right before
+  the pause (deliberately distinct from the plan's original
+  pre-execution fingerprint, since Orch's own predecessor steps may
+  already have changed the project). If the project changed while
+  waiting, resume refuses outright -- the human's change is never
+  touched, and the approved step is never executed.
+- **The project stays reserved while waiting.** The SAME execution lock
+  `orch start` uses remains associated with the paused run for as long as
+  it is `WAITING_FOR_APPROVAL` -- a second `orch start` still refuses. On
+  `orch resume`, process ownership of that lock is atomically handed off
+  to the resuming process (never a bare overwrite) under this project's
+  shared operation claim (the SAME claim `orch recover` uses -- see
+  above), which is also what stops two simultaneous `orch resume`
+  attempts, or a resume and a recovery, from racing each other.
+- **Exactly-once, multiple gates.** A resumed run continues from exactly
+  the persisted step states -- an already-`SUCCEEDED` step never reruns,
+  and the AI is never re-asked for a `ChangeSet` it already generated. If
+  a LATER step also requires approval, a brand-new `ApprovalRequest` and
+  pause checkpoint are created -- an earlier approval never satisfies a
+  different step.
+- **After a resumed run crashes, normal crash recovery applies.** Once
+  `orch resume` reclaims execution and the run is back to `RUNNING`, a
+  hard crash from that point on is recovered exactly like any other
+  interrupted run -- there is no special, weaker recovery path for a
+  previously-paused run. Conversely, `orch recover` itself is taught to
+  recognize a coherent `WAITING_FOR_APPROVAL` pause (a valid pending/
+  approved approval, a durable pause fingerprint, a matching execution
+  lock) and reports "nothing to recover" without ever touching a file,
+  the lock, or the `RunRecord` -- an intentional pause's owning process
+  exiting normally is not a crash. A genuinely inconsistent
+  `WAITING_FOR_APPROVAL` state (e.g. a `REJECTED` approval left behind by
+  a crash mid-`orch reject`) is never mistaken for a clean pause; it
+  falls through to the same liveness-gated crash-recovery path,
+  unweakened.
+
 ## Not yet implemented
 
 `orch init` completes project onboarding, `orch plan` creates read-only
-task plans, `orch start` executes a narrow, automatic-only subset of one,
-and `orch recover` (see above) conservatively repairs a hard-crashed
-run's filesystem state -- but Orch does not yet autonomously manage a
-project end to end. In particular, none of the following exist yet:
-interactive human-approval/resume for a plan containing an
-approval-required step, `run_command`/`install_dependency` execution, an
-autonomous project-manager loop, coding workers, persistent Claude/Codex
-coding sessions, an autonomous repair/retry loop after a failed run, Git
-commit/push automation, `orch reinit`, a background provider scheduler, a
-web dashboard, VM/container sandboxing for command execution, deployment,
-or any financial or trading actions. `orch recover` is a command a human
-(or a future GUI) runs explicitly against a specific run ID -- Orch never
+task plans, `orch start` executes a narrow, automatic-only subset of one
+(now including a durable pause/resume/reject cycle for approval-required
+steps -- see above), and `orch recover` conservatively repairs a
+hard-crashed run's filesystem state -- but Orch does not yet autonomously
+manage a project end to end. In particular, none of the following exist
+yet: `run_command`/`install_dependency` execution or any other
+executor-unsupported action type (approval never makes an unsupported
+action type executable), an autonomous project-manager loop, coding
+workers, persistent Claude/Codex coding sessions, an autonomous
+repair/retry loop after a failed run (a failed step's approval, if any,
+is never reused for a future replacement step), Git commit/push
+automation, `orch reinit`, a background provider scheduler, a web
+dashboard, VM/container sandboxing for command execution, deployment, or
+any financial or trading actions. `orch recover` is a command a human (or
+a future GUI) runs explicitly against a specific run ID -- Orch never
 automatically detects and recovers a crashed run on the next `orch start`
 invocation; a project left locked by a crash stays refused until `orch
 recover` is run.

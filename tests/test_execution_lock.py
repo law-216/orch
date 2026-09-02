@@ -12,6 +12,7 @@ from orch.execution_lock import (
     ExecutionLockOwnershipError,
     acquire_execution_lock,
     execution_lock_path,
+    reacquire_execution_lock_for_resume,
     read_execution_lock,
     release_execution_lock,
 )
@@ -160,3 +161,47 @@ def test_two_concurrent_acquire_attempts_only_one_succeeds(orch_dir: Path):
     assert excinfo.value.lock.run_id == first.run_id
     # Only one lock file exists, owned by the first caller.
     assert read_execution_lock(orch_dir).run_id == "run-a"
+
+
+# ---------------------------------------------------------------------------
+# Execution-lock ownership handoff on resume
+# ---------------------------------------------------------------------------
+
+
+def test_reacquire_for_resume_refreshes_process_ownership_only(orch_dir: Path):
+    original = acquire_execution_lock(orch_dir, run_id="run-1", plan_id="plan-1")
+
+    refreshed = reacquire_execution_lock_for_resume(orch_dir, run_id="run-1", plan_id="plan-1")
+
+    assert refreshed.run_id == "run-1"
+    assert refreshed.plan_id == "plan-1"
+    assert refreshed.process_id == os.getpid()
+    # Same run/plan identity preserved -- only ownership/time metadata changed.
+    on_disk = read_execution_lock(orch_dir)
+    assert on_disk == refreshed
+    assert on_disk.run_id == original.run_id
+    assert on_disk.plan_id == original.plan_id
+
+
+def test_reacquire_for_resume_fails_when_no_lock_exists(orch_dir: Path):
+    with pytest.raises(ExecutionLockOwnershipError):
+        reacquire_execution_lock_for_resume(orch_dir, run_id="run-1", plan_id="plan-1")
+
+
+def test_reacquire_for_resume_fails_when_run_id_does_not_match(orch_dir: Path):
+    acquire_execution_lock(orch_dir, run_id="run-1", plan_id="plan-1")
+
+    with pytest.raises(ExecutionLockOwnershipError):
+        reacquire_execution_lock_for_resume(orch_dir, run_id="run-2", plan_id="plan-1")
+
+    # The lock is left completely untouched -- never partially overwritten.
+    assert read_execution_lock(orch_dir).run_id == "run-1"
+
+
+def test_reacquire_for_resume_fails_when_plan_id_does_not_match(orch_dir: Path):
+    acquire_execution_lock(orch_dir, run_id="run-1", plan_id="plan-1")
+
+    with pytest.raises(ExecutionLockOwnershipError):
+        reacquire_execution_lock_for_resume(orch_dir, run_id="run-1", plan_id="plan-2")
+
+    assert read_execution_lock(orch_dir).plan_id == "plan-1"

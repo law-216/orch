@@ -109,19 +109,25 @@ def transition_step(current: StepStatus, target: StepStatus) -> StepStatus:
     return target
 
 
-def decide_approval(request: ApprovalRequest, *, approved: bool, decided_at: str) -> ApprovalRequest:
+def decide_approval(
+    request: ApprovalRequest, *, approved: bool, decided_at: str, note: str | None = None
+) -> ApprovalRequest:
     """Return a new `ApprovalRequest` with `status` decided.
 
     Raises `InvalidRunTransitionError` if `request` is not `PENDING` --
-    an approval may only ever be decided once. Nothing here executes
-    anything; deciding an approval is still just state.
+    an approval may only ever be decided once (see
+    `orch.approval_model`'s "IMMUTABLE ONCE DECIDED"); a caller (see
+    `orch.approval_service`) must check `status` itself first and treat a
+    repeated decide as a no-op/report, never call this on an
+    already-decided request expecting it to silently succeed. Nothing here
+    executes anything; deciding an approval is still just state.
     """
     if request.status != ApprovalStatus.PENDING:
         raise InvalidRunTransitionError(
             f"Approval '{request.approval_id}' is already '{request.status.value}' and cannot be decided again."
         )
     new_status = ApprovalStatus.APPROVED if approved else ApprovalStatus.REJECTED
-    return dataclasses.replace(request, status=new_status, decided_at=decided_at)
+    return dataclasses.replace(request, status=new_status, decided_at=decided_at, decision_note=note)
 
 
 class RollbackStatus(str, Enum):
@@ -508,6 +514,7 @@ _RUN_RECORD_KEYS: frozenset[str] = frozenset(
         "steps",
         "current_step_id",
         "fingerprint_at_start",
+        "pause_fingerprint",
         "approval_requests",
         "error_message",
     }
@@ -527,6 +534,21 @@ class RunRecord:
     the plan's original planning-time fingerprint -- it is what a future
     executor re-checks against as execution proceeds, to detect the
     project changing mid-run.
+
+    `pause_fingerprint` is a SEPARATE, later checkpoint: set only when this
+    run enters `WAITING_FOR_APPROVAL` (see `orch.executor._finish_with_pause`),
+    captured AFTER every already-completed predecessor step's mutations
+    and BEFORE control returns to the human. It is deliberately distinct
+    from `fingerprint_at_start` -- comparing a resume attempt against the
+    ORIGINAL pre-execution fingerprint would incorrectly flag Orch's own
+    already-applied predecessor changes as an external modification (see
+    `orch.executor.resume_run`, which compares fresh state against THIS
+    field, never `fingerprint_at_start`). Always `None` for a run that has
+    never paused; once set, it is never cleared even after a successful
+    resume moves the run back to `RUNNING` -- it simply becomes stale
+    history, since only the CURRENT `status`/step state (not this field
+    alone) determines whether a fresh pause fingerprint will be captured
+    again for a LATER approval gate.
     """
 
     run_id: str
@@ -542,6 +564,7 @@ class RunRecord:
     steps: tuple[RunStepState, ...]
     current_step_id: str | None
     fingerprint_at_start: SnapshotFingerprint
+    pause_fingerprint: SnapshotFingerprint | None = None
     approval_requests: tuple[ApprovalRequest, ...] = ()
     error_message: str = ""
 
@@ -560,6 +583,7 @@ class RunRecord:
             "steps": [s.to_dict() for s in self.steps],
             "current_step_id": self.current_step_id,
             "fingerprint_at_start": self.fingerprint_at_start.to_dict(),
+            "pause_fingerprint": self.pause_fingerprint.to_dict() if self.pause_fingerprint is not None else None,
             "approval_requests": [a.to_dict() for a in self.approval_requests],
             "error_message": self.error_message,
         }
@@ -613,6 +637,16 @@ class RunRecord:
         except (ValueError, KeyError, TypeError) as exc:
             raise RunStateCorruptionError(f"Run record '{run_id}' field 'fingerprint_at_start' is malformed: {exc}") from exc
 
+        raw_pause_fingerprint = data.get("pause_fingerprint")
+        pause_fingerprint: SnapshotFingerprint | None = None
+        if raw_pause_fingerprint is not None:
+            try:
+                pause_fingerprint = SnapshotFingerprint.from_dict(raw_pause_fingerprint)
+            except (ValueError, KeyError, TypeError) as exc:
+                raise RunStateCorruptionError(
+                    f"Run record '{run_id}' field 'pause_fingerprint' is malformed: {exc}"
+                ) from exc
+
         raw_approvals = data.get("approval_requests", [])
         if not isinstance(raw_approvals, list):
             raise RunStateCorruptionError(f"Run record '{run_id}' field 'approval_requests' must be a list.")
@@ -636,6 +670,7 @@ class RunRecord:
             steps=steps,
             current_step_id=_optional_string("current_step_id"),
             fingerprint_at_start=fingerprint_at_start,
+            pause_fingerprint=pause_fingerprint,
             approval_requests=approval_requests,
             error_message=error_message,
         )
