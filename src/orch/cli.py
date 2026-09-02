@@ -102,6 +102,8 @@ from orch.project_init import (
     prepare_project_initialization,
     run_project_analysis_with_fallback,
 )
+from orch.orchestration_session import OrchestrationSession, OrchestrationStatus
+from orch.orchestrator import run_orchestration_cycle
 from orch.project_loader import load_initialized_project
 from orch.project_planning import PlanningSession, finalize_plan, prepare_planning_session, run_planning_with_fallback
 from orch.project_registry import ProjectRegistry
@@ -170,6 +172,24 @@ EXIT_RESUME_EXECUTION_FAILED = 52
 EXIT_RESUME_CANCELLED = 53
 EXIT_RESUME_ROLLBACK_FAILED = 54
 EXIT_RESUME_REFUSED = 55
+
+# `orch orchestrate` -- a separate family again, since a single controlled
+# manager/worker/execution/manager cycle (see `orch.orchestrator`) can end
+# in more distinct ways than a bare success/failure: the manager may have
+# already considered the goal complete before any worker was ever asked,
+# may need a human to answer a question, may have delegated work that
+# itself paused for approval, or the cycle may have run end to end with a
+# real execution failure/incomplete rollback along the way. Never a bare/
+# exception-dependent exit code.
+EXIT_ORCHESTRATE_CYCLE_COMPLETE = 60
+EXIT_ORCHESTRATE_GOAL_ALREADY_COMPLETE = 61
+EXIT_ORCHESTRATE_WAITING_FOR_APPROVAL = 62
+EXIT_ORCHESTRATE_AWAITING_HUMAN_INPUT = 63
+EXIT_ORCHESTRATE_EXECUTION_FAILED = 64
+EXIT_ORCHESTRATE_ROLLBACK_INCOMPLETE = 65
+EXIT_ORCHESTRATE_CANNOT_PROCEED = 66
+EXIT_ORCHESTRATE_MANAGER_FAILED = 67
+EXIT_ORCHESTRATE_WORKER_FAILED = 68
 
 
 def _yes_no(value: bool) -> str:
@@ -915,6 +935,146 @@ def _cmd_resume(args: argparse.Namespace) -> int:
     return EXIT_RESUME_EXECUTION_FAILED
 
 
+_ORCHESTRATION_STATUS_HEADLINE = {
+    OrchestrationStatus.GOAL_ALREADY_COMPLETE: "The manager considers the goal already complete.",
+    OrchestrationStatus.AWAITING_HUMAN_INPUT: "The manager needs a human to answer a question before proceeding.",
+    OrchestrationStatus.CANNOT_PROCEED: "The manager could not proceed.",
+    OrchestrationStatus.MANAGER_DECISION_INVALID: "The manager's response was not valid.",
+    OrchestrationStatus.MANAGER_PROVIDER_FAILED: "The manager provider could not complete this request.",
+    OrchestrationStatus.WORKER_PROVIDER_FAILED: "The worker provider could not complete this request.",
+    OrchestrationStatus.EXECUTION_FAILED: "Execution of the worker's plan did not succeed.",
+    OrchestrationStatus.ROLLBACK_INCOMPLETE: "Execution failed AND automatic rollback did not fully complete.",
+    OrchestrationStatus.CYCLE_COMPLETE: "One orchestration cycle complete.",
+}
+
+
+def _render_orchestration_result(session: OrchestrationSession) -> str:
+    """Render one `OrchestrationSession` -- see `orch.orchestrator`'s module
+    docstring "ONE CONTROLLED CYCLE". Never implies the loop continued when
+    it did not -- every branch below ends with an explicit statement that
+    automatic further iteration is not enabled yet, except the pure
+    pending-human-action states (waiting for approval / awaiting human
+    input), which are not "done" at all.
+    """
+    lines = ["Orch Orchestration", "", "Goal:", f"  {session.original_goal}", ""]
+
+    if session.status == OrchestrationStatus.WAITING_FOR_APPROVAL:
+        lines.append("Status:")
+        lines.append("  Waiting for approval")
+        lines.append("")
+        lines.append("Run:")
+        lines.append(f"  {session.pending_run_id}")
+        lines.append("")
+        lines.append("Approval:")
+        lines.append(f"  {session.pending_approval_id}")
+        lines.append("")
+        lines.append(f"Approve with:   orch approve {session.pending_run_id}")
+        lines.append(f"Reject with:    orch reject {session.pending_run_id}")
+        lines.append("(Automatic orchestration resume after approval is not enabled yet.)")
+        return "\n".join(lines)
+
+    if session.manager_decisions:
+        first = session.manager_decisions[0]
+        if first.decision_type.value == "delegate_task":
+            lines.append("Manager:")
+            lines.append(f"  Delegated task to the worker: {first.objective}")
+        else:
+            lines.append("Manager:")
+            lines.append(f"  {first.summary}")
+        lines.append("")
+
+    if session.status == OrchestrationStatus.AWAITING_HUMAN_INPUT:
+        lines.append("Question(s) for a human:")
+        lines.extend(f"  - {q}" for q in session.human_questions)
+        lines.append("")
+        lines.append("Orchestration stopped -- no answer was fabricated, and no work was delegated.")
+        return "\n".join(lines)
+
+    if session.status in (
+        OrchestrationStatus.GOAL_ALREADY_COMPLETE,
+        OrchestrationStatus.CANNOT_PROCEED,
+        OrchestrationStatus.MANAGER_DECISION_INVALID,
+        OrchestrationStatus.MANAGER_PROVIDER_FAILED,
+    ):
+        lines.append(_ORCHESTRATION_STATUS_HEADLINE[session.status])
+        if session.error_message:
+            lines.append(f"  {session.error_message}")
+        return "\n".join(lines)
+
+    if session.worker_results:
+        result = session.worker_results[-1]
+        lines.append("Worker:")
+        if result.kind.value == "proposed_plan":
+            lines.append("  Proposed an implementation.")
+        else:
+            lines.append(f"  {result.message or result.kind.value}")
+        lines.append("")
+
+    if session.status == OrchestrationStatus.WORKER_PROVIDER_FAILED:
+        lines.append(_ORCHESTRATION_STATUS_HEADLINE[session.status])
+        if session.error_message:
+            lines.append(f"  {session.error_message}")
+        return "\n".join(lines)
+
+    if session.run_ids:
+        lines.append("Execution:")
+        lines.append(f"  Run: {session.run_ids[-1]}")
+        lines.append("")
+
+    if len(session.manager_decisions) > 1:
+        second = session.manager_decisions[1]
+        lines.append("Manager evaluation:")
+        lines.append(f"  {second.summary}")
+        lines.append("")
+        if second.decision_type.value == "delegate_task":
+            lines.append("Next proposed task:")
+            lines.append(f"  {second.objective}")
+            lines.append("")
+
+    lines.append(_ORCHESTRATION_STATUS_HEADLINE.get(session.status, session.status.value))
+    if session.error_message:
+        lines.append(f"  {session.error_message}")
+    lines.append("")
+    lines.append("Automatic next-iteration execution is not enabled yet.")
+    return "\n".join(lines)
+
+
+_ORCHESTRATE_EXIT_CODES: dict[OrchestrationStatus, int] = {
+    OrchestrationStatus.CYCLE_COMPLETE: EXIT_ORCHESTRATE_CYCLE_COMPLETE,
+    OrchestrationStatus.GOAL_ALREADY_COMPLETE: EXIT_ORCHESTRATE_GOAL_ALREADY_COMPLETE,
+    OrchestrationStatus.WAITING_FOR_APPROVAL: EXIT_ORCHESTRATE_WAITING_FOR_APPROVAL,
+    OrchestrationStatus.AWAITING_HUMAN_INPUT: EXIT_ORCHESTRATE_AWAITING_HUMAN_INPUT,
+    OrchestrationStatus.EXECUTION_FAILED: EXIT_ORCHESTRATE_EXECUTION_FAILED,
+    OrchestrationStatus.ROLLBACK_INCOMPLETE: EXIT_ORCHESTRATE_ROLLBACK_INCOMPLETE,
+    OrchestrationStatus.CANNOT_PROCEED: EXIT_ORCHESTRATE_CANNOT_PROCEED,
+    OrchestrationStatus.MANAGER_DECISION_INVALID: EXIT_ORCHESTRATE_MANAGER_FAILED,
+    OrchestrationStatus.MANAGER_PROVIDER_FAILED: EXIT_ORCHESTRATE_MANAGER_FAILED,
+    OrchestrationStatus.WORKER_PROVIDER_FAILED: EXIT_ORCHESTRATE_WORKER_FAILED,
+}
+
+
+def _cmd_orchestrate(args: argparse.Namespace) -> int:
+    if args.goal is None:
+        target = Path.cwd()
+        goal = args.goal_or_path
+    else:
+        target = Path(args.goal_or_path)
+        goal = args.goal
+
+    print("Orch Orchestration -- one controlled manager/worker/execution cycle.")
+    print("Automatic multi-iteration autonomy is not enabled yet.")
+    print()
+
+    try:
+        session = run_orchestration_cycle(target, goal)
+    except OrchError as exc:
+        print(f"Orch could not run an orchestration cycle: {exc}", file=sys.stderr)
+        return EXIT_GENERAL_ERROR
+
+    print(_render_orchestration_result(session))
+    return _ORCHESTRATE_EXIT_CODES.get(session.status, EXIT_GENERAL_ERROR)
+
+
 def _render_recovery_refusal(outcome: RecoveryOutcome) -> str:
     lines = ["Orch Recovery", "", "Recovery refused:"]
     lines.extend(f"  - {refusal.message}" for refusal in outcome.eligibility.refusals)
@@ -1123,6 +1283,22 @@ def build_parser() -> argparse.ArgumentParser:
         "run_id", nargs="?", default=None, help="The run ID to resume, when the first argument was a project path instead."
     )
     resume_parser.set_defaults(func=_cmd_resume)
+
+    orchestrate_parser = subparsers.add_parser(
+        "orchestrate",
+        help="Run ONE controlled manager/worker/execution/manager-evaluation cycle for a high-level goal.",
+    )
+    orchestrate_parser.add_argument(
+        "goal_or_path",
+        help="The high-level goal (quoted), or a project path when a second GOAL argument is also given.",
+    )
+    orchestrate_parser.add_argument(
+        "goal",
+        nargs="?",
+        default=None,
+        help="The high-level goal (quoted), when the first argument was a project path instead.",
+    )
+    orchestrate_parser.set_defaults(func=_cmd_orchestrate)
 
     return parser
 

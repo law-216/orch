@@ -160,6 +160,37 @@ class InvalidCommandSpecError(OrchError):
     """
 
 
+class InvalidManagerDecisionError(ProviderError):
+    """A manager provider's structured `ManagerDecision` response was
+    missing or malformed fields, or used an unrecognized `decision_type`.
+
+    Also raised when a `DELEGATE_TASK` decision is missing a required
+    field (`task_id`/`objective`/`instructions`), a `NEEDS_HUMAN_INPUT`
+    decision has no questions, or a `CANNOT_PROCEED` decision has no
+    reason -- an incomplete decision of a given type is exactly as unsafe
+    to act on as a missing field, and must never be guessed around. See
+    `orch.manager_decision`.
+    """
+
+
+class OrchestrationNotFoundError(OrchError):
+    """No saved orchestration session with the requested ID exists under
+    `.orch/state/orchestrations/`."""
+
+
+class OrchestrationStateCorruptionError(OrchError):
+    """A saved `.orch/state/orchestrations/<orchestration_id>.json` is not
+    valid, loadable Orch data.
+
+    Mirrors `RunStateCorruptionError`/`PlanStateCorruptionError` for
+    orchestration sessions; see `orch.orchestration_session`.
+    """
+
+
+class OrchestrationStateWriteError(OrchError):
+    """Saving an orchestration session's local state file failed."""
+
+
 class InvalidChangeSetError(OrchError):
     """A `ChangeSet`/`FileChange` (or its raw JSON) is malformed.
 

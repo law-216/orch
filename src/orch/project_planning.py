@@ -44,14 +44,26 @@ class PlanningSession:
     """A prepared, read-only planning request: a loaded project, a FRESH
     snapshot (built now, not reused from `orch init`), and the trusted
     human goal.
+
+    `advisory_decomposition` is OPTIONAL and empty by default -- see
+    `orch.providers.base.PlanRequest`'s identical field. It exists for
+    `orch.orchestrator`'s manager/worker foundation, so an orchestration
+    manager's AI-generated task decomposition can be handed to a provider
+    as clearly-labeled, lower-trust advisory context WITHOUT ever being
+    concatenated into `goal` itself (see `orch.worker_task`'s "HUMAN GOAL
+    MUST REMAIN AUTHORITATIVE"). An ordinary `orch plan` call never sets
+    this.
     """
 
     loaded_project: LoadedProject
     snapshot: ProjectSnapshot
     goal: str
+    advisory_decomposition: str = ""
 
 
-def prepare_planning_session(project_root: Path | str, goal: str) -> PlanningSession:
+def prepare_planning_session(
+    project_root: Path | str, goal: str, *, advisory_decomposition: str = ""
+) -> PlanningSession:
     """Load the initialized project at `project_root` and build a fresh snapshot.
 
     Raises `orch.errors.ProjectNotInitializedError` if the project has not
@@ -62,7 +74,9 @@ def prepare_planning_session(project_root: Path | str, goal: str) -> PlanningSes
     """
     loaded = load_initialized_project(project_root)
     snapshot = build_project_snapshot(loaded.root)
-    return PlanningSession(loaded_project=loaded, snapshot=snapshot, goal=goal)
+    return PlanningSession(
+        loaded_project=loaded, snapshot=snapshot, goal=goal, advisory_decomposition=advisory_decomposition
+    )
 
 
 def run_planning_with_fallback(
@@ -103,6 +117,7 @@ def run_planning_with_fallback(
         project=session.loaded_project.profile,
         snapshot=session.snapshot,
         timeout_seconds=timeout_seconds,
+        advisory_decomposition=session.advisory_decomposition,
     )
     return router.run_planning(request)
 

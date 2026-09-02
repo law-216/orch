@@ -109,12 +109,24 @@ class PlanRequest:
     provider proposes, never grant it anything project rules cannot
     already do under Orch's global policy (see
     `orch.providers.prompt.build_planning_prompt`).
+
+    `advisory_decomposition` is a SEPARATE, LOWER-TRUST channel from
+    `goal` -- optional, empty (`""`) by default for every ordinary human
+    `orch plan` call. It exists for `orch.orchestrator`'s manager/worker
+    foundation: an orchestration manager is an AI, not the human, and its
+    `orch.manager_decision.ManagerDecision` output must never be promoted
+    to the SAME trust level as `goal` merely by being copied into the same
+    string (see that module's "HUMAN GOAL MUST REMAIN AUTHORITATIVE").
+    When non-empty, `orch.providers.prompt.build_planning_prompt` renders
+    it in its own clearly delimited, explicitly-advisory block with its
+    own security rules -- `goal` itself is NEVER modified to include it.
     """
 
     goal: str
     project: ProjectProfile
     snapshot: ProjectSnapshot
     timeout_seconds: float = 120.0
+    advisory_decomposition: str = ""
 
 
 @dataclass(frozen=True)

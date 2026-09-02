@@ -674,20 +674,145 @@ regardless of approval, never silently made executable by it:
   falls through to the same liveness-gated crash-recovery path,
   unweakened.
 
+### `orch orchestrate` -- manager/worker orchestration foundation (ONE cycle)
+
+```
+orch orchestrate "GOAL"
+orch orchestrate PATH "GOAL"
+```
+
+An EARLY foundation for automatic manager -> worker -> execution -> manager
+mediation (`src/orch/orchestrator.py`, `orch.manager_decision`,
+`orch.worker_task`, `orch.worker_result`, `orch.orchestration_session`,
+`orch.providers.manager_base`, `orch.providers.openai_manager`). This
+milestone runs EXACTLY ONE controlled cycle and stops -- it does NOT
+implement bounded or unbounded repeated autonomy yet:
+
+    high-level goal
+        -> manager decides the next bounded step (delegate a task, say the
+           goal is already complete, ask a human to clarify, or say it
+           cannot proceed)
+        -> Orch derives a structured WorkerTask from that decision (never
+           the manager's raw text concatenated into a prompt)
+        -> Claude (the worker) proposes an implementation through the
+           EXISTING task-planning pipeline (`orch.project_planning`) --
+           same mechanism `orch plan` already uses, given the TRUE
+           original human goal unchanged, plus the manager's task
+           decomposition as SEPARATE, explicitly lower-trust advisory
+           context (never blended into the goal itself -- see below)
+        -> Orch validates/persists/executes that proposal through the
+           EXISTING executor (`orch.executor.start_run`) -- permissions,
+           `ChangeSet` validation, the execution lock, approval gates,
+           rollback: all unchanged and automatically enforced
+        -> Orch packages the REAL, OBSERVED execution result (files
+           changed, command pass/fail, rollback status -- never raw
+           unlimited logs) and sends it back to the manager for evaluation
+        -> the manager's second decision is persisted
+        -> STOP
+
+- **The human goal always remains authoritative -- never blended with
+  manager text.** `orch.orchestrator` passes the TRUE, original,
+  human-provided goal straight to the planning pipeline's `goal`
+  parameter, byte-for-byte unchanged. The manager's `objective`/
+  `instructions`/`expected_outcome`/etc. -- AI-generated advisory content,
+  not the human's own words -- travel through a SEPARATE
+  `advisory_decomposition` channel
+  (`orch.providers.base.PlanRequest.advisory_decomposition`) that
+  `orch.providers.prompt.build_planning_prompt` renders in its own
+  clearly delimited, explicitly-advisory block with its own security
+  rules: it may help decompose the human goal, but can never override it,
+  expand scope, bypass permission/approval/billing checks, authorize
+  outside-project access, authorize modifying Orch's own source, or turn
+  a `DENIED` action into an allowed one -- even via ordinary free-text
+  `instructions` a malicious or misaligned manager might produce, since
+  `ManagerDecision`'s schema has no permission field to check in the
+  first place AND the planner's own prompt explicitly frames that block
+  as non-authoritative. `orch.manager_decision.parse_manager_decision`
+  additionally bounds every manager-generated free-text field (length and
+  list-item-count caps, via truncation) so an oversized or runaway
+  response can never balloon a persisted `WorkerTask` or a future prompt.
+- **Separate roles.** `orch.providers.manager_base.ManagerProvider`
+  (`analyze_goal`/`evaluate_result`) decides WHAT should happen next; it
+  never mutates a file, runs a command, grants a permission, approves a
+  `HUMAN_APPROVAL_REQUIRED` step, or controls billing policy -- there is no
+  method on the interface that could do any of those things. The worker
+  reuses Orch's existing `ProjectAnalyzer.plan`/`generate_change_set`
+  machinery unchanged; Orch alone remains the execution/permission/
+  rollback/recovery/billing authority throughout.
+- **Manager decisions are strict, closed-schema data.**
+  `orch.manager_decision.ManagerDecision` (`DELEGATE_TASK`/`GOAL_COMPLETE`/
+  `NEEDS_HUMAN_INPUT`/`CANNOT_PROCEED`) has no field for a permission,
+  approval, or execution-mode claim of any kind -- an attempt to smuggle
+  one in fails schema validation before it is ever trusted, exactly like
+  `orch.plan_model`'s AI-response schema.
+- **Manager output is advisory, never executable authority.** A
+  `ManagerDecision` is not a `ProjectPlan` and is never executed directly.
+  `DELEGATE_TASK` only ever becomes a `orch.worker_task.WorkerTask` via a
+  narrow, whitelisted field copy -- never the manager's raw JSON response
+  handed straight to a subprocess or a file write.
+- **OpenAI/ChatGPT manager adapter fails closed on billing, like Codex
+  already does.** `orch.providers.openai_manager.OpenAIManagerProvider`
+  reuses the SAME Codex-CLI transport and subscription/billing safety
+  preflight `orch.providers.codex.CodexAnalyzer` already implements. Since
+  no released Codex CLI version yet exposes a verified signal that a
+  request would stay within included ChatGPT subscription usage (see that
+  module's "BILLING-SOURCE SAFETY"), a real manager call in Orch's default
+  `subscription_only=True, allow_paid_fallback=False` mode currently always
+  returns `BILLING_UNCERTAIN` before ever invoking the CLI -- intended,
+  fail-closed behavior, not a stub. No API-key billing is ever added as an
+  automatic fallback.
+- **Approval interaction.** If the delegated work reaches
+  `WAITING_FOR_APPROVAL`, orchestration stops immediately -- the session
+  records `pending_run_id`/`pending_approval_id` and the manager is never
+  called for evaluation. A human resolves it via the existing `orch
+  approve`/`orch reject`/`orch resume` commands; automatic orchestration
+  resume after approval does not exist yet.
+- **Human-input interaction.** If the manager says `NEEDS_HUMAN_INPUT`
+  (at either decision point), the question(s) are persisted and the cycle
+  stops. Orch never fabricates an answer and never sends one to the
+  worker.
+- **Orch's observed state is authoritative.** The session's final status
+  is derived from Orch's own observation of what actually happened (the
+  run's real status, whether rollback actually completed) -- never from
+  what the manager merely claims. A manager saying `GOAL_COMPLETE` is
+  always recorded faithfully as data, but never turns the session's status
+  into something that would misrepresent an unresolved failure, incomplete
+  rollback, or pending approval as done.
+- **No automatic second iteration.** A second `DELEGATE_TASK` decision
+  (from the manager's post-execution evaluation) is always persisted, but
+  never automatically acted on -- `orch orchestrate` always stops after
+  one cycle, and says so explicitly in its own output.
+- **Durable, GUI-ready state.** `orch.orchestration_session.OrchestrationSession`
+  (manager decisions, worker tasks/results, plan/run references, a bounded
+  event history, provider-usage metadata) is saved under
+  `.orch/state/orchestrations/<orchestration_id>.json` -- the same
+  already-gitignored local state directory every other Orch state file
+  uses. References into `.orch/state/plans/`/`.orch/state/runs/`, never
+  duplicated detail.
+
+`orch orchestrate` does not replace `orch plan`/`orch start` -- both
+remain valid, directly-controlled lower-level workflows.
+
 ## Not yet implemented
 
 `orch init` completes project onboarding, `orch plan` creates read-only
 task plans, `orch start` executes a narrow, automatic-only subset of one
 (now including a durable pause/resume/reject cycle for approval-required
-steps -- see above), and `orch recover` conservatively repairs a
-hard-crashed run's filesystem state -- but Orch does not yet autonomously
-manage a project end to end. In particular, none of the following exist
-yet: `run_command`/`install_dependency` execution or any other
-executor-unsupported action type (approval never makes an unsupported
-action type executable), an autonomous project-manager loop, coding
-workers, persistent Claude/Codex coding sessions, an autonomous
-repair/retry loop after a failed run (a failed step's approval, if any,
-is never reused for a future replacement step), Git commit/push
+steps -- see above), `orch recover` conservatively repairs a hard-crashed
+run's filesystem state, and `orch orchestrate` runs ONE controlled
+manager/worker/execution/manager cycle (see above) -- but Orch does not
+yet autonomously manage a project end to end. In particular, none of the
+following exist yet: `run_command`/`install_dependency` execution or any
+other executor-unsupported action type (approval never makes an
+unsupported action type executable), BOUNDED or unbounded repeated
+orchestration cycles (`OrchestrationSession.max_iterations`/
+`current_iteration` exist as a foundation for a future bounded loop, but
+nothing currently consumes more than one iteration), automatic
+orchestration resume after a human approves/rejects a paused run,
+persistent Claude/Codex coding sessions, an autonomous repair/retry loop
+after a failed run (a manager's "fix it" follow-up decision is persisted
+but never automatically re-delegated; a failed step's approval, if any, is
+never reused for a future replacement step either), Git commit/push
 automation, `orch reinit`, a background provider scheduler, a web
 dashboard, VM/container sandboxing for command execution, deployment, or
 any financial or trading actions. `orch recover` is a command a human (or

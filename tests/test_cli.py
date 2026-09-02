@@ -1918,3 +1918,135 @@ def test_resume_never_raises_orch_error_as_traceback(initialized_project: Path, 
     assert "Traceback" not in captured.out
     assert "Traceback" not in captured.err
     assert "Traceback" not in captured.out
+
+
+# ---------------------------------------------------------------------------
+# orch orchestrate
+# ---------------------------------------------------------------------------
+
+
+def _orchestration_session(**overrides):
+    from orch.manager_decision import ManagerDecision, ManagerDecisionType
+    from orch.orchestration_session import OrchestrationStatus, new_orchestration_session
+    import dataclasses
+
+    session = new_orchestration_session(project_name="myproject", project_root="/tmp/myproject", original_goal="Add authentication tests")
+    fields = dict(status=OrchestrationStatus.CYCLE_COMPLETE)
+    fields.update(overrides)
+    return dataclasses.replace(session, **fields)
+
+
+def test_orchestrate_two_arg_form_path_then_goal(initialized_project: Path, monkeypatch):
+    captured_args = {}
+
+    def _fake(target, goal, **k):
+        captured_args["target"] = target
+        captured_args["goal"] = goal
+        return _orchestration_session()
+
+    monkeypatch.setattr(cli, "run_orchestration_cycle", _fake)
+
+    exit_code = main(["orchestrate", str(initialized_project), "Add authentication tests"])
+
+    assert exit_code == cli.EXIT_ORCHESTRATE_CYCLE_COMPLETE
+    assert captured_args["goal"] == "Add authentication tests"
+
+
+def test_orchestrate_one_arg_form_uses_cwd(initialized_project: Path, monkeypatch):
+    monkeypatch.chdir(initialized_project)
+    monkeypatch.setattr(cli, "run_orchestration_cycle", lambda target, goal, **k: _orchestration_session())
+
+    exit_code = main(["orchestrate", "Add authentication tests"])
+
+    assert exit_code == cli.EXIT_ORCHESTRATE_CYCLE_COMPLETE
+
+
+def test_orchestrate_goal_already_complete_exit_code(initialized_project: Path, capsys, monkeypatch):
+    from orch.orchestration_session import OrchestrationStatus
+
+    monkeypatch.setattr(
+        cli, "run_orchestration_cycle",
+        lambda target, goal, **k: _orchestration_session(status=OrchestrationStatus.GOAL_ALREADY_COMPLETE),
+    )
+
+    exit_code = main(["orchestrate", str(initialized_project), "goal"])
+
+    assert exit_code == cli.EXIT_ORCHESTRATE_GOAL_ALREADY_COMPLETE
+    captured = capsys.readouterr()
+    assert "already complete" in captured.out.lower()
+    assert "Automatic multi-iteration autonomy is not enabled yet." in captured.out
+
+
+def test_orchestrate_awaiting_human_input_never_implies_continuation(initialized_project: Path, capsys, monkeypatch):
+    from orch.orchestration_session import OrchestrationStatus
+
+    monkeypatch.setattr(
+        cli, "run_orchestration_cycle",
+        lambda target, goal, **k: _orchestration_session(status=OrchestrationStatus.AWAITING_HUMAN_INPUT, human_questions=("Which provider?",)),
+    )
+
+    exit_code = main(["orchestrate", str(initialized_project), "goal"])
+
+    assert exit_code == cli.EXIT_ORCHESTRATE_AWAITING_HUMAN_INPUT
+    captured = capsys.readouterr()
+    assert "Which provider?" in captured.out
+    assert "no answer was fabricated" in captured.out.lower()
+    assert "Automatic next-iteration" not in captured.out  # this branch returns before that line
+
+
+def test_orchestrate_waiting_for_approval_shows_approve_reject_commands(initialized_project: Path, capsys, monkeypatch):
+    from orch.orchestration_session import OrchestrationStatus
+
+    monkeypatch.setattr(
+        cli, "run_orchestration_cycle",
+        lambda target, goal, **k: _orchestration_session(
+            status=OrchestrationStatus.WAITING_FOR_APPROVAL, pending_run_id="run-123", pending_approval_id="approval-456"
+        ),
+    )
+
+    exit_code = main(["orchestrate", str(initialized_project), "goal"])
+
+    assert exit_code == cli.EXIT_ORCHESTRATE_WAITING_FOR_APPROVAL
+    captured = capsys.readouterr()
+    assert "orch approve run-123" in captured.out
+    assert "orch reject run-123" in captured.out
+    assert "not enabled yet" in captured.out.lower()
+
+
+def test_orchestrate_cycle_complete_never_implies_second_iteration_ran(initialized_project: Path, capsys, monkeypatch):
+    from orch.manager_decision import ManagerDecision, ManagerDecisionType
+    from orch.worker_result import WorkerResult, WorkerResultKind
+
+    decision1 = ManagerDecision(decision_type=ManagerDecisionType.DELEGATE_TASK, summary="delegating", task_id="t1", objective="Add tests", instructions="do it")
+    decision2 = ManagerDecision(decision_type=ManagerDecisionType.DELEGATE_TASK, summary="need more", task_id="t2", objective="Add invalid-token coverage", instructions="do more")
+    session = _orchestration_session(
+        manager_decisions=(decision1, decision2),
+        worker_results=(WorkerResult(task_id="t1", kind=WorkerResultKind.PROPOSED_PLAN, provider_name="claude", plan_id="p1"),),
+        run_ids=("run-1",),
+        plan_ids=("p1",),
+    )
+    monkeypatch.setattr(cli, "run_orchestration_cycle", lambda target, goal, **k: session)
+
+    exit_code = main(["orchestrate", str(initialized_project), "goal"])
+
+    assert exit_code == cli.EXIT_ORCHESTRATE_CYCLE_COMPLETE
+    captured = capsys.readouterr()
+    assert "Add invalid-token coverage" in captured.out
+    assert "One orchestration cycle complete." in captured.out
+    assert "Automatic next-iteration execution is not enabled yet." in captured.out
+
+
+def test_orchestrate_never_raises_orch_error_as_traceback(initialized_project: Path, capsys, monkeypatch):
+    from orch.errors import ProjectNotInitializedError
+
+    def _raise(target, goal, **k):
+        raise ProjectNotInitializedError("not initialized")
+
+    monkeypatch.setattr(cli, "run_orchestration_cycle", _raise)
+
+    exit_code = main(["orchestrate", str(initialized_project), "goal"])
+
+    assert exit_code == cli.EXIT_GENERAL_ERROR
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.out
+    assert "Traceback" not in captured.err

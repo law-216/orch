@@ -603,6 +603,7 @@ class CodexAnalyzer(ProjectAnalyzer):
                 request.project,
                 request.snapshot,
                 max_snapshot_bytes=self.max_snapshot_bytes,
+                advisory_decomposition=request.advisory_decomposition,
             )
         except SnapshotTooLargeForAnalysisError as exc:
             return PlanResponse(
