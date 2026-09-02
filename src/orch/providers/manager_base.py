@@ -31,7 +31,7 @@ from dataclasses import dataclass
 
 from orch.manager_decision import ManagerDecision
 from orch.orchestration_session import ExecutionSummary
-from orch.project_profile import ProjectProfile
+from orch.project_profile import HumanAnswer, ProjectProfile
 from orch.project_snapshot import ProjectSnapshot
 from orch.providers.base import ProviderAvailability, ProviderStatus
 from orch.worker_result import WorkerResult
@@ -48,12 +48,21 @@ class ManagerGoalRequest:
     input a provider may use (never re-read the target project from disk
     independently) and remains untrusted third-party content (see
     `orch.providers.manager_prompt`).
+
+    `human_answers` is OPTIONAL, empty by default -- populated only when
+    this is a RESUMED call after a human answered a `NEEDS_HUMAN_INPUT`
+    question (see `orch.orchestrator`'s "HUMAN INPUT AUTHORITY"). Reuses
+    `orch.project_profile.HumanAnswer` -- the same structurally-preserved,
+    non-authority-escalating shape `orch init`'s reconciliation flow
+    already uses (see `orch.providers.prompt.build_reconciliation_prompt`'s
+    identical framing: authoritative facts, never permission grants).
     """
 
     goal: str
     project: ProjectProfile
     snapshot: ProjectSnapshot
     timeout_seconds: float = 120.0
+    human_answers: tuple[HumanAnswer, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -65,7 +74,9 @@ class ManagerEvaluationRequest:
     -- never raw unlimited logs (see this milestone's "MANAGER RESULT
     EVALUATION" requirement). `delegated_task`/`worker_result` are Orch's
     own already-validated records, not re-derived from anything the
-    manager or worker claimed outside them.
+    manager or worker claimed outside them. `human_answers` mirrors
+    `ManagerGoalRequest.human_answers` exactly -- populated only when
+    resuming after a human answered a mid-loop `NEEDS_HUMAN_INPUT`.
     """
 
     original_goal: str
@@ -74,6 +85,7 @@ class ManagerEvaluationRequest:
     execution_summary: ExecutionSummary
     project: ProjectProfile
     timeout_seconds: float = 120.0
+    human_answers: tuple[HumanAnswer, ...] = ()
 
 
 @dataclass(frozen=True)

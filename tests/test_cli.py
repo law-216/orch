@@ -1974,7 +1974,6 @@ def test_orchestrate_goal_already_complete_exit_code(initialized_project: Path, 
     assert exit_code == cli.EXIT_ORCHESTRATE_GOAL_ALREADY_COMPLETE
     captured = capsys.readouterr()
     assert "already complete" in captured.out.lower()
-    assert "Automatic multi-iteration autonomy is not enabled yet." in captured.out
 
 
 def test_orchestrate_awaiting_human_input_never_implies_continuation(initialized_project: Path, capsys, monkeypatch):
@@ -2010,7 +2009,7 @@ def test_orchestrate_waiting_for_approval_shows_approve_reject_commands(initiali
     captured = capsys.readouterr()
     assert "orch approve run-123" in captured.out
     assert "orch reject run-123" in captured.out
-    assert "not enabled yet" in captured.out.lower()
+    assert "orch orchestrate-resume" in captured.out
 
 
 def test_orchestrate_cycle_complete_never_implies_second_iteration_ran(initialized_project: Path, capsys, monkeypatch):
@@ -2032,8 +2031,8 @@ def test_orchestrate_cycle_complete_never_implies_second_iteration_ran(initializ
     assert exit_code == cli.EXIT_ORCHESTRATE_CYCLE_COMPLETE
     captured = capsys.readouterr()
     assert "Add invalid-token coverage" in captured.out
-    assert "One orchestration cycle complete." in captured.out
-    assert "Automatic next-iteration execution is not enabled yet." in captured.out
+    assert "Orchestration completed." in captured.out
+    assert "No further automatic iteration will occur." in captured.out
 
 
 def test_orchestrate_never_raises_orch_error_as_traceback(initialized_project: Path, capsys, monkeypatch):
@@ -2047,6 +2046,158 @@ def test_orchestrate_never_raises_orch_error_as_traceback(initialized_project: P
     exit_code = main(["orchestrate", str(initialized_project), "goal"])
 
     assert exit_code == cli.EXIT_GENERAL_ERROR
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.out
+    assert "Traceback" not in captured.err
+
+
+def test_orchestrate_max_iterations_flag_is_passed_through(initialized_project: Path, monkeypatch):
+    captured_kwargs = {}
+
+    def _fake(target, goal, **k):
+        captured_kwargs.update(k)
+        return _orchestration_session()
+
+    monkeypatch.setattr(cli, "run_orchestration_cycle", _fake)
+
+    exit_code = main(["orchestrate", str(initialized_project), "goal", "--max-iterations", "3"])
+
+    assert exit_code == cli.EXIT_ORCHESTRATE_CYCLE_COMPLETE
+    assert captured_kwargs["max_iterations"] == 3
+
+
+def test_orchestrate_waiting_for_provider_shows_resume_command(initialized_project: Path, capsys, monkeypatch):
+    from orch.orchestration_session import OrchestrationStatus, ProviderWaitInfo
+
+    monkeypatch.setattr(
+        cli, "run_orchestration_cycle",
+        lambda target, goal, **k: _orchestration_session(
+            status=OrchestrationStatus.WAITING_FOR_PROVIDER,
+            pending_provider_wait=ProviderWaitInfo(role="manager", provider="openai", invocation_type="analyze_goal", status="usage_limited", reason="included usage exhausted"),
+        ),
+    )
+
+    exit_code = main(["orchestrate", str(initialized_project), "goal"])
+
+    assert exit_code == cli.EXIT_ORCHESTRATE_WAITING_FOR_PROVIDER
+    captured = capsys.readouterr()
+    assert "included usage exhausted" in captured.out
+    assert "orch orchestrate-resume" in captured.out
+
+
+# ---------------------------------------------------------------------------
+# orch orchestrate-resume
+# ---------------------------------------------------------------------------
+
+
+def test_orchestrate_resume_two_arg_form(initialized_project: Path, monkeypatch):
+    from orch.orchestrator import ResumeOrchestrationOutcome
+
+    captured_args = {}
+
+    def _fake(target, orchestration_id, **k):
+        captured_args["target"] = target
+        captured_args["orchestration_id"] = orchestration_id
+        return ResumeOrchestrationOutcome(resumed=True, refusals=(), session=_orchestration_session())
+
+    monkeypatch.setattr(cli, "resume_orchestration_cycle", _fake)
+
+    exit_code = main(["orchestrate-resume", str(initialized_project), "orch-123"])
+
+    assert exit_code == cli.EXIT_ORCHESTRATE_CYCLE_COMPLETE
+    assert captured_args["orchestration_id"] == "orch-123"
+
+
+def test_orchestrate_resume_refusal_exit_code_and_message(initialized_project: Path, capsys, monkeypatch):
+    from orch.orchestrator import OrchestrationRefusal, OrchestrationRefusalCode, ResumeOrchestrationOutcome
+
+    monkeypatch.setattr(
+        cli, "resume_orchestration_cycle",
+        lambda target, orchestration_id, **k: ResumeOrchestrationOutcome(
+            resumed=False, refusals=(OrchestrationRefusal(OrchestrationRefusalCode.NOT_RESUMABLE, "not resumable"),), session=None,
+        ),
+    )
+
+    exit_code = main(["orchestrate-resume", str(initialized_project), "orch-123"])
+
+    assert exit_code == cli.EXIT_ORCHESTRATE_RESUME_REFUSED
+    captured = capsys.readouterr()
+    assert "not resumable" in captured.out
+    assert "Traceback" not in captured.out
+
+
+def test_orchestrate_resume_never_raises_orch_error_as_traceback(initialized_project: Path, capsys, monkeypatch):
+    from orch.errors import OrchestrationNotFoundError
+
+    def _raise(target, orchestration_id, **k):
+        raise OrchestrationNotFoundError("no such session")
+
+    monkeypatch.setattr(cli, "resume_orchestration_cycle", _raise)
+
+    exit_code = main(["orchestrate-resume", str(initialized_project), "missing"])
+
+    assert exit_code == cli.EXIT_ORCHESTRATE_RESUME_REFUSED
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.out
+    assert "Traceback" not in captured.err
+
+
+# ---------------------------------------------------------------------------
+# orch orchestrate-answer
+# ---------------------------------------------------------------------------
+
+
+def test_orchestrate_answer_records_and_shows_resume_command(initialized_project: Path, capsys, monkeypatch):
+    from orch.orchestrator import SubmitAnswersOutcome
+
+    captured_args = {}
+
+    def _fake(target, orchestration_id, answers, **k):
+        captured_args["orchestration_id"] = orchestration_id
+        captured_args["answers"] = answers
+        return SubmitAnswersOutcome(recorded=True, refusals=(), session=_orchestration_session())
+
+    monkeypatch.setattr(cli, "submit_human_answers", _fake)
+
+    exit_code = main(["orchestrate-answer", str(initialized_project), "orch-123", "--answer", "OAuth2", "--answer", "Postgres"])
+
+    assert exit_code == cli.EXIT_ORCHESTRATE_ANSWER_RECORDED
+    assert captured_args["orchestration_id"] == "orch-123"
+    assert captured_args["answers"] == ["OAuth2", "Postgres"]
+    captured = capsys.readouterr()
+    assert "recorded" in captured.out.lower()
+    assert "orch orchestrate-resume" in captured.out
+
+
+def test_orchestrate_answer_refusal_exit_code(initialized_project: Path, capsys, monkeypatch):
+    from orch.orchestrator import OrchestrationRefusal, OrchestrationRefusalCode, SubmitAnswersOutcome
+
+    monkeypatch.setattr(
+        cli, "submit_human_answers",
+        lambda target, orchestration_id, answers, **k: SubmitAnswersOutcome(
+            recorded=False, refusals=(OrchestrationRefusal(OrchestrationRefusalCode.ANSWER_COUNT_MISMATCH, "count mismatch"),), session=None,
+        ),
+    )
+
+    exit_code = main(["orchestrate-answer", str(initialized_project), "orch-123", "--answer", "x"])
+
+    assert exit_code == cli.EXIT_ORCHESTRATE_ANSWER_REFUSED
+    captured = capsys.readouterr()
+    assert "count mismatch" in captured.out
+    assert "Traceback" not in captured.out
+
+
+def test_orchestrate_answer_never_raises_orch_error_as_traceback(initialized_project: Path, capsys, monkeypatch):
+    from orch.errors import OrchestrationNotFoundError
+
+    def _raise(target, orchestration_id, answers, **k):
+        raise OrchestrationNotFoundError("no such session")
+
+    monkeypatch.setattr(cli, "submit_human_answers", _raise)
+
+    exit_code = main(["orchestrate-answer", str(initialized_project), "missing", "--answer", "x"])
+
+    assert exit_code == cli.EXIT_ORCHESTRATE_ANSWER_REFUSED
     captured = capsys.readouterr()
     assert "Traceback" not in captured.out
     assert "Traceback" not in captured.err

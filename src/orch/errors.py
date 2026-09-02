@@ -191,6 +191,20 @@ class OrchestrationStateWriteError(OrchError):
     """Saving an orchestration session's local state file failed."""
 
 
+class OrchestrationClaimHeldError(OrchError):
+    """A brand-new `orch orchestrate` could not acquire the project-wide
+    operation claim (some other `orch recover`/`approve`/`reject`/`resume`/
+    `orchestrate-resume`/`orchestrate-answer`/`orchestrate` already holds
+    it).
+
+    Raised BEFORE any `OrchestrationSession` is created -- see
+    `orch.orchestrator.run_orchestration_cycle`'s "ORCHESTRATION-SESSION
+    CONCURRENCY CLAIM": a fresh orchestration attempt must never persist a
+    session claiming `RUNNING` when no driver actually acquired ownership
+    or did any work. A caller should tell the user to retry shortly.
+    """
+
+
 class InvalidChangeSetError(OrchError):
     """A `ChangeSet`/`FileChange` (or its raw JSON) is malformed.
 

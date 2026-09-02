@@ -227,6 +227,8 @@ class StartRefusalCode(str, Enum):
     PLAN_NOT_ELIGIBLE = "plan_not_eligible"
     UNSUPPORTED_ACTION_TYPE = "unsupported_action_type"
     PROJECT_EXECUTION_LOCKED = "project_execution_locked"
+    RUN_ID_ALREADY_EXISTS = "run_id_already_exists"
+    RUN_ID_INVALID = "run_id_invalid"
 
 
 @dataclass(frozen=True)
@@ -875,6 +877,7 @@ def start_run(
     project_root: Path | str,
     plan_id: str,
     *,
+    run_id: str | None = None,
     change_generators: list | None = None,
     config: OrchConfig | None = None,
     engine: PermissionEngine | None = None,
@@ -897,6 +900,21 @@ def start_run(
     generator without ever invoking a real provider (mirrors
     `orch.project_planning.run_planning_with_fallback`'s identical
     `analyzers` parameter).
+
+    `run_id`, when given, is used VERBATIM instead of generating a fresh
+    one via `orch.run_creation.new_run_id` -- this is how a caller (see
+    `orch.orchestrator`'s "DURABLY RESERVE RUN ID BEFORE EXECUTION") can
+    durably persist the exact ID it is about to execute with BEFORE
+    calling this function, so a crash between "ID reserved" and "RunRecord
+    created" is unambiguously resumable rather than silently double-
+    executed. `orch start` never passes this -- it always generates its
+    own ID exactly as before. The supplied ID is validated with the SAME
+    safe-ID convention `orch.run_loader.load_run` already uses (rejects
+    empty/`.`/`..`/path-separator-containing values), and -- CRITICALLY --
+    if a `RunRecord` already exists under that exact ID (valid or
+    corrupt), this refuses (`RUN_ID_ALREADY_EXISTS`) rather than ever
+    overwriting/reinitializing it; a caller-supplied ID is a RESERVATION,
+    never permission to replace whatever might already be there.
     """
     loaded = load_initialized_project(project_root)
     persisted = load_plan(loaded.orch_dir, plan_id)
@@ -911,12 +929,48 @@ def start_run(
     execution_order = eligibility.execution_order
     assert execution_order is not None  # eligible implies the execution order was computed
 
+    if run_id is not None:
+        # Same bare-identifier rule as `orch.run_loader`'s own `_validate_id`
+        # (a caller-supplied ID must never be able to turn `<run_id>.json`
+        # into a path outside `.orch/state/runs/` -- `save_run` builds that
+        # path with zero validation of its own, so this check is the only
+        # thing standing between an unsafe caller-supplied ID and a path-
+        # traversal write). Checked explicitly, BEFORE `load_run`, because
+        # `load_run` conflates "invalid" with "not found" -- exactly right
+        # for its own read-only, external-lookup use case, but wrong here:
+        # this call site must never treat an unsafe ID as merely "free to
+        # use".
+        if not run_id or run_id in (".", "..") or "/" in run_id or "\\" in run_id:
+            refusal = StartRefusal(
+                StartRefusalCode.RUN_ID_INVALID,
+                f"'{run_id}' is not a valid run ID.",
+            )
+            blocked_eligibility = dataclasses.replace(eligibility, refusals=(refusal,), execution_order=None)
+            return StartOutcome(started=False, eligibility=blocked_eligibility, run=None)
+        try:
+            load_run(loaded.orch_dir, run_id)
+        except RunNotFoundError:
+            pass  # the ID is free to use -- the expected, normal case
+        else:
+            # Either a valid RunRecord already exists, or `load_run` raised
+            # `RunStateCorruptionError` for a malformed one -- either way,
+            # this ID is already spoken for. Refuse rather than overwrite.
+            refusal = StartRefusal(
+                StartRefusalCode.RUN_ID_ALREADY_EXISTS,
+                f"A run already exists with ID '{run_id}'; refusing to create or overwrite it.",
+            )
+            blocked_eligibility = dataclasses.replace(eligibility, refusals=(refusal,), execution_order=None)
+            return StartOutcome(started=False, eligibility=blocked_eligibility, run=None)
+        resolved_run_id = run_id
+    else:
+        resolved_run_id = new_run_id()
+
     resolved_config = config if config is not None else load_config()
     resolved_generators = (
         change_generators if change_generators is not None else build_provider_chain(resolved_config)
     )
 
-    # ONE ACTIVE EXECUTION PER PROJECT: the run_id is generated here, BEFORE
+    # ONE ACTIVE EXECUTION PER PROJECT: `resolved_run_id` is settled BEFORE
     # the lock is acquired, and reused for both the lock and the RunRecord
     # itself -- see `orch.execution_lock`'s "ATOMICITY" for why acquisition
     # itself (not a separate "is it locked" check) is the authoritative
@@ -924,7 +978,7 @@ def start_run(
     # fails here -- BEFORE any RunRecord exists, before the provider is ever
     # called, and before any project mutation -- never a silently stolen or
     # "this looks stale" lock (see that module's "STALENESS").
-    run_id = new_run_id()
+    run_id = resolved_run_id
     try:
         acquire_execution_lock(loaded.orch_dir, run_id=run_id, plan_id=persisted.plan_id)
     except ExecutionLockHeldError as exc:

@@ -1243,4 +1243,95 @@ def test_run_record_persistence_failure_on_running_transition_also_releases_the_
     assert len(runs) == 1
     assert runs[0].status == RunStatus.READY  # the RUNNING transition never made it to disk
 
+
+# ---------------------------------------------------------------------------
+# Caller-supplied `run_id` -- see `orch.orchestrator`'s "DURABLY RESERVE RUN
+# ID BEFORE EXECUTION": `start_run` may be given a pre-reserved run ID
+# instead of generating its own, but must never overwrite/reinitialize an
+# existing RunRecord under that ID, and a plain `orch start` (no run_id
+# kwarg) must behave exactly as before.
+# ---------------------------------------------------------------------------
+
+
+def test_start_run_without_run_id_still_generates_its_own(project_root: Path, registry: ProjectRegistry):
+    """Plain `orch start` (no `run_id` kwarg) is unchanged: it still
+    generates its own fresh ID and runs to completion normally.
+    """
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    generator = _ScriptedChangeGenerator([_success(_edit_change_set_for_persisted())])
+
+    outcome = start_run(project_root, persisted.plan_id, change_generators=[generator])
+    assert outcome.started is True
+    assert outcome.run.status == RunStatus.SUCCEEDED
+    assert outcome.run.run_id  # a real, non-empty, auto-generated ID
+
+
+def test_start_run_honors_caller_supplied_run_id(project_root: Path, registry: ProjectRegistry):
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    generator = _ScriptedChangeGenerator([_success(_edit_change_set_for_persisted())])
+
+    outcome = start_run(project_root, persisted.plan_id, run_id="caller-reserved-run-id", change_generators=[generator])
+    assert outcome.started is True
+    assert outcome.run.run_id == "caller-reserved-run-id"
+    assert outcome.run.status == RunStatus.SUCCEEDED
+
+    from orch.project_loader import load_initialized_project
+
+    loaded = load_initialized_project(project_root)
+    assert load_run(loaded.orch_dir, "caller-reserved-run-id").status == RunStatus.SUCCEEDED
+
+
+def test_start_run_refuses_to_overwrite_an_existing_run_id(project_root: Path, registry: ProjectRegistry):
+    """A caller-supplied `run_id` is a RESERVATION, never permission to
+    replace whatever might already exist under that exact ID -- see
+    `StartRefusalCode.RUN_ID_ALREADY_EXISTS`.
+    """
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    generator = _ScriptedChangeGenerator([_success(_edit_change_set_for_persisted())])
+
+    first = start_run(project_root, persisted.plan_id, run_id="reused-run-id", change_generators=[generator])
+    assert first.started is True
+    assert first.run.status == RunStatus.SUCCEEDED
+
+    from orch.project_loader import load_initialized_project
+
+    loaded = load_initialized_project(project_root)
+    original = load_run(loaded.orch_dir, "reused-run-id")
+
+    # Plan a second time so there is something new to (refuse to) execute.
+    second_persisted = _persist_additional_plan(project_root, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    second_generator = _ScriptedChangeGenerator([])  # would raise if ever called -- refused before any generation
+
+    second = start_run(project_root, second_persisted.plan_id, run_id="reused-run-id", change_generators=[second_generator])
+    assert second.started is False
+    assert second.run is None
+    assert second.eligibility.refusals[0].code == StartRefusalCode.RUN_ID_ALREADY_EXISTS
+
+    # The ORIGINAL run was never touched.
+    reloaded = load_run(loaded.orch_dir, "reused-run-id")
+    assert reloaded == original
+
+
+def test_start_run_rejects_an_unsafe_caller_supplied_run_id(project_root: Path, registry: ProjectRegistry):
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    generator = _ScriptedChangeGenerator([])  # would raise if ever called -- refused before any generation
+
+    outcome = start_run(project_root, persisted.plan_id, run_id="../escape", change_generators=[generator])
+    assert outcome.started is False
+    assert outcome.run is None
+    assert outcome.eligibility.refusals[0].code == StartRefusalCode.RUN_ID_INVALID
+
+    from orch.project_loader import load_initialized_project
+    from orch.run_loader import list_runs
+
+    loaded = load_initialized_project(project_root)
+    assert list_runs(loaded.orch_dir) == ()
+
+
+def _edit_change_set_for_persisted() -> ChangeSet:
+    return ChangeSet(
+        step_id="s2",
+        changes=(FileChange(operation=FileChangeOperation.EDIT, relative_path="tests/test_converter.py", new_content=_real_test_content()),),
+    )
+
     assert read_execution_lock(loaded.orch_dir) is None

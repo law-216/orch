@@ -248,9 +248,14 @@ def test_invalid_manager_response_fails_safely(project_root: Path, registry: Pro
 
 
 def test_worker_provider_failure_is_recorded(project_root: Path, registry: ProjectRegistry):
+    """A genuine (non-resumable) worker failure -- `FAILED`, not one of the
+    `WAITING_FOR_PROVIDER` statuses -- still hard-stops the session, never
+    silently retried. See `test_worker_unavailable_pauses_for_provider_wait`
+    for the resumable-wait case this milestone adds.
+    """
     _initialize(project_root, registry)
     manager = _ScriptedManager([_success_response(_delegate())])
-    failing_analyzer = _ScriptedPlanAnalyzer([PlanResponse(status=ProviderStatus.UNAVAILABLE, provider_name="claude", message="claude not installed")])
+    failing_analyzer = _ScriptedPlanAnalyzer([PlanResponse(status=ProviderStatus.FAILED, provider_name="claude", message="claude crashed")])
 
     session = run_orchestration_cycle(project_root, "goal", manager=manager, worker_plan_analyzers=[failing_analyzer])
 
@@ -266,9 +271,12 @@ def test_worker_provider_failure_is_recorded(project_root: Path, registry: Proje
 
 
 def test_manager_evaluation_failure_preserves_worker_and_execution_evidence(project_root: Path, registry: ProjectRegistry):
+    """A genuine (non-resumable) evaluation failure -- see
+    `test_worker_provider_failure_is_recorded`'s identical note.
+    """
     _initialize(project_root, registry)
     manager = _ScriptedManager(
-        [_success_response(_delegate()), ManagerResponse(status=ProviderStatus.UNAVAILABLE, provider_name="openai", message="manager unavailable")]
+        [_success_response(_delegate()), ManagerResponse(status=ProviderStatus.FAILED, provider_name="openai", message="manager crashed")]
     )
 
     session = run_orchestration_cycle(
@@ -292,26 +300,37 @@ def test_manager_evaluation_failure_preserves_worker_and_execution_evidence(proj
 # ---------------------------------------------------------------------------
 
 
-def test_second_delegate_task_is_persisted_but_never_executed(project_root: Path, registry: ProjectRegistry):
+def test_second_delegate_task_at_iteration_limit_is_persisted_but_never_executed(project_root: Path, registry: ProjectRegistry):
+    """With `max_iterations=1`, a second `DELEGATE_TASK` from the FIRST
+    iteration's evaluation is still faithfully persisted (so a GUI/human
+    can see what the manager would have done next) but the worker is
+    NEVER invoked for it -- see module docstring "BOUNDED ITERATION". The
+    unbounded one-cycle behavior this replaces (a second `DELEGATE_TASK`
+    NEVER executed, regardless of budget) no longer exists: see
+    `test_full_cycle_delegate_execute_evaluate_stops_after_one_cycle`'s
+    two-iteration continuation for confirmation that a second delegation
+    DOES execute when budget remains.
+    """
     _initialize(project_root, registry)
     second_task = _delegate(task_id="t2", objective="Add invalid-token coverage")
     manager = _ScriptedManager([_success_response(_delegate()), _success_response(second_task)])
 
     session = run_orchestration_cycle(
-        project_root, "goal", manager=manager,
+        project_root, "goal", manager=manager, max_iterations=1,
         worker_plan_analyzers=[_EchoGoalPlanAnalyzer()],
         worker_change_generators=[_ScriptedChangeGenerator([_success(_edit_change_set())])],
     )
 
-    assert session.status == OrchestrationStatus.CYCLE_COMPLETE
+    assert session.status == OrchestrationStatus.ITERATION_LIMIT_REACHED
     assert len(session.manager_decisions) == 2
     assert session.manager_decisions[1].decision_type == ManagerDecisionType.DELEGATE_TASK
     assert session.manager_decisions[1].objective == "Add invalid-token coverage"
     # Only ONE worker task/plan/run exists -- the second delegation was
-    # never acted on.
+    # persisted but never acted on.
     assert len(session.worker_tasks) == 1
     assert len(session.plan_ids) == 1
     assert len(session.run_ids) == 1
+    assert session.current_iteration == 1
 
 
 # ---------------------------------------------------------------------------
@@ -345,11 +364,7 @@ def test_approval_required_step_pauses_orchestration(project_root: Path, registr
 # ---------------------------------------------------------------------------
 
 
-def test_execution_failure_is_reported_to_manager_and_persisted(project_root: Path, registry: ProjectRegistry):
-    _initialize(project_root, registry)
-    fix_it = _delegate(task_id="t2", objective="Fix the failing test", decision_type=ManagerDecisionType.DELEGATE_TASK)
-    manager = _ScriptedManager([_success_response(_delegate()), _success_response(fix_it)])
-
+def _failing_command_plan_analyzer() -> _ScriptedPlanAnalyzer:
     class _FailingCommandPlanAnalyzer(_ScriptedPlanAnalyzer):
         def __init__(self) -> None:
             super().__init__([])
@@ -361,26 +376,86 @@ def test_execution_failure_is_reported_to_manager_and_persisted(project_root: Pa
             plan = parse_project_plan(plan_dict, goal=request.goal)
             return PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")
 
+    return _FailingCommandPlanAnalyzer()
+
+
+def test_execution_failure_at_iteration_limit_is_reported_and_persisted(project_root: Path, registry: ProjectRegistry):
+    """With `max_iterations=1`, a failure's "fix it" follow-up decision is
+    still persisted and reported to the manager, but the budget prevents
+    it from ever being executed -- see `test_failed_iteration_then_successful_repair_consumes_two_iterations`
+    for the case where budget allows the repair to actually run.
+    """
+    _initialize(project_root, registry)
+    fix_it = _delegate(task_id="t2", objective="Fix the failing test", decision_type=ManagerDecisionType.DELEGATE_TASK)
+    manager = _ScriptedManager([_success_response(_delegate()), _success_response(fix_it)])
+
     session = run_orchestration_cycle(
-        project_root, "goal", manager=manager,
-        worker_plan_analyzers=[_FailingCommandPlanAnalyzer()],
+        project_root, "goal", manager=manager, max_iterations=1,
+        worker_plan_analyzers=[_failing_command_plan_analyzer()],
         worker_change_generators=[_ScriptedChangeGenerator([_success(_edit_change_set())])],
     )
 
-    assert session.status == OrchestrationStatus.EXECUTION_FAILED
+    assert session.status == OrchestrationStatus.ITERATION_LIMIT_REACHED
     assert len(manager.evaluation_requests) == 1
     eval_request = manager.evaluation_requests[0]
     assert eval_request.execution_summary.status == RunStatus.FAILED.value
     assert eval_request.execution_summary.unresolved_issues != ()
-    # The manager's "fix it" follow-up decision is persisted, but never
-    # automatically re-delegated (see module docstring "NO AUTOMATIC
-    # ITERATION #2").
     assert session.manager_decisions[1].objective == "Fix the failing test"
     assert len(session.run_ids) == 1
 
     # The file was rolled back -- the run's own failure handling, unchanged.
     test_file = project_root / "tests" / "test_converter.py"
     assert "test_placeholder" in test_file.read_text()
+
+
+# ---------------------------------------------------------------------------
+# 29. Failed attempt then repair (bounded autonomous repair).
+# ---------------------------------------------------------------------------
+
+
+def test_failed_iteration_then_successful_repair_consumes_two_iterations(project_root: Path, registry: ProjectRegistry):
+    """Iteration 1 fails (rollback completes); the manager sees the REAL
+    failure and delegates a repair; iteration 2 succeeds; the manager says
+    GOAL_COMPLETE. See module docstring "BOUNDED AUTONOMOUS REPAIR" --
+    this is the manager/worker loop itself, not a separate hidden engine.
+    """
+    _initialize(project_root, registry)
+    fix_it = _delegate(task_id="t2", objective="Fix the failing test")
+    complete = ManagerDecision(decision_type=ManagerDecisionType.GOAL_COMPLETE, summary="fixed now")
+    manager = _ScriptedManager([_success_response(_delegate()), _success_response(fix_it), _success_response(complete)])
+
+    class _SucceedOnSecondCallPlanAnalyzer(_ScriptedPlanAnalyzer):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.attempts = 0
+
+        def plan(self, request: PlanRequest) -> PlanResponse:
+            from orch.plan_model import parse_project_plan
+
+            self.attempts += 1
+            argv = (PYTHON, "-c", "import sys; sys.exit(1)") if self.attempts == 1 else (PYTHON, "-c", "import sys; sys.exit(0)")
+            plan_dict = _plan_dict(command_argv=argv)
+            plan = parse_project_plan(plan_dict, goal=request.goal)
+            return PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")
+
+    worker = _SucceedOnSecondCallPlanAnalyzer()
+    session = run_orchestration_cycle(
+        project_root, "goal", manager=manager,
+        worker_plan_analyzers=[worker],
+        worker_change_generators=[_ScriptedChangeGenerator([_success(_edit_change_set()), _success(_edit_change_set())])],
+    )
+
+    assert session.status == OrchestrationStatus.CYCLE_COMPLETE
+    assert session.current_iteration == 2
+    assert worker.attempts == 2
+    assert len(session.run_ids) == 2
+    # The failure remains fully visible in history -- no hidden retry.
+    loaded = load_initialized_project(project_root)
+    first_run = load_run(loaded.orch_dir, session.run_ids[0])
+    second_run = load_run(loaded.orch_dir, session.run_ids[1])
+    assert first_run.status == RunStatus.FAILED
+    assert second_run.status == RunStatus.SUCCEEDED
+    assert [i.stage.value for i in session.iterations] == ["evaluated", "evaluated"]
 
 
 def test_manager_saying_goal_complete_cannot_override_a_real_execution_failure(project_root: Path, registry: ProjectRegistry):
@@ -427,16 +502,17 @@ def test_manager_saying_goal_complete_cannot_override_a_real_execution_failure(p
 
 def test_manager_saying_goal_complete_cannot_override_incomplete_rollback(project_root: Path, registry: ProjectRegistry, monkeypatch):
     """Same authority principle, for the highest-priority failure mode: an
-    incomplete rollback. Even `GOAL_COMPLETE` must yield to
-    `ROLLBACK_INCOMPLETE`.
+    incomplete rollback. The manager is not even given the CHANCE to
+    claim `GOAL_COMPLETE` -- see module docstring "FAILURE / ROLLBACK":
+    `evaluate_result` is never called at all when rollback is incomplete,
+    an even stronger guarantee than merely overriding a false claim.
     """
     import dataclasses
 
     from orch.run_model import RollbackStatus
 
     _initialize(project_root, registry)
-    false_success_claim = ManagerDecision(decision_type=ManagerDecisionType.GOAL_COMPLETE, summary="all done")
-    manager = _ScriptedManager([_success_response(_delegate()), _success_response(false_success_claim)])
+    manager = _ScriptedManager([_success_response(_delegate())])
 
     def _rollback_always_fails(root, records):
         return tuple(dataclasses.replace(r, rollback_status=RollbackStatus.FAILED) for r in records)
@@ -463,7 +539,8 @@ def test_manager_saying_goal_complete_cannot_override_incomplete_rollback(projec
     )
 
     assert session.status == OrchestrationStatus.ROLLBACK_INCOMPLETE
-    assert session.manager_decisions[1].decision_type == ManagerDecisionType.GOAL_COMPLETE
+    assert len(session.manager_decisions) == 1  # evaluate_result was never called
+    assert manager.evaluation_requests == []
 
 
 # ---------------------------------------------------------------------------
@@ -471,14 +548,22 @@ def test_manager_saying_goal_complete_cannot_override_incomplete_rollback(projec
 # ---------------------------------------------------------------------------
 
 
-def test_billing_uncertain_manager_response_surfaces_as_manager_provider_failed(project_root: Path, registry: ProjectRegistry):
+def test_billing_uncertain_manager_response_pauses_for_provider_wait_never_paid_fallback(project_root: Path, registry: ProjectRegistry):
+    """`BILLING_UNCERTAIN` durably pauses at `WAITING_FOR_PROVIDER` -- see
+    module docstring "PROVIDER USAGE LIMIT / UNAVAILABILITY" -- never a
+    generic hard failure, and NEVER an automatic paid-usage fallback (no
+    such code path exists anywhere in this module).
+    """
     _initialize(project_root, registry)
     manager = _ScriptedManager([ManagerResponse(status=ProviderStatus.BILLING_UNCERTAIN, provider_name="openai", message="cannot verify included usage")])
 
     session = run_orchestration_cycle(project_root, "goal", manager=manager, worker_plan_analyzers=[])
 
-    assert session.status == OrchestrationStatus.MANAGER_PROVIDER_FAILED
-    assert "cannot verify included usage" in session.error_message
+    assert session.status == OrchestrationStatus.WAITING_FOR_PROVIDER
+    assert session.pending_provider_wait.status == "billing_uncertain"
+    assert session.pending_provider_wait.role == "manager"
+    assert session.pending_provider_wait.invocation_type == "analyze_goal"
+    assert "cannot verify included usage" in session.pending_provider_wait.reason
     assert session.worker_tasks == ()
 
 

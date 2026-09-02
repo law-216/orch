@@ -34,8 +34,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 
-from orch.errors import InvalidManagerDecisionError, OrchestrationStateCorruptionError
+from orch.errors import InvalidManagerDecisionError, OrchestrationStateCorruptionError, ProjectProfileCorruptionError
 from orch.manager_decision import ManagerDecision, parse_manager_decision
+from orch.project_profile import HumanAnswer
 from orch.worker_result import WorkerResult
 from orch.worker_task import WorkerTask
 
@@ -74,6 +75,36 @@ class OrchestrationStatus(str, Enum):
     EXECUTION_FAILED = "execution_failed"
     ROLLBACK_INCOMPLETE = "rollback_incomplete"
     CYCLE_COMPLETE = "cycle_complete"
+    # Bounded multi-iteration additions -- see `orch.orchestrator`'s "BOUNDED
+    # ITERATION"/"PROVIDER WAIT"/"DUPLICATE TASK PROTECTION".
+    WAITING_FOR_PROVIDER = "waiting_for_provider"
+    ITERATION_LIMIT_REACHED = "iteration_limit_reached"
+    DUPLICATE_TASK_DETECTED = "duplicate_task_detected"
+
+    @property
+    def is_resumable(self) -> bool:
+        """Whether `orch.orchestrator.resume_orchestration_cycle` may ever
+        act on a session in this status -- see that function's docstring.
+        Every other status is final for this session: a human must start a
+        NEW orchestration, not resume this one.
+
+        `RUNNING` is deliberately included: it is not just the initial
+        pre-first-decision state, it is ALSO exactly what an
+        orchestration-driver-process crash leaves on disk mid-iteration
+        (see `orch.orchestrator`'s "ITERATION STATE MODEL" -- only
+        `_finish`/`_enter_provider_wait` ever change `status` away from
+        `RUNNING`, so a crash between two durable stage saves leaves
+        `RUNNING` behind). Resuming a `RUNNING` session is exactly as safe
+        as resuming any other -- `_drive`'s dispatch depends only on
+        `IterationRecord.stage` (or its absence), never on `status`, for
+        every stage-advancing decision.
+        """
+        return self in (
+            OrchestrationStatus.RUNNING,
+            OrchestrationStatus.WAITING_FOR_PROVIDER,
+            OrchestrationStatus.WAITING_FOR_APPROVAL,
+            OrchestrationStatus.AWAITING_HUMAN_INPUT,
+        )
 
 
 class OrchestrationEventType(str, Enum):
@@ -97,6 +128,14 @@ class OrchestrationEventType(str, Enum):
     MANAGER_EVALUATION_REQUESTED = "manager_evaluation_requested"
     MANAGER_EVALUATION_RECEIVED = "manager_evaluation_received"
     ORCHESTRATION_STOPPED = "orchestration_stopped"
+    ITERATION_STARTED = "iteration_started"
+    ITERATION_COMPLETED = "iteration_completed"
+    ORCHESTRATION_RESUMED = "orchestration_resumed"
+    PROVIDER_WAIT_STARTED = "provider_wait_started"
+    PROVIDER_WAIT_RESOLVED = "provider_wait_resolved"
+    HUMAN_INPUT_RECEIVED = "human_input_received"
+    ITERATION_LIMIT_REACHED = "iteration_limit_reached"
+    DUPLICATE_TASK_STOPPED = "duplicate_task_stopped"
 
 
 _EVENT_ALLOWED_KEYS: frozenset[str] = frozenset({"event_type", "at", "summary", "detail"})
@@ -296,6 +335,201 @@ class ExecutionSummary:
         )
 
 
+class IterationStage(str, Enum):
+    """Exactly where one bounded orchestration iteration durably stands --
+    see `orch.orchestrator`'s "ITERATION STATE MODEL". A LATER resume must
+    be able to tell precisely which stages already completed (and must
+    therefore never repeat) from this alone, without inferring anything
+    from `current_iteration` or from `events` (audit/UI history only).
+
+    Stages are strictly ordered: `DELEGATED` -> `WORKER_TASK_CREATED` ->
+    `WORKER_COMPLETED` -> `RUN_STARTED` -> (`RUN_WAITING_FOR_APPROVAL` |
+    `RUN_TERMINAL`) -> `EVALUATED`. `RUN_WAITING_FOR_APPROVAL` is itself
+    resolved (by the EXISTING `orch approve`/`orch resume` commands,
+    unchanged) into `RUN_TERMINAL` before an iteration can ever reach
+    `EVALUATED` -- see `orch.orchestrator`'s "APPROVAL -> ORCHESTRATION
+    RESUME".
+    """
+
+    DELEGATED = "delegated"
+    WORKER_TASK_CREATED = "worker_task_created"
+    WORKER_COMPLETED = "worker_completed"
+    RUN_STARTED = "run_started"
+    RUN_WAITING_FOR_APPROVAL = "run_waiting_for_approval"
+    RUN_TERMINAL = "run_terminal"
+    EVALUATED = "evaluated"
+
+
+_ITERATION_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "iteration_number",
+        "stage",
+        "task_id",
+        "plan_id",
+        "run_id",
+        "started_at",
+        "updated_at",
+        "execution_refusal_reasons",
+    }
+)
+
+
+@dataclass(frozen=True)
+class IterationRecord:
+    """Durable, exactly-once progress marker for ONE bounded orchestration
+    iteration -- see `IterationStage`. `task_id`/`plan_id`/`run_id` are
+    references only (into `worker_tasks`/`plan_ids`/`run_ids` and, via
+    those, into `.orch/state/plans/`/`.orch/state/runs/`) -- never a copy
+    of the referenced data (see module docstring "REFERENCES, NOT
+    DUPLICATION").
+
+    `run_id`, once this iteration reaches `RUN_STARTED`, is a RESERVATION
+    generated by Orch itself (never by a provider) BEFORE `start_run` is
+    ever called with it -- see `orch.orchestrator`'s "DURABLY RESERVE RUN
+    ID BEFORE EXECUTION". It is cleared back to `None` only if `start_run`
+    refuses outright (no `RunRecord` was ever created for it); in every
+    other case it stays set for the rest of this iteration's life,
+    including after evaluation, so it always unambiguously identifies
+    which `RunRecord` (if any) this iteration's execution attempt used.
+
+    `execution_refusal_reasons` is the bounded (never raw-log), short list
+    of refusal messages `orch.executor.start_run` returned when it refused
+    OUTRIGHT for this iteration -- `None` when execution never refused
+    (either it has not been attempted yet, or it produced a real
+    `RunRecord`). Persisted at the SAME time `run_id` is cleared, BEFORE
+    manager evaluation is ever asked for this refusal, so a later resume
+    (e.g. after `orch orchestrate-answer`, see `orch.orchestrator`'s
+    "HUMAN INPUT AFTER EXECUTION REFUSAL") can re-derive the EXACT same
+    `ExecutionSummary` without a `run_id` to load and without ever
+    re-attempting `start_run`, worker planning, or a fabricated `RunRecord`.
+    """
+
+    iteration_number: int
+    stage: IterationStage
+    task_id: str = ""
+    plan_id: str | None = None
+    run_id: str | None = None
+    started_at: str = ""
+    updated_at: str = ""
+    execution_refusal_reasons: tuple[str, ...] | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "iteration_number": self.iteration_number,
+            "stage": self.stage.value,
+            "task_id": self.task_id,
+            "plan_id": self.plan_id,
+            "run_id": self.run_id,
+            "started_at": self.started_at,
+            "updated_at": self.updated_at,
+            "execution_refusal_reasons": (
+                list(self.execution_refusal_reasons) if self.execution_refusal_reasons is not None else None
+            ),
+        }
+
+    @staticmethod
+    def from_dict(data: object) -> "IterationRecord":
+        if not isinstance(data, dict):
+            raise OrchestrationStateCorruptionError(f"Malformed iteration record entry: {data!r}")
+        unexpected = sorted(set(data.keys()) - _ITERATION_ALLOWED_KEYS)
+        if unexpected:
+            raise OrchestrationStateCorruptionError(f"Unexpected field(s) in iteration record: {', '.join(unexpected)}.")
+
+        iteration_number = data.get("iteration_number")
+        if not isinstance(iteration_number, int) or isinstance(iteration_number, bool) or iteration_number < 1:
+            raise OrchestrationStateCorruptionError("Iteration record field 'iteration_number' must be a positive integer.")
+
+        raw_stage = data.get("stage")
+        if not isinstance(raw_stage, str) or raw_stage not in {s.value for s in IterationStage}:
+            raise OrchestrationStateCorruptionError(f"Iteration record has an unrecognized stage {raw_stage!r}.")
+
+        def _string(key: str, *, required: bool = True) -> str:
+            value = data.get(key, "")
+            if not isinstance(value, str) or (required and not value):
+                raise OrchestrationStateCorruptionError(f"Iteration record is missing a non-empty '{key}'.")
+            return value
+
+        def _optional_string(key: str) -> str | None:
+            value = data.get(key)
+            if value is not None and not isinstance(value, str):
+                raise OrchestrationStateCorruptionError(f"Iteration record field '{key}' must be a string or null.")
+            return value
+
+        raw_refusal_reasons = data.get("execution_refusal_reasons")
+        if raw_refusal_reasons is not None:
+            if not isinstance(raw_refusal_reasons, list) or not all(isinstance(item, str) for item in raw_refusal_reasons):
+                raise OrchestrationStateCorruptionError(
+                    "Iteration record field 'execution_refusal_reasons' must be a list of strings or null."
+                )
+            execution_refusal_reasons: tuple[str, ...] | None = tuple(raw_refusal_reasons)
+        else:
+            execution_refusal_reasons = None
+
+        return IterationRecord(
+            iteration_number=iteration_number,
+            stage=IterationStage(raw_stage),
+            task_id=_string("task_id", required=False),
+            plan_id=_optional_string("plan_id"),
+            run_id=_optional_string("run_id"),
+            started_at=_string("started_at", required=False),
+            updated_at=_string("updated_at", required=False),
+            execution_refusal_reasons=execution_refusal_reasons,
+        )
+
+
+_PROVIDER_WAIT_ALLOWED_KEYS: frozenset[str] = frozenset({"role", "provider", "invocation_type", "status", "reason"})
+
+
+@dataclass(frozen=True)
+class ProviderWaitInfo:
+    """Exactly which provider call is durably pending -- see
+    `orch.orchestrator`'s "PROVIDER USAGE LIMIT / UNAVAILABILITY". `role`
+    is `"manager"` or `"worker"`; `invocation_type` is `"analyze_goal"`,
+    `"plan"`, or `"evaluate_result"` -- together these tell
+    `resume_orchestration_cycle` EXACTLY which call to retry, without
+    guessing from `current_iteration` alone. `status` is the triggering
+    `orch.providers.base.ProviderStatus` value (e.g. `"usage_limited"`,
+    `"billing_uncertain"`, `"unavailable"`, `"auth_required"`).
+    """
+
+    role: str
+    provider: str
+    invocation_type: str
+    status: str
+    reason: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "role": self.role,
+            "provider": self.provider,
+            "invocation_type": self.invocation_type,
+            "status": self.status,
+            "reason": self.reason,
+        }
+
+    @staticmethod
+    def from_dict(data: object) -> "ProviderWaitInfo":
+        if not isinstance(data, dict):
+            raise OrchestrationStateCorruptionError(f"Malformed provider wait entry: {data!r}")
+        unexpected = sorted(set(data.keys()) - _PROVIDER_WAIT_ALLOWED_KEYS)
+        if unexpected:
+            raise OrchestrationStateCorruptionError(f"Unexpected field(s) in provider wait info: {', '.join(unexpected)}.")
+
+        def _string(key: str, *, required: bool = True) -> str:
+            value = data.get(key, "")
+            if not isinstance(value, str) or (required and not value):
+                raise OrchestrationStateCorruptionError(f"Provider wait info is missing a non-empty '{key}'.")
+            return value
+
+        return ProviderWaitInfo(
+            role=_string("role"),
+            provider=_string("provider", required=False),
+            invocation_type=_string("invocation_type"),
+            status=_string("status"),
+            reason=_string("reason", required=False),
+        )
+
+
 _SESSION_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "orchestration_id",
@@ -316,6 +550,9 @@ _SESSION_ALLOWED_KEYS: frozenset[str] = frozenset(
         "pending_run_id",
         "pending_approval_id",
         "human_questions",
+        "human_answers",
+        "iterations",
+        "pending_provider_wait",
         "events",
         "provider_usage",
         "error_message",
@@ -345,6 +582,18 @@ class OrchestrationSession:
     pending_run_id: str | None = None
     pending_approval_id: str | None = None
     human_questions: tuple[str, ...] = ()
+    # Cumulative, authoritative human answers for THIS session -- distinct
+    # from `original_goal` (the one true human goal) and from any
+    # manager-generated `ManagerDecision` (advisory only). See
+    # `orch.orchestrator`'s "HUMAN INPUT AUTHORITY": reused
+    # `orch.project_profile.HumanAnswer` deliberately -- the same
+    # question/answer/skipped shape `orch init`'s human-answer channel
+    # already uses, and the same non-authority-escalating framing
+    # `orch.providers.prompt.build_reconciliation_prompt` already applies
+    # to it.
+    human_answers: tuple[HumanAnswer, ...] = ()
+    iterations: tuple[IterationRecord, ...] = ()
+    pending_provider_wait: ProviderWaitInfo | None = None
     events: tuple[OrchestrationEvent, ...] = ()
     provider_usage: tuple[ProviderUsageRecord, ...] = ()
     error_message: str = ""
@@ -369,6 +618,9 @@ class OrchestrationSession:
             "pending_run_id": self.pending_run_id,
             "pending_approval_id": self.pending_approval_id,
             "human_questions": list(self.human_questions),
+            "human_answers": [a.to_dict() for a in self.human_answers],
+            "iterations": [i.to_dict() for i in self.iterations],
+            "pending_provider_wait": self.pending_provider_wait.to_dict() if self.pending_provider_wait is not None else None,
             "events": [e.to_dict() for e in self.events],
             "provider_usage": [u.to_dict() for u in self.provider_usage],
             "error_message": self.error_message,
@@ -445,6 +697,22 @@ class OrchestrationSession:
             raise OrchestrationStateCorruptionError("Orchestration session field 'provider_usage' must be a list.")
         provider_usage = tuple(ProviderUsageRecord.from_dict(u) for u in raw_usage)
 
+        raw_answers = data.get("human_answers", [])
+        if not isinstance(raw_answers, list):
+            raise OrchestrationStateCorruptionError("Orchestration session field 'human_answers' must be a list.")
+        try:
+            human_answers = tuple(HumanAnswer.from_dict(a) for a in raw_answers)
+        except ProjectProfileCorruptionError as exc:
+            raise OrchestrationStateCorruptionError(f"Orchestration session has a malformed human answer: {exc}") from exc
+
+        raw_iterations = data.get("iterations", [])
+        if not isinstance(raw_iterations, list):
+            raise OrchestrationStateCorruptionError("Orchestration session field 'iterations' must be a list.")
+        iterations = tuple(IterationRecord.from_dict(i) for i in raw_iterations)
+
+        raw_wait = data.get("pending_provider_wait")
+        pending_provider_wait = ProviderWaitInfo.from_dict(raw_wait) if raw_wait is not None else None
+
         return OrchestrationSession(
             orchestration_id=_string("orchestration_id"),
             schema_version=schema_version,
@@ -464,6 +732,9 @@ class OrchestrationSession:
             pending_run_id=_optional_string("pending_run_id"),
             pending_approval_id=_optional_string("pending_approval_id"),
             human_questions=_string_tuple("human_questions"),
+            human_answers=human_answers,
+            iterations=iterations,
+            pending_provider_wait=pending_provider_wait,
             events=events,
             provider_usage=provider_usage,
             error_message=_string("error_message", required=False),
@@ -471,11 +742,23 @@ class OrchestrationSession:
 
 
 def new_orchestration_session(
-    *, project_name: str, project_root: str, original_goal: str, max_iterations: int = DEFAULT_MAX_ITERATIONS
+    *,
+    orchestration_id: str | None = None,
+    project_name: str,
+    project_root: str,
+    original_goal: str,
+    max_iterations: int = DEFAULT_MAX_ITERATIONS,
 ) -> OrchestrationSession:
+    """`orchestration_id`, when given, is used VERBATIM instead of
+    generating a fresh one -- this is how `orch.orchestrator.run_orchestration_cycle`
+    can acquire the shared project-operation claim (identified by this
+    exact ID) BEFORE ever constructing/persisting the session itself, so a
+    claim failure never leaves a session behind at all (see that
+    function's docstring "ORCHESTRATION-SESSION CONCURRENCY CLAIM").
+    """
     now = _utc_now_iso()
     return OrchestrationSession(
-        orchestration_id=new_orchestration_id(),
+        orchestration_id=orchestration_id if orchestration_id is not None else new_orchestration_id(),
         schema_version=ORCHESTRATION_STATE_SCHEMA_VERSION,
         project_name=project_name,
         project_root=project_root,

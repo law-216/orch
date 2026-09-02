@@ -256,7 +256,10 @@ class OpenAIManagerProvider(ManagerProvider):
             return ManagerResponse(status=ProviderStatus.UNAVAILABLE, provider_name=self.name, message=f"OpenAI manager provider is unavailable: {availability.reason or 'not installed.'}")
 
         try:
-            prompt = build_manager_goal_prompt(request.goal, request.project, request.snapshot, max_snapshot_bytes=self.max_snapshot_bytes)
+            prompt = build_manager_goal_prompt(
+                request.goal, request.project, request.snapshot,
+                max_snapshot_bytes=self.max_snapshot_bytes, human_answers=request.human_answers,
+            )
         except SnapshotTooLargeForAnalysisError as exc:
             return ManagerResponse(status=ProviderStatus.FAILED, provider_name=self.name, message="Project snapshot is too large to send for a manager decision.", diagnostic=str(exc))
 
@@ -268,6 +271,7 @@ class OpenAIManagerProvider(ManagerProvider):
             return ManagerResponse(status=ProviderStatus.UNAVAILABLE, provider_name=self.name, message=f"OpenAI manager provider is unavailable: {availability.reason or 'not installed.'}")
 
         prompt = build_manager_evaluation_prompt(
-            request.original_goal, request.delegated_task, request.worker_result, request.execution_summary, request.project
+            request.original_goal, request.delegated_task, request.worker_result, request.execution_summary, request.project,
+            human_answers=request.human_answers,
         )
         return self._run_prompt(prompt, scratch_prefix="orch-openai-manager-eval-")
