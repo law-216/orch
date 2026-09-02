@@ -2,36 +2,40 @@
 
 Reuses the SAME Codex CLI transport and subscription/billing safety
 preflight `orch.providers.codex.CodexAnalyzer` already implements and this
-codebase already trusts (`_classify_subscription_safety`,
-`_classify_billing_source`, `build_child_environment`,
-`BLOCKED_ENV_VARS_SUBSCRIPTION_ONLY`, `_looks_like_usage_limit`,
-`_looks_like_auth_required`, `_strip_markdown_fence`,
-`_extract_session_id_from_jsonl`) -- imported directly rather than
-re-derived, so there is exactly ONE place that decides whether a Codex CLI
-invocation would stay within included ChatGPT subscription usage. See
-`orch.orchestrator`'s "DO NOT CONFUSE CODEX WITH MANAGER SEMANTICS": this
-module is architecturally the MANAGER role, never the worker -- it uses
-its OWN manager-specific prompts (`orch.providers.manager_prompt`) and its
-OWN strict `orch.manager_decision.ManagerDecision` output contract, never
-a `ChangeSet`/`ProjectPlan`. It is not a renamed `CodexAnalyzer`.
+codebase already trusts, via the shared `orch.providers.codex_account`
+module (`run_billing_preflight`, `build_child_environment`,
+`_looks_like_usage_limit`, `_looks_like_auth_required`,
+`_strip_markdown_fence`, `_extract_session_id_from_jsonl`) -- imported
+from that ONE shared place rather than re-derived or reached-into from a
+sibling adapter's internals, so there is exactly ONE place that decides
+whether a Codex CLI invocation would stay within included ChatGPT
+subscription usage (see `orch.providers.codex_account`'s module docstring
+for the full investigation). See `orch.orchestrator`'s "DO NOT CONFUSE
+CODEX WITH MANAGER SEMANTICS": this module is architecturally the MANAGER
+role, never the worker -- it uses its OWN manager-specific prompts
+(`orch.providers.manager_prompt`) and its OWN strict
+`orch.manager_decision.ManagerDecision` output contract, never a
+`ChangeSet`/`ProjectPlan`. It is not a renamed `CodexAnalyzer`.
 
 BILLING SAFETY (read before touching this file): exactly like
-`CodexAnalyzer`, `_classify_billing_source`'s verified-signal list is
+`CodexAnalyzer`, `orch.providers.codex_account`'s verified-signal list is
 EMPTY as of this writing (no released Codex CLI version exposes a
 verified, machine-readable signal that the next request would draw only
-on included ChatGPT subscription allowance -- see `orch.providers.codex`'s
-"BILLING-SOURCE SAFETY" for the full investigation). That means, in
+on included ChatGPT subscription allowance -- see that module's
+"BILLING-SOURCE SAFETY" for the full investigation, re-verified against a
+fresh `codex doctor --json`/`--help` inspection for the "Subscription-Safe
+Real OpenAI Manager Transport" milestone). That means, in
 `subscription_only=True, allow_paid_fallback=False` mode (Orch's
 documented default), a real manager call through this adapter ALWAYS
 currently returns `ProviderStatus.BILLING_UNCERTAIN` before ever invoking
-`codex exec` -- this is the intended, fail-closed behavior this
-milestone's billing rule requires, not a bug or an unfinished stub. The
-transport/prompt/parsing code below is fully implemented and exercised by
-this module's own tests (with an injected doctor-check response that
-DOES pass, to prove the rest of the pipeline is real) so that a future,
-version-verified billing signal (added to
-`orch.providers.codex._VERIFIED_INCLUDED_USAGE_SIGNALS`) makes a real
-manager call work immediately, with no further change needed here.
+`codex exec` -- this is the intended, fail-closed behavior Orch's billing
+policy requires, not a bug or an unfinished stub. The transport/prompt/
+parsing code below is fully implemented and exercised by this module's own
+tests (with an injected doctor-check response that DOES pass, to prove the
+rest of the pipeline is real) so that a future, version-verified billing
+signal (added to `orch.providers.codex_account._VERIFIED_INCLUDED_USAGE_SIGNALS`)
+makes a real manager call work immediately, with no further change needed
+here.
 """
 
 from __future__ import annotations
@@ -44,18 +48,16 @@ import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from orch.billing import BillingCategory
 from orch.errors import InvalidManagerDecisionError, SnapshotTooLargeForAnalysisError
 from orch.manager_decision import parse_manager_decision
 from orch.providers.base import ProviderAvailability, ProviderStatus
-from orch.providers.codex import (
-    _classify_billing_source,
-    _classify_subscription_safety,
+from orch.providers.codex_account import (
     _extract_session_id_from_jsonl,
     _looks_like_auth_required,
     _looks_like_usage_limit,
     _strip_markdown_fence,
     build_child_environment,
+    run_billing_preflight,
 )
 from orch.providers.manager_base import ManagerEvaluationRequest, ManagerGoalRequest, ManagerProvider, ManagerResponse
 from orch.providers.manager_prompt import build_manager_evaluation_prompt, build_manager_goal_prompt
@@ -82,6 +84,7 @@ class OpenAIManagerProvider(ManagerProvider):
         executable: str | None = None,
         which: Callable[[str], str | None] = shutil.which,
         runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+        popen_factory: Callable[..., object] = subprocess.Popen,
         env_provider: Callable[[], Mapping[str, str]] | None = None,
         subscription_only: bool = True,
         allow_paid_fallback: bool = False,
@@ -91,6 +94,10 @@ class OpenAIManagerProvider(ManagerProvider):
         self._executable_name = executable or DEFAULT_EXECUTABLE_NAME
         self._which = which
         self._runner = runner
+        # Injectable ONLY for the app-server account/rate-limit preflight
+        # (see `orch.providers.codex.CodexAnalyzer`'s identical parameter
+        # for why this is separate from `runner`).
+        self._popen_factory = popen_factory
         self._env_provider = env_provider or (lambda: os.environ)
         self.subscription_only = subscription_only
         self.allow_paid_fallback = allow_paid_fallback
@@ -105,9 +112,6 @@ class OpenAIManagerProvider(ManagerProvider):
         if not resolved:
             return ProviderAvailability(False, f"Codex CLI ('{self._executable_name}') was not found on PATH.")
         return ProviderAvailability(True)
-
-    def _build_doctor_command(self, executable: str) -> list[str]:
-        return [executable, "doctor", "--json"]
 
     def _build_exec_command(self, executable: str, output_last_message_path: str) -> list[str]:
         return [
@@ -128,53 +132,26 @@ class OpenAIManagerProvider(ManagerProvider):
         ]
 
     def _run_doctor_check(self, executable: str, cwd: str, env: dict[str, str]) -> ManagerResponse | None:
-        """Subscription/billing safety preflight -- mirrors
-        `CodexAnalyzer._run_doctor_check` exactly, reusing the SAME
-        classification helpers (see module docstring). Returns `None` when
-        safe to proceed, otherwise a controlled `ManagerResponse` to return
+        """Subscription/billing safety preflight. Returns `None` when safe
+        to proceed, otherwise a controlled `ManagerResponse` to return
         immediately without ever invoking `codex exec`.
+
+        Delegates entirely to `orch.providers.codex_account.run_billing_preflight`
+        -- the ONE shared classification `orch.providers.codex.CodexAnalyzer`
+        also uses (see module docstring "avoid duplicate billing logic");
+        this method only converts a non-proceeding result into this
+        adapter's own `ManagerResponse` type.
         """
-        command = self._build_doctor_command(executable)
-        try:
-            result = self._runner(
-                command, cwd=cwd, env=env, capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=self.timeout_seconds,
-            )
-        except FileNotFoundError:
-            return ManagerResponse(
-                status=ProviderStatus.UNAVAILABLE, provider_name=self.name,
-                message="Codex executable could not be launched for the subscription-safety check.",
-            )
-        except subprocess.TimeoutExpired:
-            return ManagerResponse(
-                status=ProviderStatus.AUTH_REQUIRED, provider_name=self.name,
-                message="Could not verify Codex's authentication/provider configuration in time; refusing to risk unintended billing.",
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            return ManagerResponse(
-                status=ProviderStatus.AUTH_REQUIRED, provider_name=self.name,
-                message="Could not verify Codex's authentication/provider configuration; refusing to risk unintended billing.",
-                diagnostic=str(exc),
-            )
-
-        try:
-            report = json.loads(result.stdout)
-        except json.JSONDecodeError:
-            return ManagerResponse(
-                status=ProviderStatus.AUTH_REQUIRED, provider_name=self.name,
-                message="Codex's diagnostic report could not be parsed; refusing to risk unintended billing.",
-                diagnostic=result.stdout[:2000],
-            )
-
-        is_safe, reason = _classify_subscription_safety(report)
-        if not is_safe:
-            return ManagerResponse(status=ProviderStatus.AUTH_REQUIRED, provider_name=self.name, message=reason)
-
-        if not self.allow_paid_fallback:
-            category, billing_reason = _classify_billing_source(report)
-            if category != BillingCategory.INCLUDED_SUBSCRIPTION_USAGE:
-                return ManagerResponse(status=ProviderStatus.BILLING_UNCERTAIN, provider_name=self.name, message=billing_reason)
-        return None
+        result = run_billing_preflight(
+            executable=executable, cwd=cwd, env=env, runner=self._runner,
+            timeout_seconds=self.timeout_seconds, subscription_only=True,
+            allow_paid_fallback=self.allow_paid_fallback, popen_factory=self._popen_factory,
+        )
+        if result.proceed:
+            return None
+        return ManagerResponse(
+            status=result.status, provider_name=self.name, message=result.message, diagnostic=result.diagnostic
+        )
 
     def _run_exec_subprocess(
         self, command: list[str], cwd: str, env: dict[str, str], prompt: str

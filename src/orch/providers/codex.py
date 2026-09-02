@@ -189,6 +189,18 @@ from orch.providers.base import (
     ReconciliationRequest,
 )
 from orch.providers.change_generation import ChangeGenerationRequest, ChangeGenerationResponse
+from orch.providers.codex_account import (
+    BLOCKED_ENV_VARS_SUBSCRIPTION_ONLY,
+    _VERIFIED_INCLUDED_USAGE_SIGNALS,
+    _classify_billing_source,
+    _classify_subscription_safety,
+    _extract_session_id_from_jsonl,
+    _looks_like_auth_required,
+    _looks_like_usage_limit,
+    _strip_markdown_fence,
+    build_child_environment,
+    run_billing_preflight,
+)
 from orch.providers.prompt import (
     build_analysis_prompt,
     build_change_generation_prompt,
@@ -199,223 +211,6 @@ from orch.providers.prompt import (
 DEFAULT_EXECUTABLE_NAME = "codex"
 DEFAULT_TIMEOUT_SECONDS = 120.0
 DEFAULT_MAX_SNAPSHOT_BYTES = 1_500_000
-
-# Variables that could redirect Codex to separately billed API-key usage or
-# an alternate cloud provider (e.g. Amazon Bedrock) instead of the user's
-# ChatGPT subscription session. Kept as an explicit, documented
-# allowlist-of-blocklist (see the Claude adapter's identical pattern)
-# rather than a heuristic prefix match, so additions are a deliberate,
-# reviewed decision.
-BLOCKED_ENV_VARS_SUBSCRIPTION_ONLY = frozenset(
-    {
-        "OPENAI_API_KEY",
-        "OPENAI_BASE_URL",
-        "AWS_BEARER_TOKEN_BEDROCK",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-    }
-)
-
-_USAGE_LIMIT_MARKERS = (
-    "usage limit",
-    "usage_limit",
-    "rate limit exceeded",
-    "quota exceeded",
-    "limit reached",
-    "plan usage limit",
-    "resets at",
-)
-
-_AUTH_REQUIRED_MARKERS = (
-    "not logged in",
-    "not signed in",
-    "please log in",
-    "please sign in",
-    "codex login",
-    "authentication required",
-    "please authenticate",
-    "log in to continue",
-    "no credentials found",
-)
-
-_SESSION_ID_KEYS = ("thread_id", "session_id", "conversation_id")
-
-
-def _looks_like_usage_limit(text: str) -> bool:
-    lowered = text.lower()
-    return any(marker in lowered for marker in _USAGE_LIMIT_MARKERS)
-
-
-def _looks_like_auth_required(text: str) -> bool:
-    lowered = text.lower()
-    return any(marker in lowered for marker in _AUTH_REQUIRED_MARKERS)
-
-
-def _strip_markdown_fence(text: str) -> str:
-    """Strip a single leading/trailing ``` fence, if present.
-
-    Codex is explicitly instructed not to use fences; this is a small,
-    defensive allowance for that instruction being followed imperfectly.
-    It never substitutes for strict JSON parsing and schema validation --
-    those still run on whatever this returns. (Mirrors the Claude
-    adapter's identical helper; kept local per-adapter rather than shared,
-    since transport/output parsing is meant to stay inside each adapter.)
-    """
-    stripped = text.strip()
-    if stripped.startswith("```"):
-        first_newline = stripped.find("\n")
-        if first_newline != -1:
-            stripped = stripped[first_newline + 1 :]
-        if stripped.endswith("```"):
-            stripped = stripped[:-3]
-    return stripped.strip()
-
-
-def _looks_true(value: object) -> bool:
-    if isinstance(value, bool):
-        return value
-    return str(value).strip().lower() == "true"
-
-
-def _classify_subscription_safety(report: object) -> tuple[bool, str]:
-    """Decide whether `codex doctor --json`'s report confirms a safe, ChatGPT-
-    subscription-backed Codex configuration.
-
-    Returns `(True, "")` only when the report confidently shows ChatGPT-mode
-    stored credentials with no stored API key, and (if present) a default
-    model provider of `"openai"`. Any missing/unexpected structure is
-    treated as "cannot confirm" -- returns `(False, reason)` -- per this
-    module's documented safety guarantee: refuse rather than guess.
-    """
-    if not isinstance(report, dict):
-        return False, "Codex's diagnostic report was not a JSON object."
-
-    checks = report.get("checks")
-    if not isinstance(checks, dict):
-        return False, "Codex's diagnostic report did not include health checks."
-
-    auth = checks.get("auth.credentials")
-    if not isinstance(auth, dict) or not isinstance(auth.get("details"), dict):
-        return False, "Codex's authentication status could not be confidently determined."
-
-    auth_details = auth["details"]
-    auth_mode = str(auth_details.get("stored auth mode", "")).strip().lower()
-    stored_api_key = _looks_true(auth_details.get("stored API key"))
-
-    if auth_mode != "chatgpt":
-        return False, (
-            "Codex is not signed in with a ChatGPT subscription session "
-            f"(stored auth mode: '{auth_mode or 'unknown'}'). Run `codex login` to sign in with "
-            "ChatGPT; Orch will not invoke Codex in subscription-only mode otherwise."
-        )
-    if stored_api_key:
-        return False, (
-            "Codex has a stored API key alongside ChatGPT credentials, so Orch cannot confidently "
-            "guarantee this analysis would stay on subscription-only billing. Orch will not invoke "
-            "Codex in this configuration."
-        )
-
-    config_check = checks.get("config.load")
-    if isinstance(config_check, dict) and isinstance(config_check.get("details"), dict):
-        provider = str(config_check["details"].get("model provider", "")).strip().lower()
-        if provider and provider != "openai":
-            return False, (
-                f"Codex is configured to use model provider '{provider}' instead of the default "
-                "ChatGPT-backed 'openai' provider. Orch will not risk invoking a non-subscription "
-                "provider (e.g. Amazon Bedrock or a direct API key)."
-            )
-
-    return True, ""
-
-
-# Explicitly supported, version-verified (field_path, expected_value)
-# signals that `codex doctor --json` may use to confirm the next request
-# would draw on included ChatGPT subscription allowance. EMPTY BY DESIGN:
-# no such signal has been verified to exist in any released Codex CLI
-# version, including the currently installed codex-cli 0.151.0 (checked
-# against `codex doctor --json`, `codex features list`, and
-# `codex debug models` -- no real model call was made). Do NOT add an
-# entry here based on a field name that merely looks plausible (e.g.
-# something called "usage_source" or a value like "included" appearing
-# somewhere) -- only add one after confirming it against a real, released
-# Codex CLI's actual documented/observed schema, alongside a regression
-# test pinned to that version (see module docstring "BILLING-SOURCE
-# SAFETY" for the exact steps). Each entry is `(check_name, detail_key,
-# expected_value)`, matched against `report["checks"][check_name]["details"][detail_key]`.
-_VERIFIED_INCLUDED_USAGE_SIGNALS: tuple[tuple[str, str, str], ...] = ()
-
-
-def _classify_billing_source(report: object) -> tuple[BillingCategory | None, str]:
-    """Classify what `orch.billing.BillingCategory` the NEXT Codex request
-    would draw from, using ONLY explicitly supported, version-verified
-    signals from `codex doctor --json` (`_VERIFIED_INCLUDED_USAGE_SIGNALS`).
-
-    Returns `(BillingCategory.INCLUDED_SUBSCRIPTION_USAGE, "")` only when a
-    signal in that tuple is present and matches. The tuple is empty as of
-    this writing, so this function currently ALWAYS returns
-    `(None, reason)` -- callers MUST treat that as "cannot confirm," never
-    as "safe to proceed." This deliberately does NOT probe unknown,
-    renamed, or merely plausible-looking field names: an unverified guess
-    is not a safety guarantee. `None` here is also deliberately not
-    `OTHER_PAID_PROVIDER_USAGE` or similar -- this is a "we don't know"
-    state, not a claim that paid usage IS happening.
-    """
-    if isinstance(report, dict) and _VERIFIED_INCLUDED_USAGE_SIGNALS:
-        checks = report.get("checks")
-        if isinstance(checks, dict):
-            for check_name, detail_key, expected_value in _VERIFIED_INCLUDED_USAGE_SIGNALS:
-                check = checks.get(check_name)
-                if not isinstance(check, dict):
-                    continue
-                details = check.get("details")
-                if not isinstance(details, dict) or detail_key not in details:
-                    continue
-                if str(details[detail_key]).strip().lower() == expected_value:
-                    return BillingCategory.INCLUDED_SUBSCRIPTION_USAGE, ""
-
-    return None, (
-        "The installed Codex CLI does not expose a verified, explicitly supported signal "
-        "confirming the next request would use only included ChatGPT subscription allowance, "
-        "rather than purchased/flexible credits or an automatic credit top-up. Orch cannot "
-        "verify this would stay within subscription-only usage."
-    )
-
-
-def _find_id_in_mapping(obj: object) -> str | None:
-    if not isinstance(obj, dict):
-        return None
-    for key in _SESSION_ID_KEYS:
-        value = obj.get(key)
-        if isinstance(value, str) and value:
-            return value
-    for value in obj.values():
-        if isinstance(value, dict):
-            for key in _SESSION_ID_KEYS:
-                nested = value.get(key)
-                if isinstance(nested, str) and nested:
-                    return nested
-    return None
-
-
-def _extract_session_id_from_jsonl(text: str) -> str | None:
-    """Best-effort, generic extraction of a session/thread id from Codex's
-    ``--json`` JSONL event stream. See the module docstring's "NOT USED /
-    explicitly avoided" section for why this is intentionally generic
-    rather than schema-exact.
-    """
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        found = _find_id_in_mapping(event)
-        if found:
-            return found
-    return None
 
 
 def _as_plan_response(response: AnalysisResponse) -> PlanResponse:
@@ -474,6 +269,7 @@ class CodexAnalyzer(ProjectAnalyzer):
         executable: str | None = None,
         which: Callable[[str], str | None] = shutil.which,
         runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+        popen_factory: Callable[..., object] = subprocess.Popen,
         env_provider: Callable[[], Mapping[str, str]] | None = None,
         subscription_only: bool = True,
         allow_paid_fallback: bool = False,
@@ -483,14 +279,21 @@ class CodexAnalyzer(ProjectAnalyzer):
         self._executable_name = executable or DEFAULT_EXECUTABLE_NAME
         self._which = which
         self._runner = runner
+        # Injectable ONLY for the app-server account/rate-limit preflight
+        # (`orch.providers.codex_account.query_account_rate_limits`) -- a
+        # SEPARATE, long-lived, bidirectional JSON-RPC subprocess, distinct
+        # from `runner`'s one-shot `subprocess.run`-shaped calls. Tests
+        # inject a fake here exactly like they already do for `runner`.
+        self._popen_factory = popen_factory
         self._env_provider = env_provider or (lambda: os.environ)
         self.subscription_only = subscription_only
         # Mirrors `config/global.yaml`'s `billing.allow_paid_fallback`
         # (default False, matching Orch's documented strictest-by-default
         # policy). Only meaningful while `subscription_only` is True: it is
-        # the explicit, user-controlled opt-in to proceed even when
-        # `_classify_billing_source` cannot confirm included-only usage --
-        # see module docstring "BILLING-SOURCE SAFETY".
+        # the explicit, user-controlled opt-in to proceed even when the
+        # app-server account/rate-limit preflight cannot confirm
+        # included-only usage -- see `orch.providers.codex_account`'s
+        # module docstring "BILLING-SOURCE SAFETY".
         self.allow_paid_fallback = allow_paid_fallback
         self.timeout_seconds = timeout_seconds
         self.max_snapshot_bytes = max_snapshot_bytes
@@ -506,9 +309,6 @@ class CodexAnalyzer(ProjectAnalyzer):
                 f"Codex CLI ('{self._executable_name}') was not found on PATH.",
             )
         return ProviderAvailability(True)
-
-    def _build_doctor_command(self, executable: str) -> list[str]:
-        return [executable, "doctor", "--json"]
 
     def _build_exec_command(self, executable: str, output_last_message_path: str) -> list[str]:
         return [
@@ -816,80 +616,23 @@ class CodexAnalyzer(ProjectAnalyzer):
         """Subscription-safety preflight. Returns None when safe to proceed,
         otherwise a controlled `AnalysisResponse` to return immediately
         without ever invoking `codex exec`.
+
+        Delegates entirely to `orch.providers.codex_account.run_billing_preflight`
+        -- the ONE shared classification `orch.providers.openai_manager.OpenAIManagerProvider`
+        also uses (see that module's "avoid duplicate billing logic"); this
+        method only converts a non-proceeding result into this adapter's
+        own `AnalysisResponse` type.
         """
-        command = self._build_doctor_command(executable)
-        try:
-            result = self._runner(
-                command,
-                cwd=cwd,
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=self.timeout_seconds,
-            )
-        except FileNotFoundError:
-            return AnalysisResponse(
-                status=ProviderStatus.UNAVAILABLE,
-                provider_name=self.name,
-                message="Codex executable could not be launched for the subscription-safety check.",
-            )
-        except subprocess.TimeoutExpired:
-            return AnalysisResponse(
-                status=ProviderStatus.AUTH_REQUIRED,
-                provider_name=self.name,
-                message=(
-                    "Could not verify Codex's authentication/provider configuration in time; "
-                    "refusing to risk unintended billing."
-                ),
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            return AnalysisResponse(
-                status=ProviderStatus.AUTH_REQUIRED,
-                provider_name=self.name,
-                message=(
-                    "Could not verify Codex's authentication/provider configuration; refusing to "
-                    "risk unintended billing."
-                ),
-                diagnostic=str(exc),
-            )
-
-        try:
-            report = json.loads(result.stdout)
-        except json.JSONDecodeError:
-            return AnalysisResponse(
-                status=ProviderStatus.AUTH_REQUIRED,
-                provider_name=self.name,
-                message=(
-                    "Codex's diagnostic report could not be parsed; refusing to risk unintended "
-                    "billing."
-                ),
-                diagnostic=result.stdout[:2000],
-            )
-
-        is_safe, reason = _classify_subscription_safety(report)
-        if not is_safe:
-            return AnalysisResponse(
-                status=ProviderStatus.AUTH_REQUIRED,
-                provider_name=self.name,
-                message=reason,
-            )
-
-        # ChatGPT auth alone is NOT proof the next request stays within
-        # included subscription usage (see module docstring "BILLING-SOURCE
-        # SAFETY") -- purchased credits and auto-top-up can both be active
-        # on an otherwise normal ChatGPT-authenticated session. Skipped
-        # entirely when the user has explicitly set allow_paid_fallback.
-        if not self.allow_paid_fallback:
-            category, billing_reason = _classify_billing_source(report)
-            if category != BillingCategory.INCLUDED_SUBSCRIPTION_USAGE:
-                return AnalysisResponse(
-                    status=ProviderStatus.BILLING_UNCERTAIN,
-                    provider_name=self.name,
-                    message=billing_reason,
-                )
-        return None
+        result = run_billing_preflight(
+            executable=executable, cwd=cwd, env=env, runner=self._runner,
+            timeout_seconds=self.timeout_seconds, subscription_only=True,
+            allow_paid_fallback=self.allow_paid_fallback, popen_factory=self._popen_factory,
+        )
+        if result.proceed:
+            return None
+        return AnalysisResponse(
+            status=result.status, provider_name=self.name, message=result.message, diagnostic=result.diagnostic
+        )
 
     def _run_exec_subprocess(
         self, command: list[str], cwd: str, env: dict[str, str], prompt: str

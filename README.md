@@ -170,14 +170,44 @@ billing-uncertain, failed). Two providers implement it today:
   enabled, with no API key involved at all. `orch.billing.BillingCategory`
   makes this distinction explicit (`INCLUDED_SUBSCRIPTION_USAGE` vs.
   `PAID_API_USAGE` / `PAID_CREDIT_USAGE` / `AUTOMATIC_CREDIT_PURCHASE` /
-  `OTHER_PAID_PROVIDER_USAGE`). As of the installed codex-cli (0.151.0),
-  there is no machine-readable signal that confirms which category the
-  next request would fall into, so in Orch's default strict mode
-  (`subscription_only: true`, `allow_paid_fallback: false`) Codex refuses
-  to run at all in that case — returning `BILLING_UNCERTAIN` — rather than
-  risk an unverified charge. `billing.allow_paid_fallback` (default
-  `false`) is the explicit, user-controlled opt-in to proceed anyway; Orch
-  never flips it automatically.
+  `OTHER_PAID_PROVIDER_USAGE`). `orch.providers.codex_account` implements a
+  supported, read-only preflight for this: it launches `codex app-server
+  --stdio` (a real, documented JSON-RPC interface — confirmed against the
+  schema the installed binary itself generates, not documentation) and
+  issues exactly `initialize` → `account/read` → `account/rateLimits/read`
+  — never `thread/start`/`turn/start`/`codex exec`/any model-invoking
+  call. This lets Orch positively identify ChatGPT auth vs. an API key,
+  the account's plan type, and every reported rate-limit bucket's
+  `usedPercent`/`rateLimitReachedType`/`spendControlReached` state.
+  Purchased/flexible credits (and earned `rateLimitResetCredits`, which
+  Orch never confuses with them) are never themselves treated as a green
+  or red light — OpenAI's documented order is included usage first,
+  credits only after — so Orch decides purely from whether every reported
+  included-usage bucket looks healthy.
+
+  Orch still fails closed whenever bucket applicability or state is
+  ambiguous: if Codex exposes more than one rate-limit bucket (it does,
+  as of codex-cli 0.151.0 — a real ChatGPT-authenticated install can
+  report both a `codex` bucket and an additional `base_model_inference`
+  bucket) with no supported way to know which one a given call would
+  actually draw from, Orch requires **every** reported bucket to be
+  unambiguously healthy before proceeding, rather than guess. On the
+  machine this was verified against, the `codex` bucket itself is fully
+  healthy, but the additional bucket reports `spendControlReached: null`
+  (the schema's own documented meaning: "unavailable", not "not
+  reached") — so Orch still returns `BILLING_UNCERTAIN` there today. This
+  is an **upstream observability gap in the currently installed Codex
+  CLI**, not a limitation of Orch's orchestration logic: the preflight,
+  transport, and conservative decision rule are fully implemented and
+  tested (`tests/test_codex_account.py`); the day a released Codex CLI
+  reports that field unambiguously for every bucket Orch checks, the exact
+  same code proceeds automatically, no further change required. In Orch's
+  default strict mode (`subscription_only: true`, `allow_paid_fallback:
+  false`) any remaining ambiguity means Codex refuses to run at all —
+  returning `BILLING_UNCERTAIN` — rather than risk an unverified charge.
+  `billing.allow_paid_fallback` (default `false`) is the explicit,
+  user-controlled opt-in to proceed anyway; Orch never flips it
+  automatically.
 
 Neither is a permanent hard dependency of Orch's architecture --
 `orch.providers.PROVIDERS` is the one place mapping a provider name to an
@@ -806,14 +836,19 @@ design.**
   Plans/runs remain referenced by ID (`.orch/state/plans/`,
   `.orch/state/runs/`), never duplicated inline.
 - **The OpenAI/ChatGPT manager adapter still fails closed on billing.**
-  `orch.providers.openai_manager.OpenAIManagerProvider` is unchanged by
-  this milestone: in Orch's default `subscription_only=True,
+  `orch.providers.openai_manager.OpenAIManagerProvider` shares the exact
+  same `orch.providers.codex_account.run_billing_preflight` (and its
+  app-server account/rate-limit check -- see "AI providers" above) that
+  `CodexAnalyzer` uses, so there is exactly one place that decides this
+  for both roles. In Orch's default `subscription_only=True,
   allow_paid_fallback=False` mode, a real manager call still returns
-  `BILLING_UNCERTAIN` before ever invoking the CLI, because no released
-  Codex CLI version yet exposes a verified included-usage signal (see
-  `orch.providers.codex`'s "BILLING-SOURCE SAFETY"). This is a real,
-  current limitation, not a demonstration artifact -- automated tests
-  exercise the bounded loop entirely with fake/scripted providers.
+  `BILLING_UNCERTAIN` on this machine, because the installed Codex CLI
+  reports an ambiguous (`spendControlReached: null`) state on one of two
+  reported rate-limit buckets, and Orch's conservative multi-bucket rule
+  requires every bucket to be unambiguous before proceeding. This is a
+  real, current, upstream observability limitation -- not a demonstration
+  artifact and not an orchestration-logic gap -- automated tests exercise
+  the bounded loop entirely with fake/scripted providers.
 - **Unsupported executor actions remain unsupported.** Approval, resume,
   and now bounded iteration never make `run_command`/`install_dependency`
   or any other executor-unsupported action type executable -- the
@@ -846,8 +881,10 @@ Claude/Codex coding sessions carried across iterations (each iteration's
 worker call is independent), semantic/embedding-based duplicate-task or
 goal-alignment detection (only exact structural duplicate detection
 exists), a real OpenAI/ChatGPT manager call succeeding under strict
-default billing policy (still `BILLING_UNCERTAIN` -- a real limitation,
-not a demonstration gap), Git commit/push automation, `orch reinit`, a
+default billing policy (still `BILLING_UNCERTAIN` on the currently
+installed Codex CLI -- an upstream observability limitation, not an
+orchestration-logic gap; see "AI providers" above), Git commit/push
+automation, `orch reinit`, a
 background provider scheduler, a web dashboard, VM/container sandboxing
 for command execution, deployment, or any financial or trading actions.
 `orch recover` is a command a human (or a future GUI) runs explicitly

@@ -139,6 +139,103 @@ class _CodexRunner:
         return next(c for c in self.calls if c["command"][1] == "exec")
 
 
+def _no_app_server_popen(*args, **kwargs):
+    """Default `popen_factory` for tests that were never written to mock the
+    app-server account/rate-limit preflight (`orch.providers.codex_account.query_account_rate_limits`)
+    -- deterministically simulates "app-server unavailable/not mocked",
+    which `classify_account_rate_limits` always turns into
+    `BILLING_UNCERTAIN` (see that module's "FALLBACK BEHAVIOR"). Tests that
+    DO want to exercise the app-server path pass their own `popen_factory`
+    explicitly (see the "App-server account/rate-limit preflight" section).
+    """
+    raise FileNotFoundError("app-server not mocked in this test")
+
+
+class _FakeWritable:
+    def write(self, data: str) -> int:
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+class _FakeAppServerProcess:
+    """Test double for `subprocess.Popen`'s interface, used as a fake
+    `popen_factory` for the app-server account/rate-limit preflight
+    (`orch.providers.codex_account.query_account_rate_limits`).
+    `response_lines` is the exact sequence of JSON-RPC response/
+    notification lines the fake server "sends" back, in order -- never a
+    real subprocess.
+    """
+
+    def __init__(self, response_lines: list[str]) -> None:
+        self._lines = iter(response_lines)
+        self.stdin = _FakeWritable()
+        self.stderr: object = iter(())
+
+    @property
+    def stdout(self) -> "_FakeAppServerProcess":
+        return self
+
+    def __iter__(self) -> "_FakeAppServerProcess":
+        return self
+
+    def __next__(self) -> str:
+        return next(self._lines)
+
+    def terminate(self) -> None:
+        pass
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+    def kill(self) -> None:
+        pass
+
+
+def _app_server_popen(response_lines: list[str]):
+    """Returns a `popen_factory`-shaped callable that always returns a
+    `_FakeAppServerProcess` scripted with `response_lines`, ignoring the
+    real launch arguments entirely.
+    """
+
+    def factory(*args, **kwargs):
+        return _FakeAppServerProcess(list(response_lines))
+
+    return factory
+
+
+def _app_server_lines(*, account: dict, rate_limits_result: dict) -> list[str]:
+    return [
+        json.dumps({"id": 1, "result": {"userAgent": "orch-test/0.0.0", "codexHome": "/fake", "platformFamily": "windows", "platformOs": "windows"}}),
+        json.dumps({"id": 2, "result": {"account": account, "requiresOpenaiAuth": True}}),
+        json.dumps({"id": 3, "result": rate_limits_result}),
+    ]
+
+
+def _healthy_rate_limit_bucket(**overrides: object) -> dict:
+    bucket = {
+        "limitId": "codex", "limitName": None,
+        "primary": {"usedPercent": 0, "resetsAt": 4000000000, "windowDurationMins": 10080},
+        "secondary": None, "rateLimitReachedType": None, "spendControlReached": False,
+        "credits": {"hasCredits": False, "unlimited": False, "balance": "0"}, "individualLimit": None,
+        "planType": "plus",
+    }
+    bucket.update(overrides)
+    return bucket
+
+
+def _healthy_app_server_lines(*, plan_type: str = "plus") -> list[str]:
+    bucket = _healthy_rate_limit_bucket(planType=plan_type)
+    return _app_server_lines(
+        account={"type": "chatgpt", "planType": plan_type, "email": None},
+        rate_limits_result={"rateLimits": bucket, "rateLimitsByLimitId": {"codex": bucket}, "rateLimitResetCredits": None},
+    )
+
+
 def _make_analyzer(
     *,
     runner: _CodexRunner | None = None,
@@ -150,12 +247,14 @@ def _make_analyzer(
     # "Billing-source safety" section below explicitly passes False (the
     # real, strict `CodexAnalyzer` default) to exercise the gate itself.
     allow_paid_fallback: bool = True,
+    popen_factory=None,
     env_provider=None,
 ) -> tuple[CodexAnalyzer, _CodexRunner]:
     recorder = runner if runner is not None else _CodexRunner(exec_result=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""))
     analyzer = CodexAnalyzer(
         which=lambda name: which_result,
         runner=recorder,
+        popen_factory=popen_factory or _no_app_server_popen,
         subscription_only=subscription_only,
         allow_paid_fallback=allow_paid_fallback,
         env_provider=env_provider,
@@ -510,7 +609,7 @@ def test_chatgpt_auth_alone_is_not_proof_of_included_usage(basic_project: Path):
     response = analyzer.analyze(AnalysisRequest(snapshot=snapshot))
 
     assert response.status == ProviderStatus.BILLING_UNCERTAIN
-    assert "included" in response.message.lower()
+    assert "app-server" in response.message.lower()
 
 
 def test_strict_mode_never_calls_exec_when_billing_uncertain(basic_project: Path):
@@ -619,37 +718,31 @@ def test_unverified_plausible_fields_never_permit_execution(
     assert len(recorder.calls) == 1  # exec never invoked
 
 
-def test_verified_signal_mechanism_works_when_deliberately_configured(
-    basic_project: Path, monkeypatch
+def test_app_server_positively_confirms_included_usage_permits_call_without_paid_fallback(
+    basic_project: Path,
 ):
-    """Item 2: proves `_classify_billing_source` is genuinely isolated/
-    extensible -- IF a signal were deliberately added to
-    `_VERIFIED_INCLUDED_USAGE_SIGNALS` (only ever done after real-CLI
-    verification, per the module docstring), Orch would honor it with no
-    router/CLI changes required. Uses `monkeypatch` to inject the entry
-    for this test only -- production `_VERIFIED_INCLUDED_USAGE_SIGNALS`
-    stays empty (see the two tests above); this does not claim codex-cli
-    0.151.0 currently exposes any such field.
+    """Supersedes the old doctor-report-based "verified signal" mechanism:
+    the REAL, WORKING authoritative signal is the app-server account/
+    rate-limit preflight (`orch.providers.codex_account.query_account_rate_limits`
+    / `classify_account_rate_limits`) -- see that module's "APP-SERVER
+    ACCOUNT/RATE-LIMIT PREFLIGHT". Proves a call proceeds WITHOUT
+    `allow_paid_fallback` when the app-server positively confirms a
+    healthy ChatGPT plan with no exhausted rate-limit bucket.
     """
-    import orch.providers.codex as codex_module
-
-    monkeypatch.setattr(
-        codex_module,
-        "_VERIFIED_INCLUDED_USAGE_SIGNALS",
-        (("config.load", "usage_source", "included"),),
-    )
-    report = json.loads(_doctor_json())
-    report["checks"]["config.load"]["details"]["usage_source"] = "included"
     recorder = _CodexRunner(
-        doctor_result=subprocess.CompletedProcess(args=[], returncode=0, stdout=json.dumps(report), stderr=""),
+        doctor_result=_doctor_completed(),
         exec_result=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
         final_message=json.dumps(_valid_inner_analysis()),
     )
-    analyzer, recorder = _make_analyzer(runner=recorder, allow_paid_fallback=False)
+    popen_factory = _app_server_popen(_healthy_app_server_lines())
+    analyzer, recorder = _make_analyzer(runner=recorder, allow_paid_fallback=False, popen_factory=popen_factory)
     snapshot = build_project_snapshot(basic_project)
     response = analyzer.analyze(AnalysisRequest(snapshot=snapshot))
 
     assert response.status == ProviderStatus.SUCCESS
+    # The doctor + exec calls went through `runner`; the app-server
+    # account/rate-limit check went through the SEPARATE `popen_factory`
+    # -- never counted in `recorder.calls`.
     assert len(recorder.calls) == 2
 
 
@@ -963,7 +1056,7 @@ def test_reconcile_chatgpt_auth_alone_is_not_proof_of_included_usage(basic_proje
     response = analyzer.reconcile(_reconciliation_request(snapshot))
 
     assert response.status == ProviderStatus.BILLING_UNCERTAIN
-    assert "included" in response.message.lower()
+    assert "app-server" in response.message.lower()
 
 
 def test_reconcile_strict_mode_never_calls_exec_when_billing_uncertain(basic_project: Path):
@@ -1146,7 +1239,7 @@ def test_plan_billing_uncertain_when_chatgpt_auth_alone(basic_project: Path):
 
     assert response.status == ProviderStatus.BILLING_UNCERTAIN
     assert response.plan is None
-    assert "included" in response.message.lower()
+    assert "app-server" in response.message.lower()
 
 
 def test_plan_strict_mode_never_calls_exec_when_billing_uncertain(basic_project: Path):
