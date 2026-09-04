@@ -29,6 +29,7 @@ class ActionType(str, Enum):
     CREATE_FILE = "create_file"
     EDIT_FILE = "edit_file"
     DELETE_FILE = "delete_file"
+    CREATE_DIRECTORY = "create_directory"
     BULK_DELETE_FILES = "bulk_delete_files"
     BULK_DELETE_DIRECTORIES = "bulk_delete_directories"
 
@@ -75,6 +76,7 @@ _PATH_SENSITIVE_ACTIONS = frozenset(
         ActionType.CREATE_FILE,
         ActionType.EDIT_FILE,
         ActionType.DELETE_FILE,
+        ActionType.CREATE_DIRECTORY,
     }
 )
 
@@ -88,6 +90,7 @@ DEFAULT_ACTION_POLICY: dict[ActionType, PermissionOutcome] = {
     ActionType.CREATE_FILE: PermissionOutcome.AUTOMATIC,
     ActionType.EDIT_FILE: PermissionOutcome.AUTOMATIC,
     ActionType.DELETE_FILE: PermissionOutcome.AUTOMATIC,
+    ActionType.CREATE_DIRECTORY: PermissionOutcome.AUTOMATIC,
     ActionType.BULK_DELETE_FILES: PermissionOutcome.HUMAN_APPROVAL_REQUIRED,
     ActionType.BULK_DELETE_DIRECTORIES: PermissionOutcome.HUMAN_APPROVAL_REQUIRED,
     ActionType.RUN_COMMAND: PermissionOutcome.AUTOMATIC,

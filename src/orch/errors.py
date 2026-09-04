@@ -205,6 +205,78 @@ class OrchestrationClaimHeldError(OrchError):
     """
 
 
+class InvalidStageManagerDecisionError(ProviderError):
+    """A manager provider's structured `StageManagerDecision` response was
+    missing or malformed fields, or used an unrecognized `decision_type`.
+
+    Mirrors `InvalidManagerDecisionError` exactly, for the stage-scoped
+    decision schema -- see `orch.stage_decision`. Critically, this is also
+    what is raised if a provider tries to respond with `"goal_complete"`
+    or `"project_complete"`: neither is a recognized `decision_type` in
+    this schema.
+    """
+
+
+class RoadmapNotFoundError(OrchError):
+    """The target project has no `.orch/roadmap.yaml` to load.
+
+    Raised by `orch.roadmap_loader.load_roadmap_definition`. Orch never
+    generates this file itself -- a human must author/commit it before any
+    `orch roadmap *` command can run.
+    """
+
+
+class InvalidRoadmapDefinitionError(OrchError):
+    """`.orch/roadmap.yaml` exists but is not valid, strictly-schemed roadmap data.
+
+    Covers unreadable files, invalid YAML, a non-mapping document, a
+    missing/mistyped required field, an out-of-bounds text/list field, a
+    duplicate or malformed `stage_id`, an empty stage list, or any field
+    outside the closed schema. See `orch.roadmap_model`.
+    """
+
+
+class RoadmapStateCorruptionError(OrchError):
+    """A saved `.orch/state/roadmaps/<roadmap_run_id>.json` is not valid,
+    loadable Orch data.
+
+    Mirrors `OrchestrationStateCorruptionError` for roadmap run state; see
+    `orch.roadmap_state`.
+    """
+
+
+class RoadmapStateWriteError(OrchError):
+    """Saving a roadmap run's local state file failed."""
+
+
+class RoadmapRunNotFoundError(OrchError):
+    """No saved roadmap run with the requested ID exists under
+    `.orch/state/roadmaps/`."""
+
+
+class RoadmapFingerprintMismatchError(OrchError):
+    """`.orch/roadmap.yaml` has changed since this roadmap run started.
+
+    Raised by `orch.roadmap_orchestrator.resume_roadmap_run` -- see
+    `orch.roadmap_model.roadmap_fingerprint`. A roadmap run's stage
+    indices/ids are only ever meaningful relative to the EXACT roadmap
+    definition it started with; Orch never silently reinterprets them
+    against an edited roadmap. A human must either revert the edit or
+    start a new roadmap run.
+    """
+
+
+class RoadmapClaimHeldError(OrchError):
+    """A brand-new `orch roadmap start`/`resume` could not acquire the
+    project-wide operation claim (some other `orch recover`/`approve`/
+    `reject`/`resume`/`orchestrate*`/`roadmap start`/`roadmap resume`
+    already holds it).
+
+    Mirrors `OrchestrationClaimHeldError` exactly, at roadmap granularity
+    -- see `orch.roadmap_orchestrator`'s claim-ownership design.
+    """
+
+
 class InvalidChangeSetError(OrchError):
     """A `ChangeSet`/`FileChange` (or its raw JSON) is malformed.
 

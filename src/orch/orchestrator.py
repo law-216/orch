@@ -379,6 +379,7 @@ from pathlib import Path
 
 from orch.command_execution import DEFAULT_COMMAND_TIMEOUT_SECONDS
 from orch.config import OrchConfig, load_config
+from orch.decision_kind import DecisionKind, ManagerDecisionLike
 from orch.diagnostic_text import bounded_diagnostic
 from orch.errors import (
     OrchestrationClaimHeldError,
@@ -394,8 +395,11 @@ from orch.executor import (
     _claim_project_operation_or_refuse,
     start_run,
 )
+from orch.executor_capabilities import EXECUTOR_SUPPORTED_ACTION_TYPES
 from orch.manager_decision import ManagerDecision, ManagerDecisionType
 from orch.orchestration_session import (
+    DECISION_SCHEMA_FREEFORM,
+    DECISION_SCHEMA_STAGE,
     DEFAULT_MAX_ITERATIONS,
     ExecutionSummary,
     IterationRecord,
@@ -405,6 +409,7 @@ from orch.orchestration_session import (
     OrchestrationStatus,
     ProviderUsageRecord,
     ProviderWaitInfo,
+    RoadmapStageRef,
     new_event,
     new_orchestration_id,
     new_orchestration_session,
@@ -418,13 +423,23 @@ from orch.project_planning import PlanningSession, finalize_plan, prepare_planni
 from orch.project_profile import HumanAnswer
 from orch.project_snapshot import build_project_snapshot
 from orch.providers.base import ProjectAnalyzer, ProviderStatus
-from orch.providers.manager_base import ManagerEvaluationRequest, ManagerGoalRequest, ManagerProvider, ManagerResponse
-from orch.recovery_claim import RecoveryClaimOwnershipError, release_recovery_claim
+from orch.providers.manager_base import (
+    ManagerEvaluationRequest,
+    ManagerGoalRequest,
+    ManagerProvider,
+    ManagerResponse,
+    StageManagerEvaluationRequest,
+    StageManagerGoalRequest,
+    StageManagerResponse,
+)
+from orch.recovery_claim import RecoveryClaim, RecoveryClaimOwnershipError, release_recovery_claim
+from orch.roadmap_model import RoadmapDefinition
 from orch.run_creation import new_run_id
 from orch.run_loader import load_run
 from orch.run_model import RunStatus
 from orch.run_summary import FileChangeOutcome, summarize_file_changes
 from orch.self_repository import is_orch_source_repository
+from orch.stage_decision import StageManagerDecision
 from orch.state import PlanStateWriteError, save_plan
 from orch.worker_result import WorkerResult, worker_result_from_plan_response
 from orch.worker_task import WorkerTask, build_worker_task_from_decision, compose_advisory_decomposition_text
@@ -538,6 +553,10 @@ def _update_iteration(session: OrchestrationSession, iteration_number: int, **ch
     return dataclasses.replace(session, iterations=updated)
 
 
+def _find_iteration(session: OrchestrationSession, iteration_number: int) -> IterationRecord | None:
+    return next((rec for rec in session.iterations if rec.iteration_number == iteration_number), None)
+
+
 def _finish(ctx: _Ctx, *, status: OrchestrationStatus, error_message: str = "", **changes: object) -> None:
     _touch(ctx, status=status, error_message=error_message, pending_provider_wait=None, **changes)
     ctx.add_event(OrchestrationEventType.ORCHESTRATION_STOPPED, f"Orchestration stopped: {status.value}.")
@@ -592,12 +611,13 @@ def _find_worker_result(session: OrchestrationSession, task_id: str) -> WorkerRe
     raise OrchestrationStateCorruptionError(f"No WorkerResult found for task_id '{task_id}'.")
 
 
-def _is_duplicate_delegate(previous_task: WorkerTask, decision: ManagerDecision) -> bool:
+def _is_duplicate_delegate(previous_task: WorkerTask, decision: ManagerDecisionLike) -> bool:
     """Exact structural duplicate detection ONLY -- see module docstring
     "REPEATED IDENTICAL TASK PROTECTION". Deliberately never attempts
-    semantic/embedding similarity.
+    semantic/embedding similarity. Shared by both decision schemas via
+    `.kind` (see `orch.decision_kind` module docstring).
     """
-    if decision.decision_type != ManagerDecisionType.DELEGATE_TASK:
+    if decision.kind != DecisionKind.DELEGATE:
         return False
     return (
         previous_task.objective == decision.objective
@@ -676,6 +696,26 @@ def _project_identity_matches(session: OrchestrationSession, project_root: Path)
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class StageDriveContext:
+    """Fixed, session-lifetime context needed to drive a STAGE-MODE session
+    -- see module docstring "SHARED DRIVE, DISTINCT DECISION SCHEMAS".
+    Built once by `orch.roadmap_orchestrator` and threaded through
+    `_DriveEnv.stage_context` for the lifetime of one stage attempt's
+    `run_orchestration_cycle`/`resume_orchestration_cycle` call. Never
+    consulted for FREEFORM sessions (`_DriveEnv.decision_schema ==
+    DECISION_SCHEMA_FREEFORM`, `stage_context is None`).
+    """
+
+    roadmap: RoadmapDefinition
+    current_stage_id: str
+    stage_index: int
+    roadmap_run_id: str
+    capability_manifest: tuple[str, ...] = ()
+    prior_stage_summaries: tuple[str, ...] = ()
+    prior_attempt_notes: tuple[str, ...] = ()
+
+
 @dataclass
 class _DriveEnv:
     loaded: LoadedProject
@@ -693,6 +733,14 @@ class _DriveEnv:
     # `worker_plan_analyzers` was not caller-supplied -- never persisted,
     # never inferred, defaults to False (unchanged strict behavior).
     human_auto_reload_confirmed_off: bool = False
+    # See `orch.orchestration_session.DECISION_SCHEMA_FREEFORM`/`_STAGE` and
+    # `StageDriveContext` above -- picks which manager methods/request
+    # types `_drive_initial_decision`/`_do_evaluate` use. `stage_context`
+    # is non-`None` if and only if `decision_schema == DECISION_SCHEMA_STAGE`
+    # (enforced by construction in `run_orchestration_cycle`/
+    # `resume_orchestration_cycle`, never re-derived elsewhere).
+    decision_schema: str = DECISION_SCHEMA_FREEFORM
+    stage_context: StageDriveContext | None = None
 
 
 def _drive(ctx: _Ctx, env: _DriveEnv) -> OrchestrationSession:
@@ -750,17 +798,30 @@ def _drive(ctx: _Ctx, env: _DriveEnv) -> OrchestrationSession:
 def _drive_initial_decision(ctx: _Ctx, env: _DriveEnv) -> str:
     session = ctx.session
     human_answers = _current_human_answers(session)
+    is_stage = env.decision_schema == DECISION_SCHEMA_STAGE
 
     ctx.add_event(OrchestrationEventType.MANAGER_REQUESTED, "Asking the manager to interpret the goal.")
     ctx.save()
 
     snapshot = build_project_snapshot(env.loaded.root)
-    goal_response = env.manager.analyze_goal(
-        ManagerGoalRequest(
-            goal=session.original_goal, project=env.loaded.profile, snapshot=snapshot,
-            timeout_seconds=env.manager_timeout_seconds, human_answers=human_answers,
+    if is_stage:
+        assert env.stage_context is not None
+        sc = env.stage_context
+        goal_response: ManagerResponse | StageManagerResponse = env.manager.analyze_stage_goal(
+            StageManagerGoalRequest(
+                roadmap=sc.roadmap, current_stage_id=sc.current_stage_id, stage_index=sc.stage_index,
+                project=env.loaded.profile, snapshot=snapshot, capability_manifest=sc.capability_manifest,
+                prior_stage_summaries=sc.prior_stage_summaries, prior_attempt_notes=sc.prior_attempt_notes,
+                timeout_seconds=env.manager_timeout_seconds, human_answers=human_answers,
+            )
         )
-    )
+    else:
+        goal_response = env.manager.analyze_goal(
+            ManagerGoalRequest(
+                goal=session.original_goal, project=env.loaded.profile, snapshot=snapshot,
+                timeout_seconds=env.manager_timeout_seconds, human_answers=human_answers,
+            )
+        )
     _record_usage(ctx, provider=goal_response.provider_name or env.manager.name, role="manager", invocation_type="analyze_goal", outcome=goal_response.status)
 
     if _is_provider_wait_status(goal_response.status):
@@ -771,7 +832,7 @@ def _drive_initial_decision(ctx: _Ctx, env: _DriveEnv) -> str:
         _fail_on_manager_response(ctx, goal_response, stage="interpret the goal")
         return "STOP"
 
-    decision = goal_response.decision
+    decision: ManagerDecisionLike = goal_response.decision
     ctx.session = _replace(ctx.session, manager_decisions=ctx.session.manager_decisions + (decision,), pending_provider_wait=None)
     ctx.add_event(
         OrchestrationEventType.MANAGER_DECISION_RECEIVED, f"Manager decided: {decision.decision_type.value}.",
@@ -779,24 +840,25 @@ def _drive_initial_decision(ctx: _Ctx, env: _DriveEnv) -> str:
     )
     ctx.save()
 
-    if decision.decision_type == ManagerDecisionType.GOAL_COMPLETE:
-        _finish(ctx, status=OrchestrationStatus.GOAL_ALREADY_COMPLETE)
+    if decision.kind == DecisionKind.COMPLETE:
+        complete_status = OrchestrationStatus.STAGE_ALREADY_COMPLETE if is_stage else OrchestrationStatus.GOAL_ALREADY_COMPLETE
+        _finish(ctx, status=complete_status)
         return "STOP"
-    if decision.decision_type == ManagerDecisionType.NEEDS_HUMAN_INPUT:
+    if decision.kind == DecisionKind.NEEDS_HUMAN_INPUT:
         _finish(ctx, status=OrchestrationStatus.AWAITING_HUMAN_INPUT, human_questions=decision.questions)
         return "STOP"
-    if decision.decision_type == ManagerDecisionType.CANNOT_PROCEED:
+    if decision.kind == DecisionKind.CANNOT_PROCEED:
         _finish(ctx, status=OrchestrationStatus.CANNOT_PROCEED, error_message=decision.reason)
         return "STOP"
 
-    # DELEGATE_TASK -- this is iteration 1; no prior task to duplicate-check
+    # DELEGATE -- this is iteration 1; no prior task to duplicate-check
     # against, and `max_iterations` is clamped to at least 1 at session
     # creation, so this can never itself immediately exceed budget.
     _allocate_iteration(ctx, decision)
     return "CONTINUE"
 
 
-def _allocate_iteration(ctx: _Ctx, decision: ManagerDecision) -> None:
+def _allocate_iteration(ctx: _Ctx, decision: ManagerDecisionLike) -> None:
     next_number = ctx.session.current_iteration + 1
     now = _utc_now_iso()
     record = IterationRecord(iteration_number=next_number, stage=IterationStage.DELEGATED, task_id=decision.task_id, started_at=now, updated_at=now)
@@ -807,9 +869,9 @@ def _allocate_iteration(ctx: _Ctx, decision: ManagerDecision) -> None:
 
 def _advance_worker_task_created(ctx: _Ctx, env: _DriveEnv, last: IterationRecord) -> str:
     decision = ctx.session.manager_decisions[-1]
-    if decision.decision_type != ManagerDecisionType.DELEGATE_TASK or decision.task_id != last.task_id:
+    if decision.kind != DecisionKind.DELEGATE or decision.task_id != last.task_id:
         raise OrchestrationStateCorruptionError(
-            f"Iteration {last.iteration_number} expected a DELEGATE_TASK decision for task_id '{last.task_id}'."
+            f"Iteration {last.iteration_number} expected a delegating decision for task_id '{last.task_id}'."
         )
     task = build_worker_task_from_decision(
         decision, orchestration_id=ctx.session.orchestration_id, project_name=env.loaded.profile.project_name, project_root=str(env.loaded.root)
@@ -824,7 +886,16 @@ def _advance_worker_task_created(ctx: _Ctx, env: _DriveEnv, last: IterationRecor
 def _advance_worker_completed(ctx: _Ctx, env: _DriveEnv, last: IterationRecord) -> str:
     task = _find_worker_task(ctx.session, last.task_id)
     advisory_text = compose_advisory_decomposition_text(task)
-    planning_session: PlanningSession = prepare_planning_session(env.loaded.root, ctx.session.original_goal, advisory_decomposition=advisory_text)
+    # `supported_action_types` is always supplied here (both freeform and
+    # roadmap modes) -- orchestration always intends to EXECUTE what it
+    # delegates, so the worker's planning prompt advertises only what
+    # `orch.executor` can actually run (see
+    # `orch.executor_capabilities`'s module docstring for the TaskFlow
+    # root-cause this directly fixes).
+    planning_session: PlanningSession = prepare_planning_session(
+        env.loaded.root, ctx.session.original_goal, advisory_decomposition=advisory_text,
+        supported_action_types=EXECUTOR_SUPPORTED_ACTION_TYPES,
+    )
 
     ctx.add_event(OrchestrationEventType.WORKER_REQUESTED, "Asking the worker to propose an implementation.", task_id=task.task_id)
     ctx.save()
@@ -969,13 +1040,21 @@ def _advance_run_started(ctx: _Ctx, env: _DriveEnv, last: IterationRecord) -> st
         # clear it back to `None` and persist the bounded refusal evidence
         # instead (see `IterationRecord.execution_refusal_reasons`), then
         # evaluate immediately, in this same call.
-        refusal_reasons = tuple(r.message for r in start_outcome.eligibility.refusals)
+        refusals = start_outcome.eligibility.refusals
+        refusal_reasons = tuple(r.message for r in refusals)
+        refusal_codes = tuple(r.code.value for r in refusals)
+        unsupported_action_types = tuple(
+            sorted({a.value for r in refusals for a in r.unsupported_action_types})
+        )
         ctx.session = _update_iteration(
-            ctx.session, last.iteration_number, run_id=None, execution_refusal_reasons=refusal_reasons
+            ctx.session, last.iteration_number, run_id=None, execution_refusal_reasons=refusal_reasons,
+            execution_refusal_codes=refusal_codes, unsupported_action_types=unsupported_action_types or None,
         )
         ctx.add_event(OrchestrationEventType.RUN_REFUSED, "Orch refused to start the worker's plan.", reasons="; ".join(refusal_reasons))
         ctx.save()
-        summary = ExecutionSummary(run_id=None, status="refused", refusal_reasons=refusal_reasons)
+        summary = ExecutionSummary(
+            run_id=None, status="refused", refusal_reasons=refusal_reasons, unsupported_action_types=unsupported_action_types
+        )
         return _do_evaluate(ctx, env, last, summary)
 
     run = start_outcome.run
@@ -1069,7 +1148,10 @@ def _resolve_execution_summary(env: _DriveEnv, last: IterationRecord) -> Executi
     a state-machine bug, not a valid input here.
     """
     if last.execution_refusal_reasons is not None:
-        return ExecutionSummary(run_id=None, status="refused", refusal_reasons=last.execution_refusal_reasons)
+        return ExecutionSummary(
+            run_id=None, status="refused", refusal_reasons=last.execution_refusal_reasons,
+            unsupported_action_types=last.unsupported_action_types or (),
+        )
     if last.run_id is not None:
         run = load_run(env.loaded.orch_dir, last.run_id)
         return _build_execution_summary(run)
@@ -1083,6 +1165,16 @@ def _advance_evaluate(ctx: _Ctx, env: _DriveEnv, last: IterationRecord) -> str:
     return _do_evaluate(ctx, env, last, summary)
 
 
+def _capability_blocked_message(unsupported_action_types: tuple[str, ...]) -> str:
+    supported = ", ".join(sorted(a.value for a in EXECUTOR_SUPPORTED_ACTION_TYPES))
+    unsupported = ", ".join(unsupported_action_types)
+    return (
+        f"Orch needs a capability it does not currently support: {unsupported}. This was required on two "
+        f"consecutive iterations, so Orch is stopping rather than retrying further. Supported action types: "
+        f"{supported}."
+    )
+
+
 def _do_evaluate(ctx: _Ctx, env: _DriveEnv, last: IterationRecord, summary: ExecutionSummary) -> str:
     """Manager post-result evaluation, then decide whether the bounded
     loop continues -- see module docstring "ORCH'S OBSERVED STATE IS
@@ -1092,21 +1184,59 @@ def _do_evaluate(ctx: _Ctx, env: _DriveEnv, last: IterationRecord, summary: Exec
         _finish(ctx, status=OrchestrationStatus.ROLLBACK_INCOMPLETE, error_message="File rollback did not fully complete.")
         return "STOP"
 
+    # BOUNDED CAPABILITY BLOCKING: if THIS iteration's refusal needed a
+    # capability the executor does not support, AND the immediately
+    # PREVIOUS iteration's refusal needed the SAME capability (a
+    # non-empty intersection, not merely "both were unsupported"), stop
+    # here -- WITHOUT ever asking the manager a third time about it. A
+    # single occurrence (or a DIFFERENT missing capability than last
+    # time) still flows to the manager below as one ordinary evaluation
+    # (one capability-aware replan per distinct missing capability) --
+    # see this milestone's "UNSUPPORTED CAPABILITY HANDLING". Shared by
+    # both decision schemas: this is purely about executor-observed
+    # refusal data, unrelated to which manager decision type produced
+    # the delegation.
+    if summary.unsupported_action_types:
+        previous = _find_iteration(ctx.session, last.iteration_number - 1)
+        if previous is not None and previous.unsupported_action_types and (
+            set(previous.unsupported_action_types) & set(summary.unsupported_action_types)
+        ):
+            ctx.add_event(
+                OrchestrationEventType.CAPABILITY_BLOCKED,
+                f"Unsupported capability required on two consecutive iterations: {', '.join(summary.unsupported_action_types)}.",
+                unsupported_action_types=", ".join(summary.unsupported_action_types),
+            )
+            _finish(ctx, status=OrchestrationStatus.BLOCKED_CAPABILITY, error_message=_capability_blocked_message(summary.unsupported_action_types))
+            return "STOP"
+
     task = _find_worker_task(ctx.session, last.task_id)
     worker_result = _find_worker_result(ctx.session, last.task_id)
     execution_ok = summary.status == RunStatus.SUCCEEDED.value
 
     human_answers = _current_human_answers(ctx.session)
+    is_stage = env.decision_schema == DECISION_SCHEMA_STAGE
 
     ctx.add_event(OrchestrationEventType.MANAGER_EVALUATION_REQUESTED, "Asking the manager to evaluate the result.")
     ctx.save()
 
-    eval_response = env.manager.evaluate_result(
-        ManagerEvaluationRequest(
-            original_goal=ctx.session.original_goal, delegated_task=task, worker_result=worker_result, execution_summary=summary,
-            project=env.loaded.profile, timeout_seconds=env.manager_timeout_seconds, human_answers=human_answers,
+    if is_stage:
+        assert env.stage_context is not None
+        sc = env.stage_context
+        eval_response: ManagerResponse | StageManagerResponse = env.manager.evaluate_stage_result(
+            StageManagerEvaluationRequest(
+                roadmap=sc.roadmap, current_stage_id=sc.current_stage_id, stage_index=sc.stage_index,
+                original_goal=ctx.session.original_goal, delegated_task=task, worker_result=worker_result,
+                execution_summary=summary, project=env.loaded.profile, capability_manifest=sc.capability_manifest,
+                timeout_seconds=env.manager_timeout_seconds, human_answers=human_answers,
+            )
         )
-    )
+    else:
+        eval_response = env.manager.evaluate_result(
+            ManagerEvaluationRequest(
+                original_goal=ctx.session.original_goal, delegated_task=task, worker_result=worker_result, execution_summary=summary,
+                project=env.loaded.profile, timeout_seconds=env.manager_timeout_seconds, human_answers=human_answers,
+            )
+        )
     _record_usage(ctx, provider=eval_response.provider_name or env.manager.name, role="manager", invocation_type="evaluate_result", outcome=eval_response.status)
 
     if _is_provider_wait_status(eval_response.status):
@@ -1117,7 +1247,7 @@ def _do_evaluate(ctx: _Ctx, env: _DriveEnv, last: IterationRecord, summary: Exec
         _fail_on_manager_response(ctx, eval_response, stage="evaluate the result")
         return "STOP"
 
-    eval_decision: ManagerDecision = eval_response.decision
+    eval_decision: ManagerDecisionLike = eval_response.decision
     ctx.session = _replace(ctx.session, manager_decisions=ctx.session.manager_decisions + (eval_decision,), pending_provider_wait=None)
     ctx.add_event(
         OrchestrationEventType.MANAGER_EVALUATION_RECEIVED, f"Manager evaluation: {eval_decision.decision_type.value}.",
@@ -1131,7 +1261,7 @@ def _do_evaluate(ctx: _Ctx, env: _DriveEnv, last: IterationRecord, summary: Exec
 
 
 def _branch_evaluation_outcome(
-    ctx: _Ctx, last: IterationRecord, eval_decision: ManagerDecision, *, execution_ok: bool,
+    ctx: _Ctx, last: IterationRecord, eval_decision: ManagerDecisionLike, *, execution_ok: bool,
     unresolved_issues: tuple[str, ...] = (), refusal_reasons: tuple[str, ...] = (),
 ) -> str:
     """Decide what happens after ONE iteration's evaluation decision is
@@ -1142,23 +1272,31 @@ def _branch_evaluation_outcome(
     completed -- see module docstring "ITERATION STATE MODEL"). Never
     re-emits `MANAGER_EVALUATION_RECEIVED`/`ITERATION_COMPLETED` -- those
     already happened before this is ever called.
+
+    Reads `ctx.session.decision_schema` (a persisted, session-lifetime
+    fact) rather than taking an `env`/`is_stage` parameter -- this
+    function is also reached on resume with no `_DriveEnv` construction
+    freshly available at this exact call site's dispatch layer, and the
+    session already durably knows which schema it is.
     """
     task = _find_worker_task(ctx.session, last.task_id)
+    is_stage = ctx.session.decision_schema == DECISION_SCHEMA_STAGE
 
-    if eval_decision.decision_type == ManagerDecisionType.NEEDS_HUMAN_INPUT:
+    if eval_decision.kind == DecisionKind.NEEDS_HUMAN_INPUT:
         _finish(ctx, status=OrchestrationStatus.AWAITING_HUMAN_INPUT, human_questions=eval_decision.questions)
         return "STOP"
-    if eval_decision.decision_type == ManagerDecisionType.CANNOT_PROCEED:
+    if eval_decision.kind == DecisionKind.CANNOT_PROCEED:
         _finish(ctx, status=OrchestrationStatus.CANNOT_PROCEED, error_message=eval_decision.reason)
         return "STOP"
-    if eval_decision.decision_type == ManagerDecisionType.GOAL_COMPLETE:
+    if eval_decision.kind == DecisionKind.COMPLETE:
         if execution_ok:
-            _finish(ctx, status=OrchestrationStatus.CYCLE_COMPLETE)
+            complete_status = OrchestrationStatus.STAGE_CYCLE_COMPLETE if is_stage else OrchestrationStatus.CYCLE_COMPLETE
+            _finish(ctx, status=complete_status)
         else:
             _finish(ctx, status=OrchestrationStatus.EXECUTION_FAILED, error_message="; ".join(unresolved_issues) or "; ".join(refusal_reasons))
         return "STOP"
 
-    # DELEGATE_TASK -- see module docstring "BOUNDED AUTONOMOUS REPAIR":
+    # DELEGATE -- see module docstring "BOUNDED AUTONOMOUS REPAIR":
     # allowed even after a failed iteration, as long as rollback completed
     # (checked before this is ever reached) and budget/duplicate guards
     # below both pass.
@@ -1213,9 +1351,32 @@ def run_orchestration_cycle(
     change_generation_timeout_seconds: float = DEFAULT_CHANGE_GENERATION_TIMEOUT_SECONDS,
     human_auto_reload_confirmed_off: bool = False,
     process_liveness_checker=check_process_liveness,
+    stage_context: StageDriveContext | None = None,
+    _claim: RecoveryClaim | None = None,
 ) -> OrchestrationSession:
     """Start a NEW bounded orchestration session and drive it as far as it
     safely can go in this call -- see module docstring.
+
+    `stage_context`: internal-use parameter set ONLY by
+    `orch.roadmap_orchestrator` for a stage-driven roadmap run; every
+    freeform caller (including every CLI-facing path) leaves it `None`,
+    which reproduces this function's ORIGINAL behavior byte-for-byte.
+    When given, the new session's `decision_schema` is
+    `DECISION_SCHEMA_STAGE` (derived from `stage_context`'s presence, never
+    a separately-suppliable flag that could disagree with it) -- see
+    `StageDriveContext`/`orch.orchestration_session`'s `DECISION_SCHEMA_STAGE`.
+
+    `_claim`: internal-use only. When `None` (every public caller), this
+    function acquires and releases the project-operation claim exactly as
+    documented below. When supplied (ONLY by
+    `orch.roadmap_orchestrator._drive_roadmap`, which holds this SAME
+    project claim for its entire multi-stage drive loop), claim
+    acquisition/release is skipped entirely -- this function proceeds
+    using the ALREADY-HELD claim and never releases it (the caller that
+    acquired it owns releasing it). This is what lets a roadmap driver
+    call this function once per stage attempt without self-deadlocking on
+    its own outer claim -- see `orch.roadmap_orchestrator` module
+    docstring "PROJECT-OPERATION CLAIM OWNERSHIP".
 
     Raises exactly what `orch.project_loader.load_initialized_project`
     raises for an uninitialized project -- a caller-visible setup error,
@@ -1272,15 +1433,27 @@ def run_orchestration_cycle(
     resolved_engine = engine if engine is not None else PermissionEngine(loaded.root)
 
     orchestration_id = new_orchestration_id()
-    claim, claim_failure = _claim_project_operation_or_refuse(loaded, orchestration_id, process_liveness_checker)
-    if claim_failure is not None:
-        _kind, message = claim_failure
-        raise OrchestrationClaimHeldError(message)
+    if _claim is not None:
+        claim = _claim
+        owns_claim = False
+    else:
+        claim, claim_failure = _claim_project_operation_or_refuse(loaded, orchestration_id, process_liveness_checker)
+        if claim_failure is not None:
+            _kind, message = claim_failure
+            raise OrchestrationClaimHeldError(message)
+        owns_claim = True
 
     try:
+        decision_schema = DECISION_SCHEMA_STAGE if stage_context is not None else DECISION_SCHEMA_FREEFORM
+        roadmap_stage_ref = (
+            RoadmapStageRef(roadmap_run_id=stage_context.roadmap_run_id, stage_id=stage_context.current_stage_id)
+            if stage_context is not None
+            else None
+        )
         session = new_orchestration_session(
             orchestration_id=orchestration_id, project_name=loaded.profile.project_name, project_root=str(loaded.root),
             original_goal=goal, max_iterations=_clamp_max_iterations(max_iterations),
+            decision_schema=decision_schema, roadmap_stage_ref=roadmap_stage_ref,
         )
         ctx = _Ctx(orch_dir=loaded.orch_dir, session=session)
         if human_auto_reload_confirmed_off:
@@ -1296,13 +1469,15 @@ def run_orchestration_cycle(
             manager_timeout_seconds=manager_timeout_seconds, planning_timeout_seconds=planning_timeout_seconds,
             command_timeout_seconds=command_timeout_seconds, change_generation_timeout_seconds=change_generation_timeout_seconds,
             human_auto_reload_confirmed_off=human_auto_reload_confirmed_off,
+            decision_schema=decision_schema, stage_context=stage_context,
         )
         return _drive(ctx, env)
     finally:
-        try:
-            release_recovery_claim(loaded.orch_dir, process_id=claim.process_id)
-        except (RecoveryClaimOwnershipError, OSError):
-            pass
+        if owns_claim:
+            try:
+                release_recovery_claim(loaded.orch_dir, process_id=claim.process_id)
+            except (RecoveryClaimOwnershipError, OSError):
+                pass
 
 
 class OrchestrationRefusalCode(str, Enum):
@@ -1368,10 +1543,22 @@ def resume_orchestration_cycle(
     change_generation_timeout_seconds: float = DEFAULT_CHANGE_GENERATION_TIMEOUT_SECONDS,
     human_auto_reload_confirmed_off: bool = False,
     process_liveness_checker=check_process_liveness,
+    stage_context: StageDriveContext | None = None,
+    _claim: RecoveryClaim | None = None,
 ) -> ResumeOrchestrationOutcome:
     """Continue an EXISTING orchestration session from exactly its last
     durable stage -- see module docstring. Never re-asks for the original
     goal (loaded from the session); never repeats a completed stage.
+
+    `stage_context`: internal-use parameter -- see `run_orchestration_cycle`'s
+    identical parameter. Unlike that function, this does NOT decide
+    `decision_schema` (the session's own persisted `decision_schema` is
+    authoritative and never changes across a resume); it is validated to
+    AGREE with the loaded session's `decision_schema`
+    (`OrchestrationStateCorruptionError` if a stage session is resumed
+    without `stage_context`, or a freeform one resumed WITH it -- both
+    indicate a caller bug, never silently tolerated). `_claim`: see
+    `run_orchestration_cycle`'s identical parameter.
 
     `human_auto_reload_confirmed_off` mirrors `run_orchestration_cycle`'s
     identical parameter exactly -- a HUMAN-supplied, THIS-INVOCATION-ONLY
@@ -1425,11 +1612,16 @@ def resume_orchestration_cycle(
         )
         return ResumeOrchestrationOutcome(resumed=False, refusals=(refusal,), session=session)
 
-    claim, claim_failure = _claim_project_operation_or_refuse(loaded, orchestration_id, process_liveness_checker)
-    if claim_failure is not None:
-        kind, message = claim_failure
-        code = OrchestrationRefusalCode.OPERATION_CLAIM_CORRUPT if kind is _ClaimFailureKind.CORRUPT else OrchestrationRefusalCode.OPERATION_ALREADY_IN_PROGRESS
-        return ResumeOrchestrationOutcome(resumed=False, refusals=(OrchestrationRefusal(code, message),), session=session)
+    if _claim is not None:
+        claim = _claim
+        owns_claim = False
+    else:
+        claim, claim_failure = _claim_project_operation_or_refuse(loaded, orchestration_id, process_liveness_checker)
+        if claim_failure is not None:
+            kind, message = claim_failure
+            code = OrchestrationRefusalCode.OPERATION_CLAIM_CORRUPT if kind is _ClaimFailureKind.CORRUPT else OrchestrationRefusalCode.OPERATION_ALREADY_IN_PROGRESS
+            return ResumeOrchestrationOutcome(resumed=False, refusals=(OrchestrationRefusal(code, message),), session=session)
+        owns_claim = True
 
     try:
         fresh_session, refusal = _load_orchestration_or_none(loaded.orch_dir, orchestration_id)
@@ -1442,6 +1634,13 @@ def resume_orchestration_cycle(
                 f"Session '{orchestration_id}' is not in a resumable state (current status: '{fresh_session.status.value}').",
             )
             return ResumeOrchestrationOutcome(resumed=False, refusals=(refusal,), session=fresh_session)
+
+        is_stage_session = fresh_session.decision_schema == DECISION_SCHEMA_STAGE
+        if is_stage_session != (stage_context is not None):
+            raise OrchestrationStateCorruptionError(
+                f"Session '{orchestration_id}' has decision_schema '{fresh_session.decision_schema}', which "
+                f"{'requires' if is_stage_session else 'is incompatible with'} a supplied stage_context."
+            )
 
         resolved_config = config if config is not None else load_config()
         resolved_manager = manager if manager is not None else _default_manager(human_auto_reload_confirmed_off=human_auto_reload_confirmed_off)
@@ -1465,14 +1664,16 @@ def resume_orchestration_cycle(
             manager_timeout_seconds=manager_timeout_seconds, planning_timeout_seconds=planning_timeout_seconds,
             command_timeout_seconds=command_timeout_seconds, change_generation_timeout_seconds=change_generation_timeout_seconds,
             human_auto_reload_confirmed_off=human_auto_reload_confirmed_off,
+            decision_schema=fresh_session.decision_schema, stage_context=stage_context,
         )
         final_session = _drive(ctx, env)
         return ResumeOrchestrationOutcome(resumed=True, refusals=(), session=final_session)
     finally:
-        try:
-            release_recovery_claim(loaded.orch_dir, process_id=claim.process_id)
-        except (RecoveryClaimOwnershipError, OSError):
-            pass
+        if owns_claim:
+            try:
+                release_recovery_claim(loaded.orch_dir, process_id=claim.process_id)
+            except (RecoveryClaimOwnershipError, OSError):
+                pass
 
 
 @dataclass(frozen=True)

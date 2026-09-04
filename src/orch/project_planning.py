@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from orch.config import OrchConfig, load_config
+from orch.permissions import ActionType
 from orch.plan_model import ProjectPlan
 from orch.plan_permissions import PlanStepPermission, classify_plan_steps
 from orch.project_init import build_provider_chain
@@ -59,10 +60,20 @@ class PlanningSession:
     snapshot: ProjectSnapshot
     goal: str
     advisory_decomposition: str = ""
+    # OPTIONAL, `None` by default -- see `orch.providers.base.PlanRequest.supported_action_types`.
+    # A plain `orch plan` call never sets this; `orch.orchestrator` sets it
+    # (for both freeform and roadmap modes) to
+    # `orch.executor_capabilities.EXECUTOR_SUPPORTED_ACTION_TYPES` because
+    # orchestration always intends to execute what it delegates.
+    supported_action_types: "frozenset[ActionType] | None" = None
 
 
 def prepare_planning_session(
-    project_root: Path | str, goal: str, *, advisory_decomposition: str = ""
+    project_root: Path | str,
+    goal: str,
+    *,
+    advisory_decomposition: str = "",
+    supported_action_types: "frozenset[ActionType] | None" = None,
 ) -> PlanningSession:
     """Load the initialized project at `project_root` and build a fresh snapshot.
 
@@ -75,7 +86,11 @@ def prepare_planning_session(
     loaded = load_initialized_project(project_root)
     snapshot = build_project_snapshot(loaded.root)
     return PlanningSession(
-        loaded_project=loaded, snapshot=snapshot, goal=goal, advisory_decomposition=advisory_decomposition
+        loaded_project=loaded,
+        snapshot=snapshot,
+        goal=goal,
+        advisory_decomposition=advisory_decomposition,
+        supported_action_types=supported_action_types,
     )
 
 
@@ -118,6 +133,7 @@ def run_planning_with_fallback(
         snapshot=session.snapshot,
         timeout_seconds=timeout_seconds,
         advisory_decomposition=session.advisory_decomposition,
+        supported_action_types=session.supported_action_types,
     )
     return router.run_planning(request)
 

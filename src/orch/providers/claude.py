@@ -461,6 +461,7 @@ class ClaudeCodeAnalyzer(ProjectAnalyzer):
                 request.snapshot,
                 max_snapshot_bytes=self.max_snapshot_bytes,
                 advisory_decomposition=request.advisory_decomposition,
+                supported_action_types=request.supported_action_types,
             )
         except SnapshotTooLargeForAnalysisError as exc:
             return PlanResponse(

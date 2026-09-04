@@ -345,14 +345,33 @@ _COMMAND_BEARING_ACTION_TYPES_LIST = ", ".join(
     f'"{a.value}"' for a in sorted(COMMAND_BEARING_ACTION_TYPES, key=lambda a: a.value)
 )
 
-_STEP_SCHEMA_DESCRIPTION = f"""\
+def _step_schema_description(supported_action_types: "frozenset[ActionType] | None" = None) -> str:
+    """Render `_STEP_SCHEMA_DESCRIPTION`'s text, narrowing the
+    "proposed_action_type" vocabulary to `supported_action_types` when
+    given -- see `orch.providers.base.PlanRequest.supported_action_types`.
+    `None` (the default) reproduces the full-vocabulary text BYTE-FOR-BYTE
+    as it existed before this parameter was added -- every plain `orch
+    plan` call is unaffected.
+    """
+    if supported_action_types is None:
+        action_types_clause = f"EXACTLY one of these known values -- no other value is accepted: {_KNOWN_ACTION_TYPES_LIST}."
+    else:
+        narrowed_list = ", ".join(f'"{a.value}"' for a in sorted(supported_action_types, key=lambda a: a.value))
+        action_types_clause = (
+            f"EXACTLY one of these values -- no other value is accepted: {narrowed_list}. "
+            "This is the COMPLETE set of action types Orch's executor can currently run "
+            "automatically; do not propose any other action type, even if it is a broader "
+            "action type Orch's schema otherwise recognizes -- it would be refused at execution "
+            "time. If the goal genuinely requires a capability outside this list, say so under "
+            '"uncertainties"/"questions" instead of proposing an unsupported step.'
+        )
+    return f"""\
 Each entry of "steps" must be a JSON object with exactly these fields:
   "step_id" (string, required): a short, unique identifier for this step
     (e.g. "step_1"), used only by "depends_on" below.
   "title" (string, required): a short, human-readable step title.
   "description" (string, required): what this step does and why.
-  "proposed_action_type" (string, required): EXACTLY one of these known
-    values -- no other value is accepted: {_KNOWN_ACTION_TYPES_LIST}.
+  "proposed_action_type" (string, required): {action_types_clause}
   "target_paths" (array of strings, optional, default []): project-relative
     paths this step reads or changes, if any. Never an absolute path, and
     never a path you have not seen evidence for in the project snapshot
@@ -469,6 +488,7 @@ def build_planning_prompt(
     *,
     max_snapshot_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES,
     advisory_decomposition: str = "",
+    supported_action_types: "frozenset[ActionType] | None" = None,
 ) -> str:
     """Build the read-only task-planning prompt sent to a `ProjectAnalyzer`.
 
@@ -519,6 +539,7 @@ def build_planning_prompt(
     metadata_json = _serialize_project_metadata(project)
     rules_json = _serialize_project_rules(project.project_rules)
     schema = _schema_description(PLAN_FIELD_SPECS)
+    step_schema = _step_schema_description(supported_action_types)
 
     manager_rule = _MANAGER_DELEGATION_SECURITY_RULE if advisory_decomposition else ""
     manager_block = (
@@ -589,7 +610,7 @@ single JSON object with exactly these fields:
 {schema}
 
   "steps" (array of objects, required, non-empty): the ordered plan steps.
-{_STEP_SCHEMA_DESCRIPTION}
+{step_schema}
 
 RESPONSE FORMAT RULES:
 - Output ONLY the JSON object described above. No Markdown code fences, no

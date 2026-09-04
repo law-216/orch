@@ -11,7 +11,15 @@ from orch.permissions import DEFAULT_ACTION_POLICY, ActionType, PermissionEngine
 from orch.project_loader import load_initialized_project
 from orch.project_registry import ProjectRegistry
 from orch.providers.base import PlanRequest, PlanResponse, ProviderAvailability, ProviderStatus
-from orch.providers.manager_base import ManagerEvaluationRequest, ManagerGoalRequest, ManagerProvider, ManagerResponse
+from orch.providers.manager_base import (
+    ManagerEvaluationRequest,
+    ManagerGoalRequest,
+    ManagerProvider,
+    ManagerResponse,
+    StageManagerEvaluationRequest,
+    StageManagerGoalRequest,
+    StageManagerResponse,
+)
 from orch.run_loader import load_run
 from orch.run_model import RunStatus
 
@@ -67,6 +75,12 @@ class _ScriptedManager(ManagerProvider):
         if not self._responses:
             raise AssertionError("manager called more times than scripted (evaluate_result)")
         return self._responses.pop(0)
+
+    def analyze_stage_goal(self, request: StageManagerGoalRequest) -> StageManagerResponse:
+        raise AssertionError("_ScriptedManager is freeform-only; use _ScriptedStageManager for roadmap tests")
+
+    def evaluate_stage_result(self, request: StageManagerEvaluationRequest) -> StageManagerResponse:
+        raise AssertionError("_ScriptedManager is freeform-only; use _ScriptedStageManager for roadmap tests")
 
 
 def _delegate(task_id: str = "t1", objective: str = "Add real tests", **overrides) -> ManagerDecision:

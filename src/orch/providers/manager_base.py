@@ -34,6 +34,8 @@ from orch.orchestration_session import ExecutionSummary
 from orch.project_profile import HumanAnswer, ProjectProfile
 from orch.project_snapshot import ProjectSnapshot
 from orch.providers.base import ProviderAvailability, ProviderStatus
+from orch.roadmap_model import RoadmapDefinition
+from orch.stage_decision import StageManagerDecision
 from orch.worker_result import WorkerResult
 from orch.worker_task import WorkerTask
 
@@ -111,16 +113,101 @@ class ManagerResponse:
         return self.status is ProviderStatus.SUCCESS
 
 
+@dataclass(frozen=True)
+class StageManagerGoalRequest:
+    """Input to a stage-scoped manager's first decision for the CURRENT
+    stage of a roadmap run -- the roadmap-mode counterpart of
+    `ManagerGoalRequest`. See `orch.stage_decision` module docstring for
+    why stage completion is a distinct, closed decision schema rather than
+    a reinterpretation of `ManagerGoalRequest`/`ManagerDecision`.
+
+    `roadmap` is the COMPLETE, immutable `orch.roadmap_model.RoadmapDefinition`
+    -- read-only situational context (see `orch.providers.roadmap_prompt`,
+    which renders every OTHER stage as `[COMPLETE]`/`[CURRENT]`/`[PENDING]`
+    by id/title/objective only, never advisory text). A stage manager
+    cannot act on any stage but `current_stage_id`: nothing in
+    `StageManagerDecision`'s schema can reference another stage, skip
+    ahead, or reorder anything -- see that module's docstring.
+
+    `capability_manifest` is the executor's supported `ActionType` values
+    (see `orch.executor_capabilities.executor_capability_values`) as a
+    STRUCTURED field, not prose-only -- this milestone's "structured
+    executor capability propagation" requirement. `prior_stage_summaries`/
+    `prior_attempt_notes` are bounded, Orch-composed text (never AI output
+    concatenated into `goal`-equivalent trust) -- see
+    `orch.roadmap_state.StageRunRecord.completion_summary`/
+    `StageAttempt.outcome_note`.
+    """
+
+    roadmap: RoadmapDefinition
+    current_stage_id: str
+    stage_index: int
+    project: ProjectProfile
+    snapshot: ProjectSnapshot
+    capability_manifest: tuple[str, ...] = ()
+    prior_stage_summaries: tuple[str, ...] = ()
+    prior_attempt_notes: tuple[str, ...] = ()
+    timeout_seconds: float = 120.0
+    human_answers: tuple[HumanAnswer, ...] = ()
+
+
+@dataclass(frozen=True)
+class StageManagerEvaluationRequest:
+    """Input to a stage-scoped manager's second decision -- the roadmap-mode
+    counterpart of `ManagerEvaluationRequest`. Same "Orch's own observed
+    ground truth" posture for `execution_summary` -- see that class's
+    docstring.
+    """
+
+    roadmap: RoadmapDefinition
+    current_stage_id: str
+    stage_index: int
+    original_goal: str
+    delegated_task: WorkerTask
+    worker_result: WorkerResult
+    execution_summary: ExecutionSummary
+    project: ProjectProfile
+    capability_manifest: tuple[str, ...] = ()
+    timeout_seconds: float = 120.0
+    human_answers: tuple[HumanAnswer, ...] = ()
+
+
+@dataclass(frozen=True)
+class StageManagerResponse:
+    """The outcome of one stage-scoped manager decision attempt -- mirrors
+    `ManagerResponse` field-for-field, `decision: StageManagerDecision | None`.
+    """
+
+    status: ProviderStatus
+    provider_name: str = ""
+    decision: StageManagerDecision | None = None
+    session_id: str | None = None
+    message: str = ""
+    diagnostic: str = ""
+
+    @property
+    def is_success(self) -> bool:
+        return self.status is ProviderStatus.SUCCESS
+
+
 class ManagerProvider(ABC):
-    """A provider capable of producing strategic `ManagerDecision`s.
+    """A provider capable of producing strategic `ManagerDecision`s (and,
+    for stage-driven roadmap orchestration, `StageManagerDecision`s).
 
     Implementations must never execute anything in the target project,
     must never mutate a project file, run a command, or interpret/return
-    anything resembling a permission or approval decision. `analyze_goal`/
-    `evaluate_result` should not raise for ordinary, expected provider
-    conditions (unavailable, usage-limited, unauthenticated, invalid
-    response, billing-uncertain, other failure); those are all represented
-    in the returned `ManagerResponse.status`, exactly like `ProjectAnalyzer`.
+    anything resembling a permission or approval decision. No method here
+    should raise for ordinary, expected provider conditions (unavailable,
+    usage-limited, unauthenticated, invalid response, billing-uncertain,
+    other failure); those are all represented in the returned response's
+    `status`, exactly like `ProjectAnalyzer`.
+
+    `analyze_stage_goal`/`evaluate_stage_result` share the SAME transport
+    (billing preflight, subprocess invocation, CLI-capability checks,
+    output parsing) as `analyze_goal`/`evaluate_result` in every
+    implementation -- only the prompt built and the decision schema parsed
+    differ; see `orch.providers.openai_manager`'s "SHARED TRANSPORT,
+    DISTINCT DECISION SCHEMAS".
     """
 
     name: str
@@ -136,3 +223,11 @@ class ManagerProvider(ABC):
     @abstractmethod
     def evaluate_result(self, request: ManagerEvaluationRequest) -> ManagerResponse:
         """Evaluate a completed worker/execution result and decide what happens next."""
+
+    @abstractmethod
+    def analyze_stage_goal(self, request: StageManagerGoalRequest) -> StageManagerResponse:
+        """Interpret the CURRENT roadmap stage and decide the first bounded next step for it."""
+
+    @abstractmethod
+    def evaluate_stage_result(self, request: StageManagerEvaluationRequest) -> StageManagerResponse:
+        """Evaluate a completed stage-scoped worker/execution result and decide what happens next."""

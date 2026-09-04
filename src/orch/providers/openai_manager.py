@@ -62,9 +62,10 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
-from orch.errors import InvalidManagerDecisionError, SnapshotTooLargeForAnalysisError
+from orch.errors import InvalidManagerDecisionError, InvalidStageManagerDecisionError, SnapshotTooLargeForAnalysisError
 from orch.manager_decision import parse_manager_decision
 from orch.providers.base import ProviderAvailability, ProviderStatus
 from orch.providers.codex_account import (
@@ -80,12 +81,38 @@ from orch.providers.codex_cli_compat import (
     CliCapabilityResult,
     check_codex_exec_capabilities,
 )
-from orch.providers.manager_base import ManagerEvaluationRequest, ManagerGoalRequest, ManagerProvider, ManagerResponse
+from orch.providers.manager_base import (
+    ManagerEvaluationRequest,
+    ManagerGoalRequest,
+    ManagerProvider,
+    ManagerResponse,
+    StageManagerEvaluationRequest,
+    StageManagerGoalRequest,
+    StageManagerResponse,
+)
 from orch.providers.manager_prompt import build_manager_evaluation_prompt, build_manager_goal_prompt
+from orch.providers.roadmap_prompt import build_stage_manager_evaluation_prompt, build_stage_manager_goal_prompt
+from orch.stage_decision import parse_stage_manager_decision
 
 DEFAULT_EXECUTABLE_NAME = "codex"
 DEFAULT_TIMEOUT_SECONDS = 120.0
 DEFAULT_MAX_SNAPSHOT_BYTES = 1_500_000
+
+
+@dataclass(frozen=True)
+class _RawManagerOutcome:
+    """SHARED TRANSPORT result, before schema-specific decision parsing --
+    see `OpenAIManagerProvider._interpret_exec_result_raw`'s docstring.
+    `raw_json` is set only when `status == ProviderStatus.SUCCESS` (a
+    successfully decoded JSON object, not yet validated against either
+    decision schema).
+    """
+
+    status: ProviderStatus
+    session_id: str | None = None
+    message: str = ""
+    diagnostic: str = ""
+    raw_json: object | None = None
 
 
 class OpenAIManagerProvider(ManagerProvider):
@@ -219,47 +246,57 @@ class OpenAIManagerProvider(ManagerProvider):
         except (OSError, subprocess.SubprocessError) as exc:
             return ManagerResponse(status=ProviderStatus.FAILED, provider_name=self.name, message="Codex could not be executed.", diagnostic=str(exc))
 
-    def _interpret_exec_result(self, result: subprocess.CompletedProcess[str], output_last_message_path: str) -> ManagerResponse:
+    def _interpret_exec_result_raw(
+        self, result: subprocess.CompletedProcess[str], output_last_message_path: str
+    ) -> "_RawManagerOutcome":
+        """SHARED TRANSPORT, DISTINCT DECISION SCHEMAS: parses the Codex CLI
+        subprocess result up to (and including) "valid JSON object", but
+        does NOT parse it into either `orch.manager_decision.ManagerDecision`
+        or `orch.stage_decision.StageManagerDecision` -- that final,
+        schema-specific step is the caller's job (`analyze_goal`/
+        `evaluate_result` vs. `analyze_stage_goal`/`evaluate_stage_result`).
+        This is the ONE place billing preflight, CLI-capability checks,
+        subprocess invocation, output-last-message reading, markdown-fence
+        stripping, and JSON decoding happen for EVERY manager call this
+        provider makes, regardless of decision schema -- see
+        `orch.providers.manager_base.ManagerProvider`'s docstring "SHARED
+        TRANSPORT, DISTINCT DECISION SCHEMAS".
+        """
         combined = f"{result.stdout}\n{result.stderr}"
 
         if result.returncode != 0:
             if _looks_like_usage_limit(combined):
-                return ManagerResponse(status=ProviderStatus.USAGE_LIMITED, provider_name=self.name, message="Codex appears to be usage-limited right now.", diagnostic=combined[:2000])
+                return _RawManagerOutcome(status=ProviderStatus.USAGE_LIMITED, message="Codex appears to be usage-limited right now.", diagnostic=combined[:2000])
             if _looks_like_auth_required(combined):
-                return ManagerResponse(status=ProviderStatus.AUTH_REQUIRED, provider_name=self.name, message="Codex requires authentication (try `codex login`).", diagnostic=combined[:2000])
-            return ManagerResponse(status=ProviderStatus.FAILED, provider_name=self.name, message="Codex exited with an error during a manager decision.", diagnostic=combined[:2000])
+                return _RawManagerOutcome(status=ProviderStatus.AUTH_REQUIRED, message="Codex requires authentication (try `codex login`).", diagnostic=combined[:2000])
+            return _RawManagerOutcome(status=ProviderStatus.FAILED, message="Codex exited with an error during a manager decision.", diagnostic=combined[:2000])
 
         session_id = _extract_session_id_from_jsonl(result.stdout)
 
         output_path = Path(output_last_message_path)
         if not output_path.exists():
-            return ManagerResponse(status=ProviderStatus.INVALID_RESPONSE, provider_name=self.name, session_id=session_id, message="Codex did not produce a final output message.", diagnostic=combined[:2000])
+            return _RawManagerOutcome(status=ProviderStatus.INVALID_RESPONSE, session_id=session_id, message="Codex did not produce a final output message.", diagnostic=combined[:2000])
 
         try:
             raw_message = output_path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
-            return ManagerResponse(status=ProviderStatus.INVALID_RESPONSE, provider_name=self.name, session_id=session_id, message=f"Codex's output message file could not be read: {exc}")
+            return _RawManagerOutcome(status=ProviderStatus.INVALID_RESPONSE, session_id=session_id, message=f"Codex's output message file could not be read: {exc}")
 
         if not raw_message.strip():
-            return ManagerResponse(status=ProviderStatus.INVALID_RESPONSE, provider_name=self.name, session_id=session_id, message="Codex's final output message was empty.")
+            return _RawManagerOutcome(status=ProviderStatus.INVALID_RESPONSE, session_id=session_id, message="Codex's final output message was empty.")
 
         inner_text = _strip_markdown_fence(raw_message)
         try:
             inner = json.loads(inner_text)
         except json.JSONDecodeError:
-            return ManagerResponse(status=ProviderStatus.INVALID_RESPONSE, provider_name=self.name, session_id=session_id, message="Codex's manager-decision result was not valid JSON.", diagnostic=raw_message[:2000])
+            return _RawManagerOutcome(status=ProviderStatus.INVALID_RESPONSE, session_id=session_id, message="Codex's manager-decision result was not valid JSON.", diagnostic=raw_message[:2000])
 
-        try:
-            decision = parse_manager_decision(inner)
-        except InvalidManagerDecisionError as exc:
-            return ManagerResponse(status=ProviderStatus.INVALID_RESPONSE, provider_name=self.name, session_id=session_id, message=f"Codex's manager-decision response had missing or invalid fields: {exc}")
+        return _RawManagerOutcome(status=ProviderStatus.SUCCESS, session_id=session_id, raw_json=inner)
 
-        return ManagerResponse(status=ProviderStatus.SUCCESS, provider_name=self.name, decision=decision, session_id=session_id, message="Manager decision complete.")
-
-    def _run_prompt(self, prompt: str, *, scratch_prefix: str) -> ManagerResponse:
+    def _run_prompt_raw(self, prompt: str, *, scratch_prefix: str) -> "_RawManagerOutcome":
         executable = self._resolve_executable()
         if executable is None:
-            return ManagerResponse(status=ProviderStatus.UNAVAILABLE, provider_name=self.name, message="OpenAI manager provider is unavailable: Codex CLI not found.")
+            return _RawManagerOutcome(status=ProviderStatus.UNAVAILABLE, message="OpenAI manager provider is unavailable: Codex CLI not found.")
         child_env = build_child_environment(subscription_only=self.subscription_only, base_env=self._env_provider())
 
         scratch_dir = tempfile.mkdtemp(prefix=scratch_prefix)
@@ -267,18 +304,22 @@ class OpenAIManagerProvider(ManagerProvider):
             if self.subscription_only:
                 safety_response = self._run_doctor_check(executable, scratch_dir, child_env)
                 if safety_response is not None:
-                    return safety_response
+                    return _RawManagerOutcome(
+                        status=safety_response.status, message=safety_response.message, diagnostic=safety_response.diagnostic
+                    )
 
             capability_response = self._check_cli_capabilities(executable)
             if capability_response is not None:
-                return capability_response
+                return _RawManagerOutcome(
+                    status=capability_response.status, message=capability_response.message, diagnostic=capability_response.diagnostic
+                )
 
             output_last_message_path = str(Path(scratch_dir) / "orch-openai-manager-output.txt")
             command = self._build_exec_command(executable, output_last_message_path)
             outcome = self._run_exec_subprocess(command, scratch_dir, child_env, prompt)
             if isinstance(outcome, ManagerResponse):
-                return outcome
-            return self._interpret_exec_result(outcome, output_last_message_path)
+                return _RawManagerOutcome(status=outcome.status, message=outcome.message, diagnostic=outcome.diagnostic)
+            return self._interpret_exec_result_raw(outcome, output_last_message_path)
         finally:
             shutil.rmtree(scratch_dir, ignore_errors=True)
 
@@ -295,7 +336,8 @@ class OpenAIManagerProvider(ManagerProvider):
         except SnapshotTooLargeForAnalysisError as exc:
             return ManagerResponse(status=ProviderStatus.FAILED, provider_name=self.name, message="Project snapshot is too large to send for a manager decision.", diagnostic=str(exc))
 
-        return self._run_prompt(prompt, scratch_prefix="orch-openai-manager-goal-")
+        raw = self._run_prompt_raw(prompt, scratch_prefix="orch-openai-manager-goal-")
+        return self._to_manager_response(raw)
 
     def evaluate_result(self, request: ManagerEvaluationRequest) -> ManagerResponse:
         availability = self.check_availability()
@@ -306,4 +348,63 @@ class OpenAIManagerProvider(ManagerProvider):
             request.original_goal, request.delegated_task, request.worker_result, request.execution_summary, request.project,
             human_answers=request.human_answers,
         )
-        return self._run_prompt(prompt, scratch_prefix="orch-openai-manager-eval-")
+        raw = self._run_prompt_raw(prompt, scratch_prefix="orch-openai-manager-eval-")
+        return self._to_manager_response(raw)
+
+    def _to_manager_response(self, raw: "_RawManagerOutcome") -> ManagerResponse:
+        if raw.status != ProviderStatus.SUCCESS:
+            return ManagerResponse(status=raw.status, provider_name=self.name, session_id=raw.session_id, message=raw.message, diagnostic=raw.diagnostic)
+        assert raw.raw_json is not None
+        try:
+            decision = parse_manager_decision(raw.raw_json)
+        except InvalidManagerDecisionError as exc:
+            return ManagerResponse(
+                status=ProviderStatus.INVALID_RESPONSE, provider_name=self.name, session_id=raw.session_id,
+                message=f"Codex's manager-decision response had missing or invalid fields: {exc}",
+            )
+        return ManagerResponse(status=ProviderStatus.SUCCESS, provider_name=self.name, decision=decision, session_id=raw.session_id, message="Manager decision complete.")
+
+    def _to_stage_manager_response(self, raw: "_RawManagerOutcome") -> StageManagerResponse:
+        if raw.status != ProviderStatus.SUCCESS:
+            return StageManagerResponse(status=raw.status, provider_name=self.name, session_id=raw.session_id, message=raw.message, diagnostic=raw.diagnostic)
+        assert raw.raw_json is not None
+        try:
+            decision = parse_stage_manager_decision(raw.raw_json)
+        except InvalidStageManagerDecisionError as exc:
+            return StageManagerResponse(
+                status=ProviderStatus.INVALID_RESPONSE, provider_name=self.name, session_id=raw.session_id,
+                message=f"Codex's stage-manager-decision response had missing or invalid fields: {exc}",
+            )
+        return StageManagerResponse(status=ProviderStatus.SUCCESS, provider_name=self.name, decision=decision, session_id=raw.session_id, message="Stage manager decision complete.")
+
+    def analyze_stage_goal(self, request: StageManagerGoalRequest) -> StageManagerResponse:
+        availability = self.check_availability()
+        if not availability.available:
+            return StageManagerResponse(status=ProviderStatus.UNAVAILABLE, provider_name=self.name, message=f"OpenAI manager provider is unavailable: {availability.reason or 'not installed.'}")
+
+        try:
+            prompt = build_stage_manager_goal_prompt(
+                request.roadmap, request.current_stage_id, request.project, request.snapshot,
+                capability_manifest=request.capability_manifest,
+                prior_stage_summaries=request.prior_stage_summaries,
+                prior_attempt_notes=request.prior_attempt_notes,
+                max_snapshot_bytes=self.max_snapshot_bytes, human_answers=request.human_answers,
+            )
+        except SnapshotTooLargeForAnalysisError as exc:
+            return StageManagerResponse(status=ProviderStatus.FAILED, provider_name=self.name, message="Project snapshot is too large to send for a stage manager decision.", diagnostic=str(exc))
+
+        raw = self._run_prompt_raw(prompt, scratch_prefix="orch-openai-stage-manager-goal-")
+        return self._to_stage_manager_response(raw)
+
+    def evaluate_stage_result(self, request: StageManagerEvaluationRequest) -> StageManagerResponse:
+        availability = self.check_availability()
+        if not availability.available:
+            return StageManagerResponse(status=ProviderStatus.UNAVAILABLE, provider_name=self.name, message=f"OpenAI manager provider is unavailable: {availability.reason or 'not installed.'}")
+
+        prompt = build_stage_manager_evaluation_prompt(
+            request.roadmap, request.current_stage_id, request.original_goal, request.delegated_task,
+            request.worker_result, request.execution_summary, request.project,
+            capability_manifest=request.capability_manifest, human_answers=request.human_answers,
+        )
+        raw = self._run_prompt_raw(prompt, scratch_prefix="orch-openai-stage-manager-eval-")
+        return self._to_stage_manager_response(raw)

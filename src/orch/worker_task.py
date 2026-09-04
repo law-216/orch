@@ -57,8 +57,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from orch.decision_kind import DecisionKind, ManagerDecisionLike
 from orch.errors import OrchestrationStateCorruptionError
-from orch.manager_decision import ManagerDecision, ManagerDecisionType
 
 _ALLOWED_KEYS: frozenset[str] = frozenset(
     {
@@ -163,24 +163,28 @@ class WorkerTask:
 
 
 def build_worker_task_from_decision(
-    decision: ManagerDecision,
+    decision: ManagerDecisionLike,
     *,
     orchestration_id: str,
     project_name: str,
     project_root: str,
 ) -> WorkerTask:
-    """Derive a `WorkerTask` from a `DELEGATE_TASK` `ManagerDecision`.
+    """Derive a `WorkerTask` from a delegating decision (`.kind ==
+    DecisionKind.DELEGATE`) -- either a freeform
+    `orch.manager_decision.ManagerDecision` (`DELEGATE_TASK`) or a
+    stage-scoped `orch.stage_decision.StageManagerDecision`
+    (`DELEGATE_STAGE_TASK`); see `orch.decision_kind` module docstring for
+    why this function is shared, schema-agnostic code rather than
+    duplicated per mode.
 
-    Copies exactly the whitelisted fields `parse_manager_decision` already
-    validated as non-empty for this decision type -- see module docstring.
-    Raises `ValueError` if `decision.decision_type` is not `DELEGATE_TASK`;
+    Copies exactly the whitelisted fields the decision's own strict parser
+    already validated as non-empty for a delegating decision -- see module
+    docstring. Raises `ValueError` if `decision.kind` is not `DELEGATE`;
     callers (`orch.orchestrator`) must only call this after branching on
-    that type themselves.
+    that already themselves.
     """
-    if decision.decision_type != ManagerDecisionType.DELEGATE_TASK:
-        raise ValueError(
-            f"build_worker_task_from_decision requires a DELEGATE_TASK decision, got {decision.decision_type.value!r}."
-        )
+    if decision.kind != DecisionKind.DELEGATE:
+        raise ValueError(f"build_worker_task_from_decision requires a delegating decision, got kind {decision.kind.value!r}.")
     return WorkerTask(
         task_id=decision.task_id,
         orchestration_id=orchestration_id,

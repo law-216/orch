@@ -117,6 +117,22 @@ from orch.project_planning import PlanningSession, finalize_plan, prepare_planni
 from orch.project_registry import ProjectRegistry
 from orch.providers.base import ProviderStatus
 from orch.providers.router import ProviderAttempt, RoutedAnalysisResult, RoutedPlanResult
+from orch.roadmap_loader import load_roadmap_definition
+from orch.roadmap_orchestrator import (
+    RoadmapRunView,
+    SubmitRoadmapAnswersOutcome,
+    describe_roadmap_run,
+    resume_roadmap_run,
+    start_roadmap_run,
+    submit_roadmap_human_answers,
+)
+from orch.roadmap_state import (
+    DEFAULT_MAX_STAGE_ITERATIONS,
+    DEFAULT_MAX_TOTAL_ITERATIONS,
+    RoadmapRunState,
+    RoadmapStatus,
+    StageStatus,
+)
 from orch.run_model import CommandResult, RunRecord, RunStatus, StepStatus
 from orch.run_summary import FileChangeOutcome, RunFileChangeSummary, summarize_file_changes
 from orch.self_repository import is_orch_source_repository
@@ -201,6 +217,11 @@ EXIT_ORCHESTRATE_WORKER_FAILED = 68
 EXIT_ORCHESTRATE_WAITING_FOR_PROVIDER = 69
 EXIT_ORCHESTRATE_ITERATION_LIMIT_REACHED = 70
 EXIT_ORCHESTRATE_DUPLICATE_TASK_DETECTED = 71
+# The SAME unsupported executor capability was needed on two consecutive
+# iterations -- see `orch.orchestration_session.OrchestrationStatus.BLOCKED_CAPABILITY`.
+# Shared by both freeform `orch orchestrate` and roadmap mode; this is the
+# freeform-facing exit code for it.
+EXIT_ORCHESTRATE_BLOCKED_CAPABILITY = 73
 # A fresh `orch orchestrate` could not acquire the shared project-operation
 # claim -- see `orch.errors.OrchestrationClaimHeldError`. Distinct from
 # `EXIT_GENERAL_ERROR`: no `OrchestrationSession` was ever created, so
@@ -218,6 +239,25 @@ EXIT_ORCHESTRATE_RESUME_REFUSED = 80
 # loop, mirrors `orch approve`'s simple two-outcome shape.
 EXIT_ORCHESTRATE_ANSWER_RECORDED = 90
 EXIT_ORCHESTRATE_ANSWER_REFUSED = 91
+
+# `orch roadmap *` -- a separate family, mirroring `orch orchestrate`'s
+# STATUS-based exit code philosophy at roadmap granularity (see
+# `orch.roadmap_state.RoadmapStatus`). Never a bare/exception-dependent code.
+EXIT_ROADMAP_VALID = 100
+EXIT_ROADMAP_INVALID = 101
+EXIT_ROADMAP_CLAIM_HELD = 102
+EXIT_ROADMAP_PROJECT_COMPLETE = 110
+EXIT_ROADMAP_RUNNING = 111
+EXIT_ROADMAP_AWAITING_HUMAN_INPUT = 112
+EXIT_ROADMAP_WAITING_FOR_APPROVAL = 113
+EXIT_ROADMAP_WAITING_FOR_PROVIDER = 114
+EXIT_ROADMAP_STAGE_BLOCKED = 115
+EXIT_ROADMAP_STAGE_FAILED = 116
+EXIT_ROADMAP_TOTAL_ITERATION_LIMIT_REACHED = 117
+EXIT_ROADMAP_RESUME_REFUSED = 118
+EXIT_ROADMAP_ANSWER_RECORDED = 120
+EXIT_ROADMAP_ANSWER_REFUSED = 121
+EXIT_ROADMAP_STATUS_NOT_FOUND = 122
 
 
 def _yes_no(value: bool) -> str:
@@ -1086,6 +1126,7 @@ _ORCHESTRATE_EXIT_CODES: dict[OrchestrationStatus, int] = {
     OrchestrationStatus.WAITING_FOR_PROVIDER: EXIT_ORCHESTRATE_WAITING_FOR_PROVIDER,
     OrchestrationStatus.ITERATION_LIMIT_REACHED: EXIT_ORCHESTRATE_ITERATION_LIMIT_REACHED,
     OrchestrationStatus.DUPLICATE_TASK_DETECTED: EXIT_ORCHESTRATE_DUPLICATE_TASK_DETECTED,
+    OrchestrationStatus.BLOCKED_CAPABILITY: EXIT_ORCHESTRATE_BLOCKED_CAPABILITY,
 }
 
 
@@ -1190,6 +1231,188 @@ def _cmd_orchestrate_answer(args: argparse.Namespace) -> int:
 
     print(_render_orchestrate_answer_result(outcome))
     return EXIT_ORCHESTRATE_ANSWER_RECORDED if outcome.recorded else EXIT_ORCHESTRATE_ANSWER_REFUSED
+
+
+_ROADMAP_STAGE_STATUS_LABEL: dict[StageStatus, str] = {
+    StageStatus.PENDING: "PENDING",
+    StageStatus.ACTIVE: "ACTIVE",
+    StageStatus.COMPLETE: "COMPLETE",
+    StageStatus.WAITING_FOR_HUMAN: "WAITING_FOR_HUMAN",
+    StageStatus.WAITING_FOR_APPROVAL: "WAITING_FOR_APPROVAL",
+    StageStatus.WAITING_FOR_PROVIDER: "WAITING_FOR_PROVIDER",
+    StageStatus.INCOMPLETE_ITERATION_LIMIT: "INCOMPLETE (iteration bound)",
+    StageStatus.BLOCKED: "BLOCKED",
+    StageStatus.FAILED: "FAILED",
+}
+
+_ROADMAP_EXIT_CODES: dict[RoadmapStatus, int] = {
+    RoadmapStatus.RUNNING: EXIT_ROADMAP_RUNNING,
+    RoadmapStatus.AWAITING_HUMAN_INPUT: EXIT_ROADMAP_AWAITING_HUMAN_INPUT,
+    RoadmapStatus.WAITING_FOR_APPROVAL: EXIT_ROADMAP_WAITING_FOR_APPROVAL,
+    RoadmapStatus.WAITING_FOR_PROVIDER: EXIT_ROADMAP_WAITING_FOR_PROVIDER,
+    RoadmapStatus.STAGE_BLOCKED: EXIT_ROADMAP_STAGE_BLOCKED,
+    RoadmapStatus.STAGE_FAILED: EXIT_ROADMAP_STAGE_FAILED,
+    RoadmapStatus.TOTAL_ITERATION_LIMIT_REACHED: EXIT_ROADMAP_TOTAL_ITERATION_LIMIT_REACHED,
+    RoadmapStatus.PROJECT_COMPLETE: EXIT_ROADMAP_PROJECT_COMPLETE,
+}
+
+
+def _render_roadmap_progress(state: RoadmapRunState) -> str:
+    """Render one `RoadmapRunState`'s stage-progress table -- see this
+    milestone's "OUTPUT / FUTURE GUI STATE" requirement. A future GUI
+    consumes the SAME `RoadmapRunState`/`RoadmapRunView` this renders,
+    never CLI text -- see `orch.roadmap_orchestrator.describe_roadmap_run`.
+    """
+    current = state.current_stage
+    lines = [state.roadmap_name, "", f"Stage {state.current_stage_index + 1}/{len(state.stages)}", f"{current.title}  {_ROADMAP_STAGE_STATUS_LABEL.get(current.status, current.status.value)}", ""]
+    lines.append("Stage progress:")
+    for stage in state.stages:
+        label = _ROADMAP_STAGE_STATUS_LABEL.get(stage.status, stage.status.value)
+        lines.append(f"    {stage.title:<24} {label}")
+    lines.append("")
+    lines.append(f"Roadmap status: {state.status.value}")
+    if state.error_message:
+        lines.append(f"  {state.error_message}")
+    lines.append("")
+    lines.append("Roadmap run:")
+    lines.append(f"  {state.roadmap_run_id}")
+    return "\n".join(lines)
+
+
+def _render_roadmap_pause_hints(state: RoadmapRunState) -> list[str]:
+    stage = state.current_stage
+    active = stage.active_attempt
+    lines: list[str] = []
+    if state.status == RoadmapStatus.AWAITING_HUMAN_INPUT:
+        lines.append("")
+        lines.append(f'Answer with:   orch roadmap answer PATH {state.roadmap_run_id} --answer "..."')
+        lines.append(f"Then resume:   orch roadmap resume PATH {state.roadmap_run_id}")
+    elif state.status == RoadmapStatus.WAITING_FOR_APPROVAL and active is not None:
+        lines.append("")
+        lines.append("See 'orch roadmap status' for the exact run/approval IDs to approve or reject.")
+        lines.append(f"Then resume:   orch roadmap resume PATH {state.roadmap_run_id}")
+    elif state.status == RoadmapStatus.WAITING_FOR_PROVIDER:
+        lines.append("")
+        lines.append(f"Resume later:  orch roadmap resume PATH {state.roadmap_run_id}")
+    elif state.status == RoadmapStatus.TOTAL_ITERATION_LIMIT_REACHED:
+        lines.append("")
+        lines.append("The roadmap's overall iteration budget is exhausted.")
+        lines.append(f"Resume with a higher budget:   orch roadmap resume PATH {state.roadmap_run_id} --max-total-iterations N")
+    elif state.status in (RoadmapStatus.STAGE_BLOCKED, RoadmapStatus.STAGE_FAILED):
+        lines.append("")
+        lines.append("This stage requires human attention -- see 'orch roadmap status' for full attempt history.")
+    return lines
+
+
+def _render_roadmap_result(state: RoadmapRunState) -> str:
+    lines = [_render_roadmap_progress(state)]
+    lines.extend(_render_roadmap_pause_hints(state))
+    return "\n".join(lines)
+
+
+def _cmd_roadmap_validate(args: argparse.Namespace) -> int:
+    target = Path(args.path)
+    try:
+        roadmap = load_roadmap_definition(target)
+    except OrchError as exc:
+        print(f"Roadmap invalid: {exc}", file=sys.stderr)
+        return EXIT_ROADMAP_INVALID
+
+    print(f"Roadmap valid: {roadmap.name}")
+    print(f"Goal: {roadmap.goal}")
+    print(f"Stages ({len(roadmap.stages)}):")
+    for index, stage in enumerate(roadmap.stages):
+        print(f"  {index + 1}. {stage.stage_id} -- {stage.title}")
+    return EXIT_ROADMAP_VALID
+
+
+def _cmd_roadmap_start(args: argparse.Namespace) -> int:
+    target = Path(args.path)
+    print(f"Orch Roadmap -- bounded, automatic stage-by-stage orchestration (max {args.max_stage_iterations}/stage, {args.max_total_iterations} total).")
+    print("Advances between stages automatically. Pauses for human input, approval, provider limits, or a genuine block/failure.")
+    print("Never spends paid provider usage automatically.")
+    if args.confirm_auto_reload_off:
+        print(
+            "--confirm-auto-reload-off supplied: a real Codex-CLI manager/worker-fallback call may "
+            "proceed under the narrower NO_PAID_FALLBACK policy if every other condition is met."
+        )
+    print()
+
+    try:
+        state = start_roadmap_run(
+            target, max_stage_iterations=args.max_stage_iterations, max_total_iterations=args.max_total_iterations,
+            human_auto_reload_confirmed_off=args.confirm_auto_reload_off,
+        )
+    except OrchError as exc:
+        print(f"Orch could not start this roadmap run: {exc}", file=sys.stderr)
+        return EXIT_ROADMAP_CLAIM_HELD if "claim" in str(exc).lower() else EXIT_GENERAL_ERROR
+
+    print(_render_roadmap_result(state))
+    return _ROADMAP_EXIT_CODES.get(state.status, EXIT_GENERAL_ERROR)
+
+
+def _cmd_roadmap_resume(args: argparse.Namespace) -> int:
+    target = Path(args.path)
+    try:
+        state = resume_roadmap_run(
+            target, args.roadmap_run_id, human_auto_reload_confirmed_off=args.confirm_auto_reload_off,
+            max_total_iterations_override=args.max_total_iterations,
+        )
+    except OrchError as exc:
+        print(f"Orch could not resume this roadmap run: {exc}", file=sys.stderr)
+        return EXIT_ROADMAP_RESUME_REFUSED
+
+    print(_render_roadmap_result(state))
+    return _ROADMAP_EXIT_CODES.get(state.status, EXIT_GENERAL_ERROR)
+
+
+def _cmd_roadmap_answer(args: argparse.Namespace) -> int:
+    target = Path(args.path)
+    try:
+        outcome: SubmitRoadmapAnswersOutcome = submit_roadmap_human_answers(target, args.roadmap_run_id, args.answer)
+    except OrchError as exc:
+        print(f"Orch could not record this answer: {exc}", file=sys.stderr)
+        return EXIT_ROADMAP_ANSWER_REFUSED
+
+    print("Orch Roadmap Answer")
+    print()
+    print(outcome.message)
+    return EXIT_ROADMAP_ANSWER_RECORDED if outcome.recorded else EXIT_ROADMAP_ANSWER_REFUSED
+
+
+def _render_roadmap_status(view: RoadmapRunView) -> str:
+    lines = [_render_roadmap_progress(view.state), ""]
+    for stage_view in view.stages:
+        record = stage_view.record
+        lines.append(f"Stage '{record.stage_id}' ({record.status.value}):")
+        for attempt, session in zip(record.attempts, stage_view.sessions):
+            ended = attempt.ended_status or "active"
+            lines.append(f"  Attempt {attempt.attempt_number}: {attempt.orchestration_id} -- {ended} ({attempt.iterations_used} iteration(s))")
+            if session.status == OrchestrationStatus.WAITING_FOR_APPROVAL:
+                lines.append(f"    Run: {session.pending_run_id}")
+                lines.append(f"    Approval: {session.pending_approval_id}")
+                lines.append(f"    Approve with:  orch approve {session.pending_run_id}")
+                lines.append(f"    Reject with:   orch reject {session.pending_run_id}")
+                lines.append(f"    Then resume:   orch resume {session.pending_run_id}")
+            if session.status == OrchestrationStatus.AWAITING_HUMAN_INPUT and session.human_questions:
+                lines.append("    Question(s):")
+                lines.extend(f"      - {q}" for q in session.human_questions)
+            if attempt.outcome_note:
+                lines.append(f"    Note: {attempt.outcome_note}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _cmd_roadmap_status(args: argparse.Namespace) -> int:
+    target = Path(args.path)
+    try:
+        view = describe_roadmap_run(target, args.roadmap_run_id, stage_id=args.stage)
+    except OrchError as exc:
+        print(f"Orch could not load this roadmap run: {exc}", file=sys.stderr)
+        return EXIT_ROADMAP_STATUS_NOT_FOUND
+
+    print(_render_roadmap_status(view))
+    return EXIT_SUCCESS
 
 
 def _render_recovery_refusal(outcome: RecoveryOutcome) -> str:
@@ -1472,6 +1695,72 @@ def build_parser() -> argparse.ArgumentParser:
         help='One answer, in order, for each pending question -- repeat for multiple questions (e.g. --answer "OAuth2").',
     )
     orchestrate_answer_parser.set_defaults(func=_cmd_orchestrate_answer)
+
+    roadmap_parser = subparsers.add_parser(
+        "roadmap", help="Stage-driven roadmap orchestration: validate/start/resume/answer/status."
+    )
+    roadmap_subparsers = roadmap_parser.add_subparsers(dest="roadmap_command", required=True)
+
+    roadmap_validate_parser = roadmap_subparsers.add_parser(
+        "validate", help="Validate a project's .orch/roadmap.yaml without starting anything."
+    )
+    roadmap_validate_parser.add_argument("path", help="The project path.")
+    roadmap_validate_parser.set_defaults(func=_cmd_roadmap_validate)
+
+    roadmap_start_parser = roadmap_subparsers.add_parser(
+        "start", help="Start a NEW roadmap run and drive it automatically, stage by stage."
+    )
+    roadmap_start_parser.add_argument("path", help="The project path.")
+    roadmap_start_parser.add_argument(
+        "--max-stage-iterations", type=int, default=DEFAULT_MAX_STAGE_ITERATIONS,
+        help=f"Maximum bounded iterations per stage ATTEMPT (default {DEFAULT_MAX_STAGE_ITERATIONS}).",
+    )
+    roadmap_start_parser.add_argument(
+        "--max-total-iterations", type=int, default=DEFAULT_MAX_TOTAL_ITERATIONS,
+        help=f"Maximum bounded iterations across the WHOLE roadmap run (default {DEFAULT_MAX_TOTAL_ITERATIONS}).",
+    )
+    roadmap_start_parser.add_argument(
+        "--confirm-auto-reload-off", action="store_true", default=False,
+        help="See 'orch orchestrate --confirm-auto-reload-off' -- identical, THIS-INVOCATION-ONLY semantics.",
+    )
+    roadmap_start_parser.set_defaults(func=_cmd_roadmap_start)
+
+    roadmap_resume_parser = roadmap_subparsers.add_parser(
+        "resume", help="Continue an existing roadmap run from exactly its last durable stage/attempt."
+    )
+    roadmap_resume_parser.add_argument("path", help="The project path.")
+    roadmap_resume_parser.add_argument("roadmap_run_id", help="The roadmap run ID to resume.")
+    roadmap_resume_parser.add_argument(
+        "--max-total-iterations", type=int, default=None, dest="max_total_iterations",
+        help="Explicitly RAISE the roadmap's total iteration budget (never lowers it) -- required to resume "
+        "past a TOTAL_ITERATION_LIMIT_REACHED pause.",
+    )
+    roadmap_resume_parser.add_argument(
+        "--confirm-auto-reload-off", action="store_true", default=False,
+        help="See 'orch orchestrate --confirm-auto-reload-off' -- must be re-supplied on every resume that needs it.",
+    )
+    roadmap_resume_parser.set_defaults(func=_cmd_roadmap_resume)
+
+    roadmap_answer_parser = roadmap_subparsers.add_parser(
+        "answer", help="Durably record human answer(s) to the current stage's question(s) (never resumes execution)."
+    )
+    roadmap_answer_parser.add_argument("path", help="The project path.")
+    roadmap_answer_parser.add_argument("roadmap_run_id", help="The roadmap run ID to answer.")
+    roadmap_answer_parser.add_argument(
+        "--answer", action="append", default=[], dest="answer",
+        help='One answer, in order, for each pending question -- repeat for multiple questions.',
+    )
+    roadmap_answer_parser.set_defaults(func=_cmd_roadmap_answer)
+
+    roadmap_status_parser = roadmap_subparsers.add_parser(
+        "status", help="Read-only stage-progress view of a roadmap run, including full attempt history."
+    )
+    roadmap_status_parser.add_argument("path", help="The project path.")
+    roadmap_status_parser.add_argument("roadmap_run_id", help="The roadmap run ID to inspect.")
+    roadmap_status_parser.add_argument(
+        "--stage", default=None, help="Limit attempt history to a single stage id (default: every stage)."
+    )
+    roadmap_status_parser.set_defaults(func=_cmd_roadmap_status)
 
     return parser
 

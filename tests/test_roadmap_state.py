@@ -1,0 +1,148 @@
+from __future__ import annotations
+
+import dataclasses
+from pathlib import Path
+
+import pytest
+
+from orch.errors import RoadmapRunNotFoundError, RoadmapStateCorruptionError
+from orch.roadmap_state import (
+    MAX_STAGE_ITERATIONS_HARD_CAP,
+    MAX_TOTAL_ITERATIONS_HARD_CAP,
+    RoadmapStatus,
+    StageAttempt,
+    StageStatus,
+    load_roadmap_run,
+    new_roadmap_run_state,
+    save_roadmap_run,
+)
+
+
+def _state(**overrides):
+    state = new_roadmap_run_state(
+        project_name="myproject", project_root="/tmp/myproject", roadmap_name="TaskFlow",
+        roadmap_fingerprint_value="fp1", original_goal="Build it.",
+        stage_ids_and_titles=(("foundation", "Foundation"), ("core-model", "Core Model")),
+    )
+    if overrides:
+        state = dataclasses.replace(state, **overrides)
+    return state
+
+
+def test_new_state_has_every_stage_pending():
+    state = _state()
+    assert all(s.status == StageStatus.PENDING for s in state.stages)
+    assert state.current_stage_index == 0
+    assert state.status == RoadmapStatus.RUNNING
+
+
+def test_max_iterations_clamped_to_hard_caps():
+    state = new_roadmap_run_state(
+        project_name="p", project_root="/r", roadmap_name="R", roadmap_fingerprint_value="fp",
+        original_goal="g", stage_ids_and_titles=(("only", "Only"),),
+        max_stage_iterations=10_000, max_total_iterations=10_000,
+    )
+    assert state.max_stage_iterations == MAX_STAGE_ITERATIONS_HARD_CAP
+    assert state.max_total_iterations == MAX_TOTAL_ITERATIONS_HARD_CAP
+
+
+def test_max_iterations_clamped_to_minimum_one():
+    state = new_roadmap_run_state(
+        project_name="p", project_root="/r", roadmap_name="R", roadmap_fingerprint_value="fp",
+        original_goal="g", stage_ids_and_titles=(("only", "Only"),),
+        max_stage_iterations=0, max_total_iterations=-5,
+    )
+    assert state.max_stage_iterations == 1
+    assert state.max_total_iterations == 1
+
+
+def test_explicit_roadmap_run_id_used_verbatim():
+    state = new_roadmap_run_state(
+        roadmap_run_id="explicit-id", project_name="p", project_root="/r", roadmap_name="R",
+        roadmap_fingerprint_value="fp", original_goal="g", stage_ids_and_titles=(("only", "Only"),),
+    )
+    assert state.roadmap_run_id == "explicit-id"
+
+
+def test_computed_total_iterations_used_sums_every_attempt():
+    stage0 = _state().stages[0]
+    stage0 = dataclasses.replace(
+        stage0,
+        attempts=(
+            StageAttempt(orchestration_id="a1", attempt_number=1, started_at="t", iterations_used=3),
+            StageAttempt(orchestration_id="a2", attempt_number=2, started_at="t", iterations_used=2),
+        ),
+    )
+    stage1 = _state().stages[1]
+    stage1 = dataclasses.replace(
+        stage1, attempts=(StageAttempt(orchestration_id="a3", attempt_number=1, started_at="t", iterations_used=4),)
+    )
+    state = dataclasses.replace(_state(), stages=(stage0, stage1))
+    assert state.computed_total_iterations_used == 9
+
+
+def test_current_stage_property():
+    state = _state(current_stage_index=1)
+    assert state.current_stage.stage_id == "core-model"
+
+
+# ---------------------------------------------------------------------------
+# Persistence round-trip.
+# ---------------------------------------------------------------------------
+
+
+def test_save_and_load_round_trip(tmp_path: Path):
+    orch_dir = tmp_path / ".orch"
+    state = _state()
+    save_roadmap_run(orch_dir, state)
+    loaded = load_roadmap_run(orch_dir, state.roadmap_run_id)
+    assert loaded == state
+
+
+def test_load_missing_run_raises(tmp_path: Path):
+    orch_dir = tmp_path / ".orch"
+    with pytest.raises(RoadmapRunNotFoundError):
+        load_roadmap_run(orch_dir, "missing")
+
+
+def test_load_rejects_unsafe_id(tmp_path: Path):
+    orch_dir = tmp_path / ".orch"
+    with pytest.raises(RoadmapRunNotFoundError):
+        load_roadmap_run(orch_dir, "../escape")
+
+
+def test_corrupt_json_raises_corruption_error(tmp_path: Path):
+    orch_dir = tmp_path / ".orch"
+    directory = orch_dir / "state" / "roadmaps"
+    directory.mkdir(parents=True)
+    (directory / "bad.json").write_text("not json", encoding="utf-8")
+    with pytest.raises(RoadmapStateCorruptionError):
+        load_roadmap_run(orch_dir, "bad")
+
+
+def test_unexpected_field_rejected():
+    data = _state().to_dict()
+    data["extra_field"] = "x"
+    from orch.roadmap_state import RoadmapRunState
+
+    with pytest.raises(RoadmapStateCorruptionError):
+        RoadmapRunState.from_dict(data)
+
+
+def test_out_of_range_current_stage_index_rejected():
+    data = _state().to_dict()
+    data["current_stage_index"] = 5
+    from orch.roadmap_state import RoadmapRunState
+
+    with pytest.raises(RoadmapStateCorruptionError):
+        RoadmapRunState.from_dict(data)
+
+
+def test_stage_attempt_round_trip():
+    attempt = StageAttempt(
+        orchestration_id="a1", attempt_number=1, started_at="t1", ended_at="t2",
+        ended_status="stage_cycle_complete", outcome_note="note", iterations_used=3,
+    )
+    from orch.roadmap_state import StageAttempt as SA
+
+    assert SA.from_dict(attempt.to_dict()) == attempt

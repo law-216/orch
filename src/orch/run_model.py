@@ -265,6 +265,74 @@ class FileChangeRecord:
         )
 
 
+_DIRECTORY_CHANGE_RECORD_KEYS: frozenset[str] = frozenset(
+    {"relative_path", "existed_before", "application_status", "rollback_status"}
+)
+
+
+@dataclass(frozen=True)
+class DirectoryChangeRecord:
+    """A record of one directory `orch.directory_application` created (or
+    found already present) for rollback/crash-recovery purposes -- the
+    directory analogue of `FileChangeRecord`, deliberately simpler: a
+    directory has no content/hash to capture, only whether it existed
+    before this run touched it.
+
+    `existed_before=True` means Orch found this directory already present
+    (idempotent no-op, `create_directory`'s "mkdir -p" semantics) --
+    recovery/rollback must NEVER remove such a record's directory
+    regardless of its later state, since Orch never created it (see
+    `orch.directory_application`/`orch.crash_recovery`'s "ROLLBACK
+    HONESTY" analogue). `existed_before=False` means Orch itself created
+    it this run; only THOSE records are ever eligible for removal, and
+    only when the directory is empty at removal time -- see
+    `orch.directory_application.rollback_directory_changes`.
+    """
+
+    relative_path: str
+    existed_before: bool = False
+    application_status: FileApplicationStatus = FileApplicationStatus.PREPARED
+    rollback_status: RollbackStatus = RollbackStatus.NOT_APPLICABLE
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "relative_path": self.relative_path,
+            "existed_before": self.existed_before,
+            "application_status": self.application_status.value,
+            "rollback_status": self.rollback_status.value,
+        }
+
+    @staticmethod
+    def from_dict(data: object) -> "DirectoryChangeRecord":
+        if not isinstance(data, dict):
+            raise RunStateCorruptionError(f"Malformed directory change record: {data!r}")
+        unexpected = sorted(set(data.keys()) - _DIRECTORY_CHANGE_RECORD_KEYS)
+        if unexpected:
+            raise RunStateCorruptionError(f"Unexpected field(s) in directory change record: {', '.join(unexpected)}.")
+        relative_path = data.get("relative_path")
+        if not isinstance(relative_path, str) or not relative_path:
+            raise RunStateCorruptionError("Directory change record is missing a non-empty 'relative_path'.")
+        existed_before = data.get("existed_before", False)
+        if not isinstance(existed_before, bool):
+            raise RunStateCorruptionError("Directory change record field 'existed_before' must be a boolean.")
+        raw_application_status = data.get("application_status", FileApplicationStatus.PREPARED.value)
+        if raw_application_status not in {s.value for s in FileApplicationStatus}:
+            raise RunStateCorruptionError(
+                f"Directory change record has an unrecognized application_status {raw_application_status!r}."
+            )
+        raw_rollback_status = data.get("rollback_status", RollbackStatus.NOT_APPLICABLE.value)
+        if raw_rollback_status not in {s.value for s in RollbackStatus}:
+            raise RunStateCorruptionError(
+                f"Directory change record has an unrecognized rollback_status {raw_rollback_status!r}."
+            )
+        return DirectoryChangeRecord(
+            relative_path=relative_path,
+            existed_before=existed_before,
+            application_status=FileApplicationStatus(raw_application_status),
+            rollback_status=RollbackStatus(raw_rollback_status),
+        )
+
+
 _MAX_CAPTURED_COMMAND_OUTPUT_CHARS = 200_000
 
 _COMMAND_RESULT_KEYS: frozenset[str] = frozenset(
@@ -385,6 +453,7 @@ _RUN_STEP_STATE_KEYS: frozenset[str] = frozenset(
         "command_requires_replan",
         "command_result",
         "file_changes",
+        "directory_changes",
     }
 )
 
@@ -416,6 +485,7 @@ class RunStepState:
     command_requires_replan: bool = False
     command_result: CommandResult | None = None
     file_changes: tuple[FileChangeRecord, ...] = ()
+    directory_changes: tuple[DirectoryChangeRecord, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -429,6 +499,7 @@ class RunStepState:
             "command_requires_replan": self.command_requires_replan,
             "command_result": self.command_result.to_dict() if self.command_result is not None else None,
             "file_changes": [f.to_dict() for f in self.file_changes],
+            "directory_changes": [d.to_dict() for d in self.directory_changes],
         }
 
     @staticmethod
@@ -485,6 +556,11 @@ class RunStepState:
             raise RunStateCorruptionError(f"Run step state '{step_id}' field 'file_changes' must be a list.")
         file_changes = tuple(FileChangeRecord.from_dict(item) for item in raw_file_changes)
 
+        raw_directory_changes = data.get("directory_changes", [])
+        if not isinstance(raw_directory_changes, list):
+            raise RunStateCorruptionError(f"Run step state '{step_id}' field 'directory_changes' must be a list.")
+        directory_changes = tuple(DirectoryChangeRecord.from_dict(item) for item in raw_directory_changes)
+
         return RunStepState(
             step_id=step_id,
             status=StepStatus(raw_status),
@@ -496,6 +572,7 @@ class RunStepState:
             command_requires_replan=command_requires_replan,
             command_result=command_result,
             file_changes=file_changes,
+            directory_changes=directory_changes,
         )
 
 

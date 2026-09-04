@@ -35,6 +35,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
+from orch.decision_kind import DecisionKind
 from orch.errors import InvalidManagerDecisionError
 
 _ALLOWED_KEYS: frozenset[str] = frozenset(
@@ -60,6 +61,14 @@ class ManagerDecisionType(str, Enum):
     GOAL_COMPLETE = "goal_complete"
     NEEDS_HUMAN_INPUT = "needs_human_input"
     CANNOT_PROCEED = "cannot_proceed"
+
+
+_KIND_BY_TYPE: dict["ManagerDecisionType", DecisionKind] = {
+    ManagerDecisionType.DELEGATE_TASK: DecisionKind.DELEGATE,
+    ManagerDecisionType.GOAL_COMPLETE: DecisionKind.COMPLETE,
+    ManagerDecisionType.NEEDS_HUMAN_INPUT: DecisionKind.NEEDS_HUMAN_INPUT,
+    ManagerDecisionType.CANNOT_PROCEED: DecisionKind.CANNOT_PROCEED,
+}
 
 
 @dataclass(frozen=True)
@@ -93,6 +102,15 @@ class ManagerDecision:
     relevant_constraints: tuple[str, ...] = ()
     questions: tuple[str, ...] = ()
     reason: str = ""
+
+    @property
+    def kind(self) -> DecisionKind:
+        """Normalized shape used by `orch.orchestrator`'s shared `_drive`
+        internals -- see `orch.decision_kind` module docstring. Satisfies
+        `orch.decision_kind.ManagerDecisionLike` alongside
+        `orch.stage_decision.StageManagerDecision`.
+        """
+        return _KIND_BY_TYPE[self.decision_type]
 
     def to_dict(self) -> dict[str, object]:
         return {

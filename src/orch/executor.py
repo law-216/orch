@@ -118,7 +118,14 @@ from orch.approval_model import ApprovalRequest, ApprovalStatus, new_approval_id
 from orch.change_set_validator import validate_change_set
 from orch.command_execution import DEFAULT_COMMAND_TIMEOUT_SECONDS, execute_command_spec
 from orch.config import OrchConfig, load_config
+from orch import executor_capabilities as _executor_capabilities
+from orch.directory_application import (
+    apply_prepared_directory_creation,
+    prepare_directory_creation,
+    rollback_directory_changes,
+)
 from orch.errors import (
+    InvalidChangeSetError,
     InvalidCommandSpecError,
     PlanNotFoundError,
     PlanStateCorruptionError,
@@ -160,6 +167,7 @@ from orch.recovery_claim import (
 from orch.run_creation import create_run_from_plan, new_run_id
 from orch.run_loader import load_run
 from orch.run_model import (
+    DirectoryChangeRecord,
     FileApplicationStatus,
     FileChangeRecord,
     RollbackStatus,
@@ -194,22 +202,16 @@ LivenessChecker = Callable[[int], ProcessLiveness]
 # `financial_transaction`, etc.) has no execution contract at all yet and
 # is refused the same way. Enabling a currently-excluded action type is a
 # deliberate, future, reviewed change to this one set -- never an
-# incidental side effect of a change elsewhere.
-EXECUTOR_SUPPORTED_ACTION_TYPES: frozenset[ActionType] = frozenset(
-    {
-        ActionType.READ_FILE,
-        ActionType.CREATE_FILE,
-        ActionType.EDIT_FILE,
-        ActionType.DELETE_FILE,
-        ActionType.RUN_TESTS,
-        ActionType.RUN_BUILD,
-        ActionType.RUN_LINTER,
-    }
-)
+# incidental side effect of a change elsewhere. Now defined in
+# `orch.executor_capabilities` (re-exported here unchanged) so it can be
+# imported by prompt-building code without pulling in this module's full
+# execution/crash-recovery dependency graph -- see that module's docstring.
+EXECUTOR_SUPPORTED_ACTION_TYPES = _executor_capabilities.EXECUTOR_SUPPORTED_ACTION_TYPES
 
 _MUTATION_ACTION_TYPES: frozenset[ActionType] = frozenset(
     {ActionType.CREATE_FILE, ActionType.EDIT_FILE, ActionType.DELETE_FILE}
 )
+_DIRECTORY_ACTION_TYPES: frozenset[ActionType] = frozenset({ActionType.CREATE_DIRECTORY})
 _COMMAND_ACTION_TYPES: frozenset[ActionType] = frozenset(
     {ActionType.RUN_TESTS, ActionType.RUN_BUILD, ActionType.RUN_LINTER}
 )
@@ -233,8 +235,18 @@ class StartRefusalCode(str, Enum):
 
 @dataclass(frozen=True)
 class StartRefusal:
+    """`unsupported_action_types` is populated ONLY for
+    `StartRefusalCode.UNSUPPORTED_ACTION_TYPE` -- the exact, structured
+    `ActionType` values a step proposed that this executor does not
+    support, never just their step ids. This is what lets
+    `orch.orchestrator` feed a manager EXACT capability-gap data (see
+    `orch.orchestration_session.ExecutionSummary.unsupported_action_types`)
+    instead of a free-text sentence it would otherwise have to parse.
+    """
+
     code: StartRefusalCode
     message: str
+    unsupported_action_types: tuple[ActionType, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -341,11 +353,23 @@ def check_start_eligibility(
         step.step_id for step in persisted.plan.steps if step.proposed_action_type not in EXECUTOR_SUPPORTED_ACTION_TYPES
     )
     if unsupported_step_ids:
+        unsupported_action_types = tuple(
+            sorted(
+                {
+                    step.proposed_action_type
+                    for step in persisted.plan.steps
+                    if step.proposed_action_type not in EXECUTOR_SUPPORTED_ACTION_TYPES
+                },
+                key=lambda a: a.value,
+            )
+        )
         refusals.append(
             StartRefusal(
                 StartRefusalCode.UNSUPPORTED_ACTION_TYPE,
                 "Step(s) use action types this first executor does not support yet: "
-                f"{', '.join(unsupported_step_ids)}.",
+                f"{', '.join(unsupported_step_ids)} "
+                f"(unsupported action type(s): {', '.join(a.value for a in unsupported_action_types)}).",
+                unsupported_action_types=unsupported_action_types,
             )
         )
 
@@ -488,6 +512,11 @@ class _RunExecutionContext:
     change_generation_timeout_seconds: float
     max_context_bytes: int
     applied_file_changes: list = dataclasses.field(default_factory=list)
+    # (step_id, DirectoryChangeRecord) pairs for every directory this run
+    # has journaled (created OR found already existing) so far, in
+    # creation/preparation order -- mirrors `applied_file_changes` exactly,
+    # see `_rollback_and_merge`.
+    applied_directory_changes: list = dataclasses.field(default_factory=list)
 
     def save(self) -> None:
         save_run(self.loaded.orch_dir, self.run)
@@ -596,6 +625,40 @@ def _execute_mutation_step(context: _RunExecutionContext, plan: ProjectPlan, ste
     context.expected_fingerprint = compute_snapshot_fingerprint(fresh_snapshot, loaded.profile)
 
 
+def _execute_directory_step(context: _RunExecutionContext, step: PlanStep) -> None:
+    """`create_directory` -- deterministic, Orch-only, exactly like
+    `_execute_read_step`: no AI call, no `ChangeSet`. Uses
+    `orch.directory_application`'s prepare-then-durably-persist-then-apply
+    discipline, mirroring `_execute_mutation_step`'s journal ordering
+    exactly (see module docstring "DURABLE PRE-MUTATION JOURNAL"): the
+    `PREPARED` `DirectoryChangeRecord`s are saved via `context.save()`
+    BEFORE any `mkdir` call.
+    """
+    loaded = context.loaded
+    _check_fingerprint(loaded, context.expected_fingerprint)
+
+    prepare_result = prepare_directory_creation(loaded.root, step.target_paths)
+    if not prepare_result.success:
+        raise _StepExecutionFailed(prepare_result.error_message)
+
+    context.run = _mark_step(context.run, step.step_id, directory_changes=prepare_result.directory_changes)
+    context.save()
+
+    apply_result = apply_prepared_directory_creation(loaded.root, prepare_result.directory_changes)
+    context.run = _mark_step(context.run, step.step_id, directory_changes=apply_result.directory_changes)
+    context.save()
+
+    if not apply_result.success:
+        raise _StepExecutionFailed(apply_result.error_message)
+
+    context.applied_directory_changes.extend((step.step_id, record) for record in apply_result.directory_changes)
+    context.run = _mark_step(context.run, step.step_id, status=StepStatus.SUCCEEDED, completed_at=_utc_now_iso())
+    context.save()
+
+    fresh_snapshot = build_project_snapshot(loaded.root)
+    context.expected_fingerprint = compute_snapshot_fingerprint(fresh_snapshot, loaded.profile)
+
+
 def _execute_command_step(context: _RunExecutionContext, step: PlanStep) -> None:
     loaded = context.loaded
     _check_fingerprint(loaded, context.expected_fingerprint)
@@ -620,26 +683,54 @@ def _execute_command_step(context: _RunExecutionContext, step: PlanStep) -> None
 
 
 def _rollback_and_merge(context: _RunExecutionContext) -> bool:
-    """Roll back every file this run successfully applied, merge the updated
-    `FileChangeRecord`s back onto their owning steps, and return whether
-    any individual rollback FAILED (never claim success if one did).
+    """Roll back every file this run successfully applied, THEN every
+    directory this run journaled, merge the updated records back onto
+    their owning steps, and return whether any individual rollback FAILED
+    (never claim success if one did).
+
+    ORDER MATTERS: files are rolled back FIRST, directories SECOND -- see
+    `orch.directory_application`'s module docstring "ORDERING (creation)".
+    `rollback_directory_changes` itself processes `context.applied_directory_changes`
+    in reverse (leaf-to-root) order internally, so by the time a directory
+    this run created is checked for emptiness, any file this run created
+    inside it (necessarily a LATER step, and therefore already undone by
+    the file pass above) is already gone -- a directory left non-empty at
+    that point genuinely has content Orch did not itself create, and is
+    correctly left alone (`RollbackStatus.FAILED`, never `rmtree`).
     """
-    if not context.applied_file_changes:
-        return False
+    any_failed = False
 
-    records = tuple(record for _, record in context.applied_file_changes)
-    rolled_back = rollback_file_changes(context.loaded.root, records)
+    if context.applied_file_changes:
+        file_records = tuple(record for _, record in context.applied_file_changes)
+        rolled_back_files = rollback_file_changes(context.loaded.root, file_records)
 
-    by_step: dict[str, list[FileChangeRecord]] = {}
-    for (step_id, _), updated in zip(context.applied_file_changes, rolled_back):
-        by_step.setdefault(step_id, []).append(updated)
+        by_step: dict[str, list[FileChangeRecord]] = {}
+        for (step_id, _), updated in zip(context.applied_file_changes, rolled_back_files):
+            by_step.setdefault(step_id, []).append(updated)
 
-    run = context.run
-    for step_id, step_records in by_step.items():
-        run = _mark_step(run, step_id, file_changes=tuple(step_records))
-    context.run = run
+        run = context.run
+        for step_id, step_records in by_step.items():
+            run = _mark_step(run, step_id, file_changes=tuple(step_records))
+        context.run = run
 
-    return any(record.rollback_status == RollbackStatus.FAILED for record in rolled_back)
+        any_failed = any_failed or any(r.rollback_status == RollbackStatus.FAILED for r in rolled_back_files)
+
+    if context.applied_directory_changes:
+        directory_records = tuple(record for _, record in context.applied_directory_changes)
+        rolled_back_dirs = rollback_directory_changes(context.loaded.root, directory_records)
+
+        by_step_dirs: dict[str, list[DirectoryChangeRecord]] = {}
+        for (step_id, _), updated in zip(context.applied_directory_changes, rolled_back_dirs):
+            by_step_dirs.setdefault(step_id, []).append(updated)
+
+        run = context.run
+        for step_id, step_records in by_step_dirs.items():
+            run = _mark_step(run, step_id, directory_changes=tuple(step_records))
+        context.run = run
+
+        any_failed = any_failed or any(r.rollback_status == RollbackStatus.FAILED for r in rolled_back_dirs)
+
+    return any_failed
 
 
 def _finish_with_failure(context: _RunExecutionContext, message: str) -> RunRecord:
@@ -829,6 +920,8 @@ def _run_step_loop(context: _RunExecutionContext, plan: ProjectPlan, execution_o
                 context.save()
             elif action in _MUTATION_ACTION_TYPES:
                 _execute_mutation_step(context, plan, step)
+            elif action in _DIRECTORY_ACTION_TYPES:
+                _execute_directory_step(context, step)
             elif action in _COMMAND_ACTION_TYPES:
                 _execute_command_step(context, step)
             else:  # pragma: no cover -- excluded by check_start_eligibility before a run ever starts
@@ -1402,6 +1495,28 @@ def _rollback_run_for_rejection(loaded: LoadedProject, run: RunRecord, rejected_
         for step_id, step_records in by_step.items():
             updated_run = _mark_step(updated_run, step_id, file_changes=tuple(step_records))
         for record in rolled_back:
+            if record.rollback_status == RollbackStatus.COMPLETED:
+                rolled_back_paths.append(record.relative_path)
+            elif record.rollback_status == RollbackStatus.FAILED:
+                manual_attention_paths.append(record.relative_path)
+
+    # Directories are rolled back SECOND, after every file -- see
+    # `orch.executor._rollback_and_merge`'s identical ordering rationale.
+    applied_dirs: list[tuple[str, DirectoryChangeRecord]] = [
+        (step.step_id, record)
+        for step in updated_run.steps
+        for record in step.directory_changes
+        if record.application_status == FileApplicationStatus.APPLIED and not record.existed_before
+    ]
+    if applied_dirs:
+        dir_records = tuple(record for _, record in applied_dirs)
+        rolled_back_dirs = rollback_directory_changes(loaded.root, dir_records)
+        by_step_dirs: dict[str, list[DirectoryChangeRecord]] = {}
+        for (step_id, _), updated in zip(applied_dirs, rolled_back_dirs):
+            by_step_dirs.setdefault(step_id, []).append(updated)
+        for step_id, step_records in by_step_dirs.items():
+            updated_run = _mark_step(updated_run, step_id, directory_changes=tuple(step_records))
+        for record in rolled_back_dirs:
             if record.rollback_status == RollbackStatus.COMPLETED:
                 rolled_back_paths.append(record.relative_path)
             elif record.rollback_status == RollbackStatus.FAILED:

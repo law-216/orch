@@ -34,11 +34,26 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 
-from orch.errors import InvalidManagerDecisionError, OrchestrationStateCorruptionError, ProjectProfileCorruptionError
+from orch.errors import (
+    InvalidManagerDecisionError,
+    InvalidStageManagerDecisionError,
+    OrchestrationStateCorruptionError,
+    ProjectProfileCorruptionError,
+)
 from orch.manager_decision import ManagerDecision, parse_manager_decision
 from orch.project_profile import HumanAnswer
+from orch.stage_decision import StageManagerDecision, parse_stage_manager_decision
 from orch.worker_result import WorkerResult
 from orch.worker_task import WorkerTask
+
+# The two closed decision schemas `OrchestrationSession.manager_decisions`
+# may contain -- see `orch.decision_kind` module docstring "SHARED DRIVE,
+# DISTINCT DECISION SCHEMAS". A session's `decision_schema` field picks
+# which one `from_dict` parses every entry as; the two are NEVER mixed
+# within one session.
+DECISION_SCHEMA_FREEFORM = "freeform"
+DECISION_SCHEMA_STAGE = "stage"
+_DECISION_SCHEMAS: frozenset[str] = frozenset({DECISION_SCHEMA_FREEFORM, DECISION_SCHEMA_STAGE})
 
 ORCHESTRATION_STATE_SCHEMA_VERSION = 1
 
@@ -80,6 +95,21 @@ class OrchestrationStatus(str, Enum):
     WAITING_FOR_PROVIDER = "waiting_for_provider"
     ITERATION_LIMIT_REACHED = "iteration_limit_reached"
     DUPLICATE_TASK_DETECTED = "duplicate_task_detected"
+    # Stage-mode analogues of GOAL_ALREADY_COMPLETE/CYCLE_COMPLETE -- see
+    # `orch.stage_decision` module docstring. A session only ever reaches
+    # these when `decision_schema == DECISION_SCHEMA_STAGE`; a freeform
+    # session never produces them, and a stage session never produces
+    # GOAL_ALREADY_COMPLETE/CYCLE_COMPLETE -- `orch.orchestrator._drive`
+    # picks the pair based on `_DriveEnv.decision_schema`, never both.
+    STAGE_ALREADY_COMPLETE = "stage_already_complete"
+    STAGE_CYCLE_COMPLETE = "stage_cycle_complete"
+    # Shared by both modes -- see `orch.orchestrator`'s "BOUNDED CAPABILITY
+    # BLOCKING": the SAME unsupported capability was needed on two
+    # consecutive iterations; Orch stops rather than asking the manager a
+    # third time. Not resumable -- retrying the identical stuck session
+    # cannot help; a human must address the missing capability (or the
+    # goal/stage itself) and start fresh.
+    BLOCKED_CAPABILITY = "blocked_capability"
 
     @property
     def is_resumable(self) -> bool:
@@ -136,6 +166,7 @@ class OrchestrationEventType(str, Enum):
     HUMAN_INPUT_RECEIVED = "human_input_received"
     ITERATION_LIMIT_REACHED = "iteration_limit_reached"
     DUPLICATE_TASK_STOPPED = "duplicate_task_stopped"
+    CAPABILITY_BLOCKED = "capability_blocked"
     # See `orch.providers.codex_account.NoPaidFallbackContext` / `orch
     # orchestrate --confirm-auto-reload-off`: recorded ONCE, at the start
     # of a drive that received this flag, so a human confirmation is
@@ -267,6 +298,7 @@ _SUMMARY_ALLOWED_KEYS: frozenset[str] = frozenset(
         "approvals_encountered",
         "unresolved_issues",
         "refusal_reasons",
+        "unsupported_action_types",
     }
 )
 
@@ -282,6 +314,14 @@ class ExecutionSummary:
     before creating any `RunRecord` (see `refusal_reasons`) -- there is
     nothing to reference in that case. `command_outcomes` is a short
     `"argv -- passed/failed"`-style list, never raw stdout/stderr.
+
+    `unsupported_action_types` is populated ONLY when a refusal was
+    `orch.executor.StartRefusalCode.UNSUPPORTED_ACTION_TYPE` -- the exact
+    `orch.permissions.ActionType.value` strings the plan proposed that the
+    executor does not support (see this milestone's "structured executor
+    capability propagation"). A manager evaluating this summary sees
+    EXACTLY which capability was missing, never a free-text sentence it
+    would have to parse.
     """
 
     run_id: str | None
@@ -292,6 +332,7 @@ class ExecutionSummary:
     approvals_encountered: tuple[str, ...] = ()
     unresolved_issues: tuple[str, ...] = ()
     refusal_reasons: tuple[str, ...] = ()
+    unsupported_action_types: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -303,6 +344,7 @@ class ExecutionSummary:
             "approvals_encountered": list(self.approvals_encountered),
             "unresolved_issues": list(self.unresolved_issues),
             "refusal_reasons": list(self.refusal_reasons),
+            "unsupported_action_types": list(self.unsupported_action_types),
         }
 
     @staticmethod
@@ -339,6 +381,7 @@ class ExecutionSummary:
             approvals_encountered=_string_tuple("approvals_encountered"),
             unresolved_issues=_string_tuple("unresolved_issues"),
             refusal_reasons=_string_tuple("refusal_reasons"),
+            unsupported_action_types=_string_tuple("unsupported_action_types"),
         )
 
 
@@ -377,6 +420,8 @@ _ITERATION_ALLOWED_KEYS: frozenset[str] = frozenset(
         "started_at",
         "updated_at",
         "execution_refusal_reasons",
+        "execution_refusal_codes",
+        "unsupported_action_types",
     }
 )
 
@@ -419,6 +464,19 @@ class IterationRecord:
     started_at: str = ""
     updated_at: str = ""
     execution_refusal_reasons: tuple[str, ...] | None = None
+    # `orch.executor.StartRefusalCode` values for this iteration's
+    # execution refusal(s), if any -- `None` exactly when
+    # `execution_refusal_reasons` is `None`. Lets `orch.orchestrator`
+    # detect a specific refusal CODE (e.g. `unsupported_action_type`)
+    # reliably, without string-matching `execution_refusal_reasons`.
+    execution_refusal_codes: tuple[str, ...] | None = None
+    # `orch.permissions.ActionType.value` strings this iteration's refusal
+    # was about, populated ONLY when `execution_refusal_codes` contains
+    # `"unsupported_action_type"` -- see this milestone's "BOUNDED
+    # CAPABILITY BLOCKING": two consecutive iterations whose
+    # `unsupported_action_types` sets intersect trigger
+    # `OrchestrationStatus.BLOCKED_CAPABILITY` instead of a third manager call.
+    unsupported_action_types: tuple[str, ...] | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -431,6 +489,12 @@ class IterationRecord:
             "updated_at": self.updated_at,
             "execution_refusal_reasons": (
                 list(self.execution_refusal_reasons) if self.execution_refusal_reasons is not None else None
+            ),
+            "execution_refusal_codes": (
+                list(self.execution_refusal_codes) if self.execution_refusal_codes is not None else None
+            ),
+            "unsupported_action_types": (
+                list(self.unsupported_action_types) if self.unsupported_action_types is not None else None
             ),
         }
 
@@ -462,15 +526,17 @@ class IterationRecord:
                 raise OrchestrationStateCorruptionError(f"Iteration record field '{key}' must be a string or null.")
             return value
 
-        raw_refusal_reasons = data.get("execution_refusal_reasons")
-        if raw_refusal_reasons is not None:
-            if not isinstance(raw_refusal_reasons, list) or not all(isinstance(item, str) for item in raw_refusal_reasons):
-                raise OrchestrationStateCorruptionError(
-                    "Iteration record field 'execution_refusal_reasons' must be a list of strings or null."
-                )
-            execution_refusal_reasons: tuple[str, ...] | None = tuple(raw_refusal_reasons)
-        else:
-            execution_refusal_reasons = None
+        def _optional_string_tuple(key: str) -> tuple[str, ...] | None:
+            raw = data.get(key)
+            if raw is None:
+                return None
+            if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+                raise OrchestrationStateCorruptionError(f"Iteration record field '{key}' must be a list of strings or null.")
+            return tuple(raw)
+
+        execution_refusal_reasons = _optional_string_tuple("execution_refusal_reasons")
+        execution_refusal_codes = _optional_string_tuple("execution_refusal_codes")
+        unsupported_action_types = _optional_string_tuple("unsupported_action_types")
 
         return IterationRecord(
             iteration_number=iteration_number,
@@ -481,6 +547,8 @@ class IterationRecord:
             started_at=_string("started_at", required=False),
             updated_at=_string("updated_at", required=False),
             execution_refusal_reasons=execution_refusal_reasons,
+            execution_refusal_codes=execution_refusal_codes,
+            unsupported_action_types=unsupported_action_types,
         )
 
 
@@ -537,6 +605,40 @@ class ProviderWaitInfo:
         )
 
 
+_ROADMAP_STAGE_REF_ALLOWED_KEYS: frozenset[str] = frozenset({"roadmap_run_id", "stage_id"})
+
+
+@dataclass(frozen=True)
+class RoadmapStageRef:
+    """A durable back-reference from a stage-mode `OrchestrationSession` to
+    the roadmap run/stage that created it -- purely informational (e.g.
+    for a GUI to navigate from a session to its owning roadmap run); NEVER
+    consulted by `orch.orchestrator._drive` for control flow, which is why
+    it is safe for this to be `None` for every freeform session.
+    """
+
+    roadmap_run_id: str
+    stage_id: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {"roadmap_run_id": self.roadmap_run_id, "stage_id": self.stage_id}
+
+    @staticmethod
+    def from_dict(data: object) -> "RoadmapStageRef":
+        if not isinstance(data, dict):
+            raise OrchestrationStateCorruptionError(f"Malformed roadmap stage ref: {data!r}")
+        unexpected = sorted(set(data.keys()) - _ROADMAP_STAGE_REF_ALLOWED_KEYS)
+        if unexpected:
+            raise OrchestrationStateCorruptionError(f"Unexpected field(s) in roadmap stage ref: {', '.join(unexpected)}.")
+        roadmap_run_id = data.get("roadmap_run_id")
+        if not isinstance(roadmap_run_id, str) or not roadmap_run_id:
+            raise OrchestrationStateCorruptionError("Roadmap stage ref is missing a non-empty 'roadmap_run_id'.")
+        stage_id = data.get("stage_id")
+        if not isinstance(stage_id, str) or not stage_id:
+            raise OrchestrationStateCorruptionError("Roadmap stage ref is missing a non-empty 'stage_id'.")
+        return RoadmapStageRef(roadmap_run_id=roadmap_run_id, stage_id=stage_id)
+
+
 _SESSION_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "orchestration_id",
@@ -549,6 +651,8 @@ _SESSION_ALLOWED_KEYS: frozenset[str] = frozenset(
         "updated_at",
         "current_iteration",
         "max_iterations",
+        "decision_schema",
+        "roadmap_stage_ref",
         "manager_decisions",
         "worker_tasks",
         "worker_results",
@@ -581,7 +685,12 @@ class OrchestrationSession:
     updated_at: str
     current_iteration: int = 0
     max_iterations: int = DEFAULT_MAX_ITERATIONS
-    manager_decisions: tuple[ManagerDecision, ...] = ()
+    # `DECISION_SCHEMA_FREEFORM` (default) or `DECISION_SCHEMA_STAGE` --
+    # see module docstring above `_DECISION_SCHEMAS`. Fixed at session
+    # creation; never changes over a session's lifetime.
+    decision_schema: str = DECISION_SCHEMA_FREEFORM
+    roadmap_stage_ref: RoadmapStageRef | None = None
+    manager_decisions: tuple[ManagerDecision | StageManagerDecision, ...] = ()
     worker_tasks: tuple[WorkerTask, ...] = ()
     worker_results: tuple[WorkerResult, ...] = ()
     plan_ids: tuple[str, ...] = ()
@@ -617,6 +726,8 @@ class OrchestrationSession:
             "updated_at": self.updated_at,
             "current_iteration": self.current_iteration,
             "max_iterations": self.max_iterations,
+            "decision_schema": self.decision_schema,
+            "roadmap_stage_ref": self.roadmap_stage_ref.to_dict() if self.roadmap_stage_ref is not None else None,
             "manager_decisions": [d.to_dict() for d in self.manager_decisions],
             "worker_tasks": [t.to_dict() for t in self.worker_tasks],
             "worker_results": [r.to_dict() for r in self.worker_results],
@@ -676,12 +787,26 @@ class OrchestrationSession:
         if not isinstance(raw_status, str) or raw_status not in {s.value for s in OrchestrationStatus}:
             raise OrchestrationStateCorruptionError(f"Orchestration session has an unrecognized status {raw_status!r}.")
 
+        raw_decision_schema = data.get("decision_schema", DECISION_SCHEMA_FREEFORM)
+        if not isinstance(raw_decision_schema, str) or raw_decision_schema not in _DECISION_SCHEMAS:
+            raise OrchestrationStateCorruptionError(
+                f"Orchestration session has an unrecognized decision_schema {raw_decision_schema!r}."
+            )
+
+        raw_roadmap_stage_ref = data.get("roadmap_stage_ref")
+        roadmap_stage_ref = RoadmapStageRef.from_dict(raw_roadmap_stage_ref) if raw_roadmap_stage_ref is not None else None
+
         raw_decisions = data.get("manager_decisions", [])
         if not isinstance(raw_decisions, list):
             raise OrchestrationStateCorruptionError("Orchestration session field 'manager_decisions' must be a list.")
         try:
-            manager_decisions = tuple(parse_manager_decision(d) for d in raw_decisions)
-        except InvalidManagerDecisionError as exc:
+            if raw_decision_schema == DECISION_SCHEMA_STAGE:
+                manager_decisions: tuple[ManagerDecision | StageManagerDecision, ...] = tuple(
+                    parse_stage_manager_decision(d) for d in raw_decisions
+                )
+            else:
+                manager_decisions = tuple(parse_manager_decision(d) for d in raw_decisions)
+        except (InvalidManagerDecisionError, InvalidStageManagerDecisionError) as exc:
             raise OrchestrationStateCorruptionError(f"Orchestration session has a malformed manager decision: {exc}") from exc
 
         raw_tasks = data.get("worker_tasks", [])
@@ -731,6 +856,8 @@ class OrchestrationSession:
             updated_at=_string("updated_at"),
             current_iteration=_int("current_iteration"),
             max_iterations=_int("max_iterations"),
+            decision_schema=raw_decision_schema,
+            roadmap_stage_ref=roadmap_stage_ref,
             manager_decisions=manager_decisions,
             worker_tasks=worker_tasks,
             worker_results=worker_results,
@@ -755,6 +882,8 @@ def new_orchestration_session(
     project_root: str,
     original_goal: str,
     max_iterations: int = DEFAULT_MAX_ITERATIONS,
+    decision_schema: str = DECISION_SCHEMA_FREEFORM,
+    roadmap_stage_ref: RoadmapStageRef | None = None,
 ) -> OrchestrationSession:
     """`orchestration_id`, when given, is used VERBATIM instead of
     generating a fresh one -- this is how `orch.orchestrator.run_orchestration_cycle`
@@ -762,6 +891,10 @@ def new_orchestration_session(
     exact ID) BEFORE ever constructing/persisting the session itself, so a
     claim failure never leaves a session behind at all (see that
     function's docstring "ORCHESTRATION-SESSION CONCURRENCY CLAIM").
+
+    `decision_schema`/`roadmap_stage_ref` are set by
+    `orch.roadmap_orchestrator` for a stage-driven session; every freeform
+    caller leaves them at their defaults.
     """
     now = _utc_now_iso()
     return OrchestrationSession(
@@ -774,4 +907,6 @@ def new_orchestration_session(
         created_at=now,
         updated_at=now,
         max_iterations=max_iterations,
+        decision_schema=decision_schema,
+        roadmap_stage_ref=roadmap_stage_ref,
     )

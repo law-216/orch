@@ -244,6 +244,7 @@ from orch.recovery_claim import (
 )
 from orch.run_loader import load_run
 from orch.run_model import (
+    DirectoryChangeRecord,
     FileApplicationStatus,
     FileChangeRecord,
     RollbackStatus,
@@ -611,6 +612,100 @@ def _recover_one_file(project_root: Path, orch_dir: Path, run_id: str, record: F
 
 
 # ---------------------------------------------------------------------------
+# Per-directory recovery -- see `orch.directory_application` module
+# docstring and this module's own "CONSERVATIVE PER-FILE SAFETY", extended
+# for `create_directory` steps.
+# ---------------------------------------------------------------------------
+
+
+class _DirRecoveryOutcome(str, Enum):
+    ALREADY_RESOLVED = "already_resolved"
+    RECOVERED = "recovered"
+    MANUAL_ATTENTION = "manual_attention"
+
+
+@dataclass(frozen=True)
+class _DirRecoveryResult:
+    record: DirectoryChangeRecord
+    outcome: _DirRecoveryOutcome
+    detail: str = ""
+
+
+def _dir_already_resolved(record: DirectoryChangeRecord, *, detail: str) -> _DirRecoveryResult:
+    return _DirRecoveryResult(
+        record=dataclasses.replace(record, rollback_status=RollbackStatus.COMPLETED),
+        outcome=_DirRecoveryOutcome.ALREADY_RESOLVED,
+        detail=detail,
+    )
+
+
+def _dir_recovered(record: DirectoryChangeRecord) -> _DirRecoveryResult:
+    return _DirRecoveryResult(
+        record=dataclasses.replace(record, rollback_status=RollbackStatus.COMPLETED),
+        outcome=_DirRecoveryOutcome.RECOVERED,
+    )
+
+
+def _dir_manual_attention(record: DirectoryChangeRecord, *, detail: str) -> _DirRecoveryResult:
+    return _DirRecoveryResult(
+        record=dataclasses.replace(record, rollback_status=RollbackStatus.FAILED),
+        outcome=_DirRecoveryOutcome.MANUAL_ATTENTION,
+        detail=detail,
+    )
+
+
+def _recover_one_directory(project_root: Path, record: DirectoryChangeRecord) -> _DirRecoveryResult:
+    """Reconcile one `DirectoryChangeRecord` for an interrupted run --
+    mirrors `_recover_one_file`'s dispatch, but for directories.
+
+    A record that never reached `APPLIED` (still `PREPARED` -- a crash
+    happened between the durable pre-mutation journal write and the actual
+    `mkdir` call) is left exactly alone: Orch never successfully created
+    it, so there is nothing to undo (see `orch.directory_application`'s
+    "PREPARE" phase and this module's identical rule for `FileChangeRecord`).
+
+    `existed_before=True` is NEVER touched, unconditionally, regardless of
+    `application_status` or current filesystem state -- Orch did not
+    create this directory, so recovery must never remove it (see
+    `orch.directory_application`'s "IDEMPOTENT, NEVER DESTRUCTIVE").
+
+    Otherwise (Orch created it, `APPLIED`): absent -> already resolved;
+    empty -> recovered (removed, undoing the creation exactly like an
+    interrupted run's other mutations); non-empty -> manual attention,
+    NEVER `rmtree` -- something (a later step's file not yet reconciled at
+    the time this is called, or external content) is inside it. See
+    `_recover_applied_files`'s two-pass ordering for why the file pass
+    always runs first, so a "later step's file" case is already resolved
+    by the time this executes in the normal path.
+    """
+    if record.application_status != FileApplicationStatus.APPLIED:
+        return _dir_already_resolved(record, detail="never applied")
+    if record.rollback_status == RollbackStatus.COMPLETED:
+        return _dir_already_resolved(record, detail="already completed")
+    if record.existed_before:
+        return _dir_already_resolved(record, detail="Orch did not create this directory")
+
+    target = _validate_recovery_target(project_root, record.relative_path)
+    if target is None:
+        return _dir_manual_attention(record, detail="path is no longer safe to operate on")
+
+    if target.is_symlink():
+        return _dir_manual_attention(record, detail="a symlink now exists at this path")
+    if not target.exists():
+        return _dir_already_resolved(record, detail="already absent")
+    if not target.is_dir():
+        return _dir_manual_attention(record, detail="a non-directory now exists at this path")
+
+    try:
+        if any(target.iterdir()):
+            return _dir_manual_attention(record, detail="directory is not empty; will not remove its content")
+        target.rmdir()
+    except OSError as exc:
+        return _dir_manual_attention(record, detail=f"could not remove directory: {exc}")
+    return _dir_recovered(record)
+
+
+# ---------------------------------------------------------------------------
 # Run-level orchestration
 # ---------------------------------------------------------------------------
 
@@ -622,6 +717,15 @@ def _utc_now_iso() -> str:
 def _replace_step_file_changes(run: RunRecord, step_id: str, file_changes: tuple[FileChangeRecord, ...]) -> RunRecord:
     new_steps = tuple(
         dataclasses.replace(s, file_changes=file_changes) if s.step_id == step_id else s for s in run.steps
+    )
+    return dataclasses.replace(run, steps=new_steps)
+
+
+def _replace_step_directory_changes(
+    run: RunRecord, step_id: str, directory_changes: tuple[DirectoryChangeRecord, ...]
+) -> RunRecord:
+    new_steps = tuple(
+        dataclasses.replace(s, directory_changes=directory_changes) if s.step_id == step_id else s for s in run.steps
     )
     return dataclasses.replace(run, steps=new_steps)
 
@@ -699,12 +803,24 @@ def _release_lock_if_owned(loaded: LoadedProject, run_id: str, lock: ExecutionLo
 
 
 def _applied_paths_needing_recovery(run: RunRecord) -> tuple[str, ...]:
-    return tuple(
+    file_paths = (
         record.relative_path
         for step in run.steps
         for record in step.file_changes
         if record.application_status == FileApplicationStatus.APPLIED and record.rollback_status != RollbackStatus.COMPLETED
     )
+    # `existed_before=True` directory records are never recovery targets --
+    # see `_recover_one_directory` -- so they never make a run "look like"
+    # it needs directory recovery on their own.
+    dir_paths = (
+        record.relative_path
+        for step in run.steps
+        for record in step.directory_changes
+        if record.application_status == FileApplicationStatus.APPLIED
+        and not record.existed_before
+        and record.rollback_status != RollbackStatus.COMPLETED
+    )
+    return tuple(file_paths) + tuple(dir_paths)
 
 
 def _has_failed_rollback_evidence(run: RunRecord) -> bool:
@@ -820,6 +936,41 @@ def _recover_applied_files(loaded: LoadedProject, run: RunRecord, lock: Executio
                 manual.append(record.relative_path)
         if changed:
             current_run = _replace_step_file_changes(current_run, step.step_id, tuple(new_records))
+            save_run(loaded.orch_dir, current_run)
+
+    # DIRECTORY PASS -- deliberately AFTER every file above, and in GLOBAL
+    # REVERSE creation order (steps in their recorded execution order,
+    # flattened across the whole run, then reversed) -- see
+    # `orch.directory_application`'s "ORDERING (creation)" and
+    # `_recover_one_directory`'s docstring. This guarantees that by the
+    # time a directory's emptiness is checked, any file a LATER step
+    # created inside it has already been reconciled by the file pass
+    # above, and any NESTED directory created after it (necessarily
+    # processed earlier in this reversed pass) has already been removed
+    # if it was safe to do so. Persisted after EVERY individual directory
+    # decision, not batched -- mirrors this module's "DURABLE, INCREMENTAL
+    # PERSISTENCE" for files, at even finer granularity (safe: a directory
+    # decision is cheap and independent of its siblings once file recovery
+    # already completed).
+    per_step_dirs: dict[str, list[DirectoryChangeRecord]] = {
+        step.step_id: list(step.directory_changes) for step in current_run.steps if step.directory_changes
+    }
+    flattened: list[tuple[str, int, DirectoryChangeRecord]] = [
+        (step_id, i, record) for step_id, records in per_step_dirs.items() for i, record in enumerate(records)
+    ]
+    for step_id, i, record in reversed(flattened):
+        if record.application_status != FileApplicationStatus.APPLIED:
+            continue
+        result = _recover_one_directory(loaded.root, record)
+        if result.outcome == _DirRecoveryOutcome.RECOVERED:
+            recovered.append(record.relative_path)
+        elif result.outcome == _DirRecoveryOutcome.ALREADY_RESOLVED:
+            already.append(record.relative_path)
+        else:
+            manual.append(record.relative_path)
+        if result.record != record:
+            per_step_dirs[step_id][i] = result.record
+            current_run = _replace_step_directory_changes(current_run, step_id, tuple(per_step_dirs[step_id]))
             save_run(loaded.orch_dir, current_run)
 
     if interrupted:

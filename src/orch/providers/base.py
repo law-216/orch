@@ -20,6 +20,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
 
+from orch.permissions import ActionType
 from orch.plan_model import ProjectPlan
 from orch.project_analysis import ProjectAnalysis
 from orch.project_profile import HumanAnswer, ProjectProfile
@@ -127,6 +128,18 @@ class PlanRequest:
     snapshot: ProjectSnapshot
     timeout_seconds: float = 120.0
     advisory_decomposition: str = ""
+    # OPTIONAL, `None` by default -- when a caller (see `orch.orchestrator`,
+    # both freeform and roadmap modes) knows the plan will actually be
+    # EXECUTED, it supplies the executor's real capability manifest (see
+    # `orch.executor_capabilities.EXECUTOR_SUPPORTED_ACTION_TYPES`) here so
+    # `orch.providers.prompt.build_planning_prompt` can advertise ONLY
+    # those action types instead of the full `orch.permissions.ActionType`
+    # vocabulary -- see that module's "SUPPORTED ACTION TYPES" for why this
+    # directly addresses a worker repeatedly proposing action types the
+    # executor refuses at execution time. `None` (a plain `orch plan` call,
+    # never executed automatically) preserves today's full-vocabulary
+    # prompt text byte-for-byte.
+    supported_action_types: frozenset[ActionType] | None = None
 
 
 @dataclass(frozen=True)

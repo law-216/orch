@@ -258,6 +258,14 @@ _MUTATION_ACTION_TYPES: frozenset[ActionType] = frozenset(
     }
 )
 
+# `create_directory` is deliberately NOT in `_MUTATION_ACTION_TYPES`: it
+# has no file content and is derived separately via
+# `ProjectPlan.directories_to_create` -- see that property. Not
+# command-bearing either (see `COMMAND_BEARING_ACTION_TYPES` above): a v2
+# `create_directory` step carries no `command_spec`, only `target_paths`,
+# exactly like `read_file`.
+_DIRECTORY_ACTION_TYPES: frozenset[ActionType] = frozenset({ActionType.CREATE_DIRECTORY})
+
 
 @dataclass(frozen=True)
 class PlanStep:
@@ -391,6 +399,19 @@ class ProjectPlan:
         seen: dict[str, None] = {}
         for step in self.steps:
             if step.proposed_action_type in _MUTATION_ACTION_TYPES:
+                for path in step.target_paths:
+                    seen.setdefault(path, None)
+        return tuple(seen)
+
+    @property
+    def directories_to_create(self) -> tuple[str, ...]:
+        """Project-relative paths some step proposes to create as a
+        directory -- derived from `PlanStep.proposed_action_type`/
+        `target_paths`, mirroring `files_to_change`'s derivation exactly.
+        """
+        seen: dict[str, None] = {}
+        for step in self.steps:
+            if step.proposed_action_type in _DIRECTORY_ACTION_TYPES:
                 for path in step.target_paths:
                     seen.setdefault(path, None)
         return tuple(seen)
