@@ -62,12 +62,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from orch.config import OrchConfig
+from orch.convergence import should_force_convergence_evaluation
 from orch.decision_kind import DecisionKind
-from orch.errors import RoadmapClaimHeldError, RoadmapFingerprintMismatchError
+from orch.errors import RoadmapClaimHeldError, RoadmapFingerprintMismatchError, RunNotFoundError, RunStateCorruptionError
 from orch.executor import _ClaimFailureKind, _claim_project_operation_or_refuse
 from orch.executor_capabilities import executor_capability_values
+from orch.orchestration_evidence import OrchestrationEvidence, build_orchestration_evidence
 from orch.orchestration_session import OrchestrationSession, OrchestrationStatus
 from orch.orchestration_state import load_orchestration
+from orch.question_classification import QuestionClassification
+from orch.run_loader import load_run
+from orch.stage_decision import StageManagerDecisionType
+from orch.stage_evidence import build_stage_evidence_summary, evaluate_acceptance_criteria
 from orch.orchestrator import (
     DEFAULT_MANAGER_TIMEOUT_SECONDS,
     StageDriveContext,
@@ -81,6 +87,7 @@ from orch.project_loader import LoadedProject, load_initialized_project
 from orch.providers.base import ProjectAnalyzer
 from orch.providers.manager_base import ManagerProvider
 from orch.recovery_claim import RecoveryClaim, RecoveryClaimOwnershipError, release_recovery_claim
+from orch.roadmap_evidence import build_roadmap_evidence_matrix
 from orch.roadmap_loader import load_roadmap_definition
 from orch.roadmap_model import RoadmapDefinition, roadmap_fingerprint
 from orch.roadmap_state import (
@@ -135,8 +142,21 @@ def _truncate(text: str, *, max_chars: int) -> str:
 
 def _build_stage_drive_context(roadmap: RoadmapDefinition, state: RoadmapRunState, stage_index: int) -> StageDriveContext:
     stage_run = state.stages[stage_index]
+    # Enrich each prior stage's free-text completion summary with its
+    # structured evidence digest (acceptance-criteria verification counts,
+    # files changed, tests run) -- see `orch.roadmap_evidence`'s module
+    # docstring. Kept as `tuple[str, ...]` (no signature/type ripple
+    # through `StageDriveContext`/`StageManagerGoalRequest`/
+    # `orch.providers.roadmap_prompt`'s existing `prior_stage_summaries`
+    # rendering) -- this is what lets a Final-Verification-style stage
+    # start from "here is what already happened" instead of rediscovering
+    # the whole project from scratch on every iteration.
+    matrix = build_roadmap_evidence_matrix(state)
+    digest_by_stage_id = {e.stage_id: e.render_line() for e in matrix.entries}
     prior_summaries = tuple(
-        s.completion_summary for s in state.stages[:stage_index] if s.completion_summary
+        f"{s.completion_summary} | {digest_by_stage_id[s.stage_id]}" if s.stage_id in digest_by_stage_id else s.completion_summary
+        for s in state.stages[:stage_index]
+        if s.completion_summary
     )
     prior_notes = tuple(a.outcome_note for a in stage_run.attempts if a.outcome_note)
     return StageDriveContext(
@@ -264,7 +284,54 @@ def _run_stage_attempt(
     return outcome.session
 
 
-def _advance_stage(state: RoadmapRunState, stage_index: int, session: OrchestrationSession) -> RoadmapRunState:
+def _load_runs_for_session(orch_dir, session: OrchestrationSession) -> dict[str, object]:
+    """Every `RunRecord` `session.iterations` references, keyed by
+    `run_id` -- a run that fails to load is silently skipped (mirrors
+    `orch.orchestrator._build_evidence`'s identical posture: evidence is
+    advisory, never authoritative control flow, so a broken single run
+    must never block a stage-completion or status-read call).
+    """
+    runs: dict[str, object] = {}
+    for iteration in session.iterations:
+        if iteration.run_id is None or iteration.run_id in runs:
+            continue
+        try:
+            runs[iteration.run_id] = load_run(orch_dir, iteration.run_id)
+        except (RunNotFoundError, RunStateCorruptionError):
+            continue
+    return runs
+
+
+def _build_stage_evidence_summary_for_completion(
+    orch_dir, state: RoadmapRunState, stage_index: int, session: OrchestrationSession
+) -> "object":
+    """Build this stage's durable `orch.stage_evidence.StageEvidenceSummary`
+    at the exact moment it completes -- see that module's docstring and
+    this milestone's "STAGE EVIDENCE SUMMARY". Never raises: a run that
+    fails to load is silently skipped from the evidence (mirrors
+    `orch.orchestrator._build_evidence`'s identical posture) rather than
+    blocking stage completion over an evidence-assembly problem.
+    """
+    stage = state.stages[stage_index]
+    runs = _load_runs_for_session(orch_dir, session)
+    evidence = build_orchestration_evidence(session, runs)
+
+    claims: tuple = ()
+    for decision in reversed(session.manager_decisions):
+        if getattr(decision, "decision_type", None) == StageManagerDecisionType.STAGE_COMPLETE:
+            claims = decision.acceptance_criteria_evidence
+            break
+    acceptance_criteria_evidence = evaluate_acceptance_criteria(claims, evidence)
+
+    orchestration_ids = tuple(a.orchestration_id for a in stage.attempts)
+    return build_stage_evidence_summary(
+        stage_id=stage.stage_id, title=stage.title, completed_at=_utc_now_iso(),
+        orchestration_ids=orchestration_ids, evidence=evidence,
+        acceptance_criteria_evidence=acceptance_criteria_evidence,
+    )
+
+
+def _advance_stage(state: RoadmapRunState, stage_index: int, session: OrchestrationSession, *, orch_dir=None) -> RoadmapRunState:
     """Apply exactly one state-transition-table row -- see module
     docstring's summary table (also documented in full in the roadmap
     milestone plan). Reads ONLY `session.status`; never trusts anything a
@@ -281,6 +348,9 @@ def _advance_stage(state: RoadmapRunState, stage_index: int, session: Orchestrat
         summary = _final_decision_summary(session)
         completed_at = _utc_now_iso()
         state = _replace_stage(state, stage_index, status=StageStatus.COMPLETE, completion_summary=summary, completed_at=completed_at)
+        if orch_dir is not None:
+            evidence_summary = _build_stage_evidence_summary_for_completion(orch_dir, state, stage_index, session)
+            state = _replace_stage(state, stage_index, evidence_summary=evidence_summary)
         state = _add_event(state, f"Stage '{stage.stage_id}' complete.", stage_id=stage.stage_id)
         state = _sync_total_iterations(state)
 
@@ -326,6 +396,28 @@ def _advance_stage(state: RoadmapRunState, stage_index: int, session: Orchestrat
         state = _add_event(state, f"Stage '{stage.stage_id}' blocked: Orch lacks a required capability.", stage_id=stage.stage_id)
         return state
 
+    if status == OrchestrationStatus.CONVERGENCE_BLOCKED:
+        # See `orch.convergence`/`orch.orchestrator`'s "CONVERGENCE
+        # ENFORCEMENT, NOT INFERENCE" -- kept distinct from
+        # `BLOCKED_CAPABILITY` so a human/GUI can tell "stuck on a missing
+        # capability" from "stuck repeating equivalent work with no new
+        # evidence." Never auto-retried -- exactly like every other
+        # genuine-problem status below.
+        state = _replace_active_attempt(
+            state, stage_index, ended_at=_utc_now_iso(), ended_status=status.value,
+            outcome_note=_outcome_note(session, status), iterations_used=session.current_iteration,
+        )
+        state = _replace_stage(state, stage_index, status=StageStatus.BLOCKED_CONVERGENCE)
+        state = dataclasses.replace(
+            state, status=RoadmapStatus.STAGE_BLOCKED_CONVERGENCE, error_message=session.error_message, updated_at=_utc_now_iso()
+        )
+        state = _sync_total_iterations(state)
+        state = _add_event(
+            state, f"Stage '{stage.stage_id}' blocked: no material evidence progress across repeated equivalent work.",
+            stage_id=stage.stage_id,
+        )
+        return state
+
     # CANNOT_PROCEED / MANAGER_DECISION_INVALID / MANAGER_PROVIDER_FAILED /
     # WORKER_PROVIDER_FAILED / EXECUTION_FAILED / ROLLBACK_INCOMPLETE /
     # DUPLICATE_TASK_DETECTED -- a genuine problem, never auto-retried.
@@ -356,7 +448,7 @@ def _drive_roadmap(
         else:
             session = _run_stage_attempt(loaded, roadmap, state, stage_index, claim=claim, options=options)
 
-        state = _advance_stage(state, stage_index, session)
+        state = _advance_stage(state, stage_index, session, orch_dir=loaded.orch_dir)
         save_roadmap_run(loaded.orch_dir, state)
 
         if state.status == RoadmapStatus.RUNNING:
@@ -551,8 +643,77 @@ def submit_roadmap_human_answers(
 
 @dataclass(frozen=True)
 class StageView:
+    """See `RoadmapRunView`. `evidence` is the LATEST attempt session's
+    computed `OrchestrationEvidence` (see that module's docstring) -- a
+    live, structured account for a future GUI, distinct from
+    `record.evidence_summary` (only ever set once a stage reaches
+    `COMPLETE`). `None` iff this stage has no attempts yet.
+    """
+
     record: StageRunRecord
     sessions: tuple[OrchestrationSession, ...]
+    evidence: "OrchestrationEvidence | None" = None
+
+    @property
+    def latest_session(self) -> OrchestrationSession | None:
+        return self.sessions[-1] if self.sessions else None
+
+    @property
+    def latest_manager_decision_kind(self) -> str:
+        session = self.latest_session
+        if session is None or not session.manager_decisions:
+            return ""
+        return session.manager_decisions[-1].decision_type.value
+
+    @property
+    def evidence_progress(self) -> str:
+        """One of `"new_evidence"`, `"no_progress"`, `"convergence_warning"`,
+        `"convergence_blocked"` -- see `orch.convergence`. `"new_evidence"`
+        is also the default for a stage with no convergence history yet
+        (nothing to judge stagnation against).
+        """
+        session = self.latest_session
+        if session is None or not session.convergence_log:
+            return "new_evidence"
+        if session.status == OrchestrationStatus.CONVERGENCE_BLOCKED:
+            return "convergence_blocked"
+        if should_force_convergence_evaluation(session.convergence_log):
+            return "convergence_warning"
+        if not session.convergence_log[-1].material_delta:
+            return "no_progress"
+        return "new_evidence"
+
+    @property
+    def question_counts(self) -> dict[str, int]:
+        """Question counts by how Orch routed them -- see
+        `orch.question_classification`/`orch.orchestrator`'s "WORKER-RAISED
+        QUESTION ROUTING". `human_required_pending` is the count a GUI
+        should surface as needing human attention; the other two never
+        paused anyone.
+        """
+        session = self.latest_session
+        questions = session.plan_questions if session is not None else ()
+        return {
+            "routine_resolved": sum(
+                1 for q in questions if q.classification == QuestionClassification.ROUTINE_IMPLEMENTATION and q.resolved
+            ),
+            "capability_related": sum(
+                1 for q in questions if q.classification == QuestionClassification.CAPABILITY_LIMITATION
+            ),
+            "human_required_pending": sum(
+                1 for q in questions if q.classification == QuestionClassification.HUMAN_DECISION_REQUIRED and not q.resolved
+            ),
+        }
+
+    @property
+    def acceptance_criteria_counts(self) -> tuple[int, int, int]:
+        """`(verified, partially_verified, unverified)` -- `(0, 0, 0)` until
+        this stage completes (see `orch.stage_evidence.StageEvidenceSummary`).
+        """
+        summary = self.record.evidence_summary
+        if summary is None:
+            return (0, 0, 0)
+        return (summary.verified_count, summary.partially_verified_count, summary.unverified_count)
 
 
 @dataclass(frozen=True)
@@ -569,6 +730,31 @@ class RoadmapRunView:
     state: RoadmapRunState
     stages: tuple[StageView, ...]
 
+    @property
+    def current_stage_view(self) -> StageView | None:
+        for view in self.stages:
+            if view.record.stage_id == self.state.current_stage.stage_id:
+                return view
+        return None
+
+    @property
+    def blockers(self) -> tuple[str, ...]:
+        """A bounded, GUI-renderable summary of why this run isn't
+        currently making automatic progress -- empty while `RUNNING` or
+        `PROJECT_COMPLETE`. See this milestone's "ROADMAP STRUCTURED STATUS
+        FOR FUTURE GUI".
+        """
+        mapping = {
+            RoadmapStatus.STAGE_BLOCKED: "capability",
+            RoadmapStatus.STAGE_BLOCKED_CONVERGENCE: "convergence",
+            RoadmapStatus.STAGE_FAILED: "provider",
+            RoadmapStatus.WAITING_FOR_APPROVAL: "approval",
+            RoadmapStatus.WAITING_FOR_PROVIDER: "provider",
+            RoadmapStatus.AWAITING_HUMAN_INPUT: "human",
+        }
+        blocker = mapping.get(self.state.status)
+        return (blocker,) if blocker is not None else ()
+
 
 def describe_roadmap_run(project_root: Path | str, roadmap_run_id: str, *, stage_id: str | None = None) -> RoadmapRunView:
     """Load `roadmap_run_id` and, for `stage_id` (or every stage if
@@ -582,6 +768,10 @@ def describe_roadmap_run(project_root: Path | str, roadmap_run_id: str, *, stage
         if stage_id is not None and stage.stage_id != stage_id:
             continue
         sessions = tuple(load_orchestration(loaded.orch_dir, a.orchestration_id) for a in stage.attempts)
-        stage_views.append(StageView(record=stage, sessions=sessions))
+        evidence: OrchestrationEvidence | None = None
+        if sessions:
+            latest = sessions[-1]
+            evidence = build_orchestration_evidence(latest, _load_runs_for_session(loaded.orch_dir, latest))
+        stage_views.append(StageView(record=stage, sessions=sessions, evidence=evidence))
 
     return RoadmapRunView(state=state, stages=tuple(stage_views))

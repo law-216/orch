@@ -41,6 +41,7 @@ EXECUTOR_SUPPORTED_ACTION_TYPES: frozenset[ActionType] = frozenset(
         ActionType.RUN_TESTS,
         ActionType.RUN_BUILD,
         ActionType.RUN_LINTER,
+        ActionType.RUN_PROJECT_COMMAND,
     }
 )
 
@@ -53,6 +54,10 @@ _CAPABILITY_DESCRIPTIONS: dict[ActionType, str] = {
     ActionType.RUN_TESTS: "run_tests -- run a pre-validated, structured test command",
     ActionType.RUN_BUILD: "run_build -- run a pre-validated, structured build command",
     ActionType.RUN_LINTER: "run_linter -- run a pre-validated, structured lint command",
+    ActionType.RUN_PROJECT_COMMAND: (
+        "run_project_command -- run the current Python interpreter against a project module ('-m NAME') "
+        "or project-relative script ('path/to/script.py'); no shell, no other executable"
+    ),
 }
 
 

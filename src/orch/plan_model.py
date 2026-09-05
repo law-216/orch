@@ -98,14 +98,25 @@ from dataclasses import dataclass
 from orch.command_spec import CommandSpec
 from orch.errors import InvalidCommandSpecError, InvalidPlanResponseError
 from orch.permissions import ActionType
+from orch.question_classification import PlanQuestion, QuestionClassification
 
 PLAN_SCHEMA_VERSION_V1 = 1
 PLAN_SCHEMA_VERSION_V2 = 2
+# PLAN_SCHEMA_VERSION_V3 (current): identical step schema to v2 (steps still
+# use `command_spec`, never `proposed_command` -- see `_STEP_COMMAND_KEY_TO_DROP`
+# below), but the top-level `questions` field is replaced by
+# `structured_questions`: a list of classified `orch.question_classification.PlanQuestion`
+# objects instead of raw strings. `ProjectPlan.questions` stays `tuple[str, ...]`
+# and is simply always empty for a v3 plan -- `structured_questions` is where
+# a v3 plan's questions live; the two are mutually exclusive by version,
+# exactly like `PlanStep.proposed_command`/`command_spec` are. See
+# `has_blocking_questions` for the version-aware blocking rule.
+PLAN_SCHEMA_VERSION_V3 = 3
 
 # The schema version every FRESH provider response / new `orch plan` call
-# produces. Bump this (and add a new parse_project_plan_vN) when a v3
+# produces. Bump this (and add a new parse_project_plan_vN) when a v4
 # ships; never repoint it at an older version.
-CURRENT_PLAN_SCHEMA_VERSION = PLAN_SCHEMA_VERSION_V2
+CURRENT_PLAN_SCHEMA_VERSION = PLAN_SCHEMA_VERSION_V3
 
 # Retained only for any external code still importing the old unversioned
 # name; equal to CURRENT_PLAN_SCHEMA_VERSION, never a separate value.
@@ -118,6 +129,7 @@ PLAN_SCHEMA_VERSION = CURRENT_PLAN_SCHEMA_VERSION
 _STEP_COMMAND_KEY_TO_DROP: dict[int, str] = {
     PLAN_SCHEMA_VERSION_V1: "command_spec",
     PLAN_SCHEMA_VERSION_V2: "proposed_command",
+    PLAN_SCHEMA_VERSION_V3: "proposed_command",
 }
 
 
@@ -185,6 +197,16 @@ _ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = (
     frozenset(spec.name for spec in PLAN_FIELD_SPECS) | {"steps", "goal"}
 )
 
+# The v3 top-level key set: identical to `_ALLOWED_TOP_LEVEL_KEYS` except
+# "questions" (raw strings) is replaced by "structured_questions" (classified
+# `PlanQuestion` objects) -- see this module's docstring "SCHEMA VERSIONING".
+# A v3 response containing "questions" is unrecognized-field schema drift,
+# exactly like a v2 response containing "proposed_command".
+_ALLOWED_TOP_LEVEL_KEYS_V3: frozenset[str] = (
+    frozenset(spec.name for spec in PLAN_FIELD_SPECS if spec.name != "questions")
+    | {"steps", "goal", "structured_questions"}
+)
+
 _KNOWN_ACTION_TYPE_VALUES: frozenset[str] = frozenset(a.value for a in ActionType)
 
 # Every key `_parse_plan_step_v1` accepts in a single v1 step object --
@@ -242,6 +264,7 @@ COMMAND_BEARING_ACTION_TYPES: frozenset[ActionType] = frozenset(
         ActionType.RUN_LINTER,
         ActionType.RUN_COMMAND,
         ActionType.INSTALL_DEPENDENCY,
+        ActionType.RUN_PROJECT_COMMAND,
     }
 )
 
@@ -344,24 +367,36 @@ class ProjectPlan:
     uncertainties: tuple[str, ...] = ()
     questions: tuple[str, ...] = ()
     verification_strategy: str = ""
+    # v3+ only (see this module's docstring "SCHEMA VERSIONING") -- always
+    # empty for a v1/v2 plan, which carries its questions in `questions`
+    # instead. A v3 plan carries its questions HERE instead, leaving
+    # `questions` always empty -- the two are mutually exclusive by
+    # version, never both populated.
+    structured_questions: tuple[PlanQuestion, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         """Convert to the exact JSON shape `orch.plan_loader` re-parses.
 
         Each step's dict is stripped down to the ONE command field that
         actually belongs to `self.schema_version` -- v1 keeps
-        `proposed_command` and drops `command_spec` entirely; v2 keeps
-        `command_spec` and drops `proposed_command` entirely. This is
+        `proposed_command` and drops `command_spec` entirely; v2/v3 keep
+        `command_spec` and drop `proposed_command` entirely. This is
         deliberate, not cosmetic: `orch.plan_loader` re-parses a saved
         plan's nested `"plan"` object through the SAME strict,
-        closed-schema parser (`parse_project_plan_v1`/`_v2`) used for a
-        fresh provider response (see `orch.plan_model`'s "SCHEMA
-        VERSIONING"), and that parser's v2 form rejects `proposed_command`
+        closed-schema parser (`parse_project_plan_v1`/`_v2`/`_v3`) used for
+        a fresh provider response (see `orch.plan_model`'s "SCHEMA
+        VERSIONING"), and that parser's v2/v3 form rejects `proposed_command`
         as an unrecognized field on principle (a provider must never send
         it). Emitting both keys unconditionally (as `PlanStep.to_dict()`
-        does in isolation) would make a saved v2 plan fail to re-load
+        does in isolation) would make a saved v2/v3 plan fail to re-load
         through its own strict schema, and would silently drift v1's
         on-disk shape away from every plan saved before this milestone.
+
+        Likewise, the top-level question field is version-exclusive: v1/v2
+        emit `"questions"` (raw strings, `structured_questions` omitted
+        entirely); v3 emits `"structured_questions"` (classified objects,
+        `"questions"` omitted entirely) -- never both, mirroring the
+        per-step command-field exclusivity above.
         """
         version_key_to_drop = _STEP_COMMAND_KEY_TO_DROP.get(self.schema_version)
         if version_key_to_drop is None:
@@ -374,20 +409,53 @@ class ProjectPlan:
             del data[version_key_to_drop]
             return data
 
-        return {
+        data: dict[str, object] = {
             "schema_version": self.schema_version,
             "goal": self.goal,
             "summary": self.summary,
             "steps": [_step_dict(s) for s in self.steps],
             "assumptions": list(self.assumptions),
             "uncertainties": list(self.uncertainties),
-            "questions": list(self.questions),
             "verification_strategy": self.verification_strategy,
         }
+        if self.schema_version >= PLAN_SCHEMA_VERSION_V3:
+            data["structured_questions"] = [q.to_dict() for q in self.structured_questions]
+        else:
+            data["questions"] = list(self.questions)
+        return data
 
     @property
     def has_blocking_questions(self) -> bool:
+        """True when this plan has at least one question that must pause
+        for a human before it can proceed confidently.
+
+        v1/v2 (legacy): ANY non-empty `questions` blocks -- unchanged,
+        fail-closed behavior from before question classification existed.
+
+        v3+: only a question classified `HUMAN_DECISION_REQUIRED` blocks --
+        `ROUTINE_IMPLEMENTATION`/`CAPABILITY_LIMITATION` questions never do
+        (see `orch.question_classification`).
+        """
+        if self.schema_version >= PLAN_SCHEMA_VERSION_V3:
+            return any(
+                q.classification == QuestionClassification.HUMAN_DECISION_REQUIRED
+                for q in self.structured_questions
+            )
         return bool(self.questions)
+
+    @property
+    def blocking_question_texts(self) -> tuple[str, ...]:
+        """The exact question text(s) that make `has_blocking_questions` True
+        -- version-aware, see that property. Used to pause the human with
+        the worker's OWN words, never a paraphrase.
+        """
+        if self.schema_version >= PLAN_SCHEMA_VERSION_V3:
+            return tuple(
+                q.text
+                for q in self.structured_questions
+                if q.classification == QuestionClassification.HUMAN_DECISION_REQUIRED
+            )
+        return self.questions
 
     @property
     def files_to_change(self) -> tuple[str, ...]:
@@ -484,6 +552,33 @@ def _validate_string_list(data: dict[str, object], spec: PlanFieldSpec) -> tuple
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise InvalidPlanResponseError(f"Field '{spec.name}' must be a list of strings.")
     return tuple(value)
+
+
+_MAX_STRUCTURED_QUESTIONS = 20
+
+
+def _validate_structured_questions(data: dict[str, object]) -> tuple[PlanQuestion, ...]:
+    """Parse the v3 top-level `"structured_questions"` field -- a bounded
+    list of classified `PlanQuestion` objects. Absent entirely means no
+    questions (same "not required" convention as v1/v2's `"questions"`).
+    """
+    if "structured_questions" not in data:
+        return ()
+    value = data["structured_questions"]
+    if not isinstance(value, list):
+        raise InvalidPlanResponseError("Field 'structured_questions' must be a list.")
+    if len(value) > _MAX_STRUCTURED_QUESTIONS:
+        raise InvalidPlanResponseError(
+            f"Field 'structured_questions' has {len(value)} entries, exceeding the maximum of "
+            f"{_MAX_STRUCTURED_QUESTIONS}."
+        )
+    questions = tuple(PlanQuestion.from_dict(item, index=i) for i, item in enumerate(value))
+    seen_ids: set[str] = set()
+    for question in questions:
+        if question.question_id in seen_ids:
+            raise InvalidPlanResponseError(f"Duplicate question_id '{question.question_id}'.")
+        seen_ids.add(question.question_id)
+    return questions
 
 
 def _parse_common_step_fields(
@@ -640,9 +735,9 @@ def _parse_steps(raw_steps: object, step_parser) -> tuple[PlanStep, ...]:
 
 
 def _parse_project_plan(
-    data: object, *, goal: str, schema_version: int, step_parser
+    data: object, *, goal: str, schema_version: int, step_parser, allowed_top_level_keys: frozenset[str] = _ALLOWED_TOP_LEVEL_KEYS
 ) -> ProjectPlan:
-    """Shared top-level parsing logic for both schema versions.
+    """Shared top-level parsing logic for v1/v2 (`questions` as raw strings).
 
     `goal` is always the direct, trusted human task goal Orch already had
     before calling the provider -- never anything read from `data`. Any
@@ -652,7 +747,7 @@ def _parse_project_plan(
     trust-hierarchy documentation).
     """
     obj = _require_dict(data)
-    _reject_unexpected_keys(obj, _ALLOWED_TOP_LEVEL_KEYS, context="top-level plan")
+    _reject_unexpected_keys(obj, allowed_top_level_keys, context="top-level plan")
 
     values: dict[str, object] = {}
     for spec in PLAN_FIELD_SPECS:
@@ -667,6 +762,46 @@ def _parse_project_plan(
         schema_version=schema_version,
         goal=goal,
         steps=steps,
+        **values,
+    )
+
+
+def parse_project_plan_v3(data: object, *, goal: str) -> ProjectPlan:
+    """Strictly validate and convert a CURRENT (schema v3) plan response.
+
+    Identical to `parse_project_plan_v2` except the top-level `questions`
+    (raw strings) is replaced by `structured_questions` (classified
+    `orch.question_classification.PlanQuestion` objects) -- see this
+    module's docstring "SCHEMA VERSIONING". Steps use exactly the same v2
+    step schema (`_parse_plan_step_v2`) -- only the top-level question
+    representation differs.
+
+    Raises `InvalidPlanResponseError` for everything `parse_project_plan_v2`
+    does, PLUS: a `questions` field anywhere (v3 has no such top-level
+    field -- see `_ALLOWED_TOP_LEVEL_KEYS_V3`), more than
+    `_MAX_STRUCTURED_QUESTIONS` questions, a question missing/duplicating a
+    `question_id`, or a question with an unrecognized `classification`.
+    """
+    obj = _require_dict(data)
+    _reject_unexpected_keys(obj, _ALLOWED_TOP_LEVEL_KEYS_V3, context="top-level plan")
+
+    values: dict[str, object] = {}
+    for spec in PLAN_FIELD_SPECS:
+        if spec.name == "questions":
+            continue
+        if spec.kind == "string":
+            values[spec.name] = _validate_string(obj, spec)
+        else:
+            values[spec.name] = _validate_string_list(obj, spec)
+
+    steps = _parse_steps(obj.get("steps"), _parse_plan_step_v2)
+    structured_questions = _validate_structured_questions(obj)
+
+    return ProjectPlan(
+        schema_version=PLAN_SCHEMA_VERSION_V3,
+        goal=goal,
+        steps=steps,
+        structured_questions=structured_questions,
         **values,
     )
 
@@ -715,4 +850,4 @@ def parse_project_plan_v2(data: object, *, goal: str) -> ProjectPlan:
 # and any other caller building a plan from a FRESH provider response
 # import -- always the CURRENT schema version's parser. See module
 # docstring "SCHEMA VERSIONING".
-parse_project_plan = parse_project_plan_v2
+parse_project_plan = parse_project_plan_v3

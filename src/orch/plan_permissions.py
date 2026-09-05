@@ -38,6 +38,7 @@ guarantee Orch cannot yet back up.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,6 +46,7 @@ from orch.command_spec import CommandSpec
 from orch.errors import PlanStateCorruptionError
 from orch.permissions import ActionContext, ActionType, PermissionEngine, PermissionOutcome
 from orch.plan_model import PlanStep, ProjectPlan
+from orch.project_command import validate_project_command_spec
 
 _OUTCOME_SEVERITY: dict[PermissionOutcome, int] = {
     PermissionOutcome.AUTOMATIC: 0,
@@ -215,6 +217,45 @@ def _resolve_target_path(path: str, project_root: Path) -> Path:
     return candidate if candidate.is_absolute() else project_root / candidate
 
 
+def _classify_run_project_command_step(step: PlanStep, engine: PermissionEngine) -> PlanStepPermission:
+    """`run_project_command` gets a VALIDATION pre-check `orch.permissions.PermissionEngine`
+    knows nothing about, BEFORE the normal policy lookup -- see
+    `orch.project_command`'s module docstring and this milestone's
+    "RUN_PROJECT_COMMAND PERMISSION POLICY". A proposal that fails
+    validation NEVER falls through to `DEFAULT_ACTION_POLICY`'s
+    `AUTOMATIC` entry for this action type; it is classified
+    `DENIED`/`HUMAN_APPROVAL_REQUIRED` directly, here, regardless of what
+    the default policy says. A proposal that passes validation still goes
+    through the normal `PermissionEngine.evaluate` call below, so the
+    generic bulk/remote/cost/production escalation checks still apply
+    unchanged.
+    """
+    if step.command_spec is None:
+        # Unreachable via any current schema version (v2/v3 both require a
+        # `command_spec` for every `COMMAND_BEARING_ACTION_TYPES` member --
+        # see `orch.plan_model`), but fail closed rather than assume.
+        return PlanStepPermission(
+            step_id=step.step_id, action_type=step.proposed_action_type.value, outcome=PermissionOutcome.DENIED,
+            reason="A run_project_command step has no command_spec.", target_path=None, target_permissions=(),
+        )
+
+    validation = validate_project_command_spec(step.command_spec, engine.project_root, sys.executable)
+    if not validation.ok:
+        outcome = PermissionOutcome.DENIED if validation.dangerous else PermissionOutcome.HUMAN_APPROVAL_REQUIRED
+        return PlanStepPermission(
+            step_id=step.step_id, action_type=step.proposed_action_type.value, outcome=outcome,
+            reason=f"run_project_command failed validation: {validation.reason}", target_path=None,
+            target_permissions=(),
+        )
+
+    context = ActionContext(action_type=step.proposed_action_type, description=step.title)
+    decision = engine.evaluate(context)
+    return PlanStepPermission(
+        step_id=step.step_id, action_type=step.proposed_action_type.value, outcome=decision.outcome,
+        reason=decision.reason, target_path=None, target_permissions=(),
+    )
+
+
 def classify_plan_step(step: PlanStep, engine: PermissionEngine) -> PlanStepPermission:
     """Classify a single `PlanStep` using Orch's `PermissionEngine`.
 
@@ -238,6 +279,9 @@ def classify_plan_step(step: PlanStep, engine: PermissionEngine) -> PlanStepPerm
     (HUMAN_APPROVAL_REQUIRED) for any action type without an explicit
     policy entry. `target_permissions` is empty in that case.
     """
+    if step.proposed_action_type == ActionType.RUN_PROJECT_COMMAND:
+        return _classify_run_project_command_step(step, engine)
+
     if not step.target_paths:
         context = ActionContext(action_type=step.proposed_action_type, description=step.title)
         decision = engine.evaluate(context)

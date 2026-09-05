@@ -50,8 +50,11 @@ _ALLOWED_KEYS: frozenset[str] = frozenset(
         "relevant_constraints",
         "questions",
         "reason",
+        "acceptance_criteria_evidence",
     }
 )
+
+_MAX_ACCEPTANCE_CRITERIA_CLAIMS = 20
 
 
 class StageManagerDecisionType(str, Enum):
@@ -76,6 +79,58 @@ _KIND_BY_TYPE: dict[StageManagerDecisionType, DecisionKind] = {
 }
 
 
+_CLAIM_ALLOWED_KEYS: frozenset[str] = frozenset({"criterion", "evidence_refs"})
+_MAX_CRITERION_CHARS = 2000
+_MAX_EVIDENCE_REFS_PER_CLAIM = 20
+_MAX_REF_CHARS = 500
+
+
+@dataclass(frozen=True)
+class AcceptanceCriterionClaim:
+    """One manager-PROPOSED (never Orch-trusted) claim that a roadmap
+    stage's acceptance criterion is satisfied, plus the evidence references
+    it believes support that -- see `orch.stage_evidence`'s module
+    docstring for how Orch deterministically verifies (never trusts) this.
+    Defined here, not in `orch.stage_evidence`, purely to avoid a circular
+    import (`orch.stage_evidence` depends on `orch.orchestration_evidence`,
+    which depends on `orch.orchestration_session`, which already depends on
+    THIS module for `StageManagerDecision` itself).
+    """
+
+    criterion: str
+    evidence_refs: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {"criterion": self.criterion, "evidence_refs": list(self.evidence_refs)}
+
+    @staticmethod
+    def from_dict(data: object) -> "AcceptanceCriterionClaim":
+        if not isinstance(data, dict):
+            raise InvalidStageManagerDecisionError(f"Malformed acceptance-criterion claim: {data!r}")
+        unexpected = sorted(set(data.keys()) - _CLAIM_ALLOWED_KEYS)
+        if unexpected:
+            raise InvalidStageManagerDecisionError(
+                f"Unexpected field(s) in acceptance-criterion claim: {', '.join(unexpected)}."
+            )
+        criterion = data.get("criterion")
+        if not isinstance(criterion, str) or not criterion.strip():
+            raise InvalidStageManagerDecisionError("Acceptance-criterion claim is missing a non-empty 'criterion'.")
+        if len(criterion) > _MAX_CRITERION_CHARS:
+            raise InvalidStageManagerDecisionError(
+                f"Acceptance-criterion claim 'criterion' exceeds {_MAX_CRITERION_CHARS} characters."
+            )
+        raw_refs = data.get("evidence_refs", [])
+        if not isinstance(raw_refs, list) or not all(isinstance(r, str) for r in raw_refs):
+            raise InvalidStageManagerDecisionError("Acceptance-criterion claim field 'evidence_refs' must be a list of strings.")
+        if len(raw_refs) > _MAX_EVIDENCE_REFS_PER_CLAIM:
+            raise InvalidStageManagerDecisionError(
+                f"Acceptance-criterion claim has {len(raw_refs)} evidence_refs, exceeding the maximum of "
+                f"{_MAX_EVIDENCE_REFS_PER_CLAIM}."
+            )
+        refs = tuple(r[:_MAX_REF_CHARS] for r in raw_refs)
+        return AcceptanceCriterionClaim(criterion=criterion, evidence_refs=refs)
+
+
 @dataclass(frozen=True)
 class StageManagerDecision:
     """One strictly-validated stage-scoped manager decision. See module docstring.
@@ -97,6 +152,13 @@ class StageManagerDecision:
     relevant_constraints: tuple[str, ...] = ()
     questions: tuple[str, ...] = ()
     reason: str = ""
+    # Only meaningful when `decision_type == STAGE_COMPLETE` -- see
+    # `AcceptanceCriterionClaim`/`orch.stage_evidence.evaluate_acceptance_criteria`.
+    # Always empty for every other decision type (never required, never
+    # validated against the stage's real acceptance criteria here -- that
+    # cross-check, and the actual VERIFIED/PARTIALLY_VERIFIED/UNVERIFIED
+    # determination, happens in `orch.stage_evidence`, not here).
+    acceptance_criteria_evidence: tuple[AcceptanceCriterionClaim, ...] = ()
 
     @property
     def kind(self) -> DecisionKind:
@@ -114,6 +176,7 @@ class StageManagerDecision:
             "relevant_constraints": list(self.relevant_constraints),
             "questions": list(self.questions),
             "reason": self.reason,
+            "acceptance_criteria_evidence": [c.to_dict() for c in self.acceptance_criteria_evidence],
         }
 
 
@@ -193,6 +256,16 @@ def parse_stage_manager_decision(data: object) -> StageManagerDecision:
     questions = _string_tuple(data, "questions")
     reason = _string(data, "reason", required=False)
 
+    raw_claims = data.get("acceptance_criteria_evidence", [])
+    if not isinstance(raw_claims, list):
+        raise InvalidStageManagerDecisionError("Stage manager decision field 'acceptance_criteria_evidence' must be a list.")
+    if len(raw_claims) > _MAX_LIST_ITEMS:
+        raise InvalidStageManagerDecisionError(
+            f"Stage manager decision has {len(raw_claims)} acceptance_criteria_evidence entries, exceeding the "
+            f"maximum of {_MAX_LIST_ITEMS}."
+        )
+    acceptance_criteria_evidence = tuple(AcceptanceCriterionClaim.from_dict(c) for c in raw_claims)
+
     if decision_type == StageManagerDecisionType.DELEGATE_STAGE_TASK:
         if not task_id:
             raise InvalidStageManagerDecisionError("A DELEGATE_STAGE_TASK decision is missing a non-empty 'task_id'.")
@@ -220,4 +293,5 @@ def parse_stage_manager_decision(data: object) -> StageManagerDecision:
         relevant_constraints=relevant_constraints,
         questions=questions,
         reason=reason,
+        acceptance_criteria_evidence=acceptance_criteria_evidence,
     )

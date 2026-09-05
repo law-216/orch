@@ -320,6 +320,65 @@ own source; those remain entirely Orch's own policy, read from actual
 target paths/action types, never from prompt content of any kind.
 
 ===========================================================================
+WORKER-RAISED QUESTION ROUTING
+===========================================================================
+
+Distinct from "HUMAN INPUT AUTHORITY" above, which is entirely about
+MANAGER-decided `NEEDS_HUMAN_INPUT`. A worker's PLAN can also carry
+classified questions (`orch.plan_model.ProjectPlan.structured_questions`,
+schema v3+ -- see `orch.question_classification`). Orch routes these
+DETERMINISTICALLY, never asking the manager to judge the classification
+itself (mirrors `orch.plan_permissions`'s "AI proposes, Orch alone decides"
+posture):
+
+  ROUTINE_IMPLEMENTATION / CAPABILITY_LIMITATION: never pauses the human.
+      The plan proceeds to execution unchanged; each question is recorded,
+      already resolved, on `OrchestrationSession.plan_questions` (see
+      `_record_plan_questions`) -- "orch_conservative_default" for routine
+      choices (the worker's own plan is the resolution), or
+      "capability_handling" for a suspected capability gap (real gaps are
+      still caught by the executor's own existing unsupported-action-type
+      refusal machinery; the classification is evidence for the manager,
+      never a new gate).
+
+  HUMAN_DECISION_REQUIRED: pauses immediately and durably, exactly like a
+      manager's `NEEDS_HUMAN_INPUT` (`AWAITING_HUMAN_INPUT`,
+      `human_questions` set to the plan's own question text) -- but WITHOUT
+      an extra manager round-trip, since the pause is Orch's own
+      deterministic response to the classification, not a judgment call.
+      `_advance_worker_completed` deliberately leaves `last.stage` at
+      `WORKER_TASK_CREATED` (never `WORKER_COMPLETED`) in this case, so a
+      resume after `submit_human_answers` re-enters the SAME function for
+      the SAME worker task -- now with the human's answer threaded into the
+      worker's OWN planning prompt (`PlanRequest.human_answers`, see
+      `orch.providers.prompt.build_planning_prompt`), so the worker can
+      actually resolve what it asked rather than being silently re-asked
+      with no new information. `submit_human_answers` marks the matching
+      `PersistedPlanQuestion` resolved (`resolution_source="human"`) by
+      exact question-text match.
+
+===========================================================================
+CONVERGENCE ENFORCEMENT, NOT INFERENCE
+===========================================================================
+
+See `orch.convergence` for the fingerprinting/threshold primitives. Every
+manager evaluation appends one `orch.orchestration_session.OrchestrationSession.convergence_log`
+entry (`_do_evaluate`): a stable hash of the delegated objective, and a
+before/after `orch.orchestration_evidence.OrchestrationEvidence` fingerprint
+(IDs/timestamps excluded -- a new run ID alone is never "progress"). When
+the last `NO_PROGRESS_THRESHOLD` entries share the same objective and none
+show a material evidence delta, THAT SAME evaluation call (not a separate
+extra round-trip) carries `force_convergence_notice=True`, telling the
+manager plainly that it may not delegate another equivalent task. If the
+manager still does -- an equivalent objective AND no material delta this
+round either -- Orch refuses to dispatch it and ends the session
+`CONVERGENCE_BLOCKED` (not resumable). Symmetric safeguard, never a
+shortcut: this machinery can only ever BLOCK a repeat delegation or WARN
+the manager; it never itself constructs `STAGE_COMPLETE`/`GOAL_ALREADY_COMPLETE`/
+`CYCLE_COMPLETE` -- completion is reached only via a real manager decision
+of that kind, exactly as everywhere else in this module.
+
+===========================================================================
 ORCH'S OBSERVED STATE IS AUTHORITATIVE (EVERY ITERATION)
 ===========================================================================
 
@@ -379,6 +438,13 @@ from pathlib import Path
 
 from orch.command_execution import DEFAULT_COMMAND_TIMEOUT_SECONDS
 from orch.config import OrchConfig, load_config
+from orch.convergence import (
+    ConvergenceRecord,
+    evidence_fingerprint,
+    is_equivalent_objective,
+    objective_fingerprint,
+    should_force_convergence_evaluation,
+)
 from orch.decision_kind import DecisionKind, ManagerDecisionLike
 from orch.diagnostic_text import bounded_diagnostic
 from orch.errors import (
@@ -407,6 +473,7 @@ from orch.orchestration_session import (
     OrchestrationEventType,
     OrchestrationSession,
     OrchestrationStatus,
+    PersistedPlanQuestion,
     ProviderUsageRecord,
     ProviderWaitInfo,
     RoadmapStageRef,
@@ -414,6 +481,7 @@ from orch.orchestration_session import (
     new_orchestration_id,
     new_orchestration_session,
 )
+from orch.orchestration_evidence import OrchestrationEvidence, build_orchestration_evidence
 from orch.orchestration_state import load_orchestration, save_orchestration
 from orch.permissions import PermissionEngine
 from orch.process_liveness import check_process_liveness
@@ -423,6 +491,7 @@ from orch.project_planning import PlanningSession, finalize_plan, prepare_planni
 from orch.project_profile import HumanAnswer
 from orch.project_snapshot import build_project_snapshot
 from orch.providers.base import ProjectAnalyzer, ProviderStatus
+from orch.question_classification import QuestionClassification
 from orch.providers.manager_base import (
     ManagerEvaluationRequest,
     ManagerGoalRequest,
@@ -441,7 +510,7 @@ from orch.run_summary import FileChangeOutcome, summarize_file_changes
 from orch.self_repository import is_orch_source_repository
 from orch.stage_decision import StageManagerDecision
 from orch.state import PlanStateWriteError, save_plan
-from orch.worker_result import WorkerResult, worker_result_from_plan_response
+from orch.worker_result import WorkerResult, WorkerResultKind, worker_result_from_plan_response
 from orch.worker_task import WorkerTask, build_worker_task_from_decision, compose_advisory_decomposition_text
 
 DEFAULT_MANAGER_TIMEOUT_SECONDS = 120.0
@@ -640,6 +709,27 @@ def _current_human_answers(session: OrchestrationSession) -> tuple[HumanAnswer, 
     return ()
 
 
+def _build_evidence(ctx: _Ctx, env: _DriveEnv) -> OrchestrationEvidence:
+    """Compute this session's `OrchestrationEvidence` fresh, for the NEXT
+    manager call -- see `orch.orchestration_evidence`'s module docstring
+    "WHY COMPUTED, NOT PERSISTED". Loads every `RunRecord` this session's
+    iterations reference; a run that fails to load (corrupt/missing) is
+    silently skipped rather than raised -- evidence is advisory context for
+    the manager, never itself authoritative control flow, so a broken
+    single run must not prevent the manager call that might be needed to
+    recover from exactly that problem.
+    """
+    runs: dict[str, object] = {}
+    for iteration in ctx.session.iterations:
+        if iteration.run_id is None or iteration.run_id in runs:
+            continue
+        try:
+            runs[iteration.run_id] = load_run(env.loaded.orch_dir, iteration.run_id)
+        except (RunNotFoundError, RunStateCorruptionError):
+            continue
+    return build_orchestration_evidence(ctx.session, runs)
+
+
 def _build_execution_summary(run) -> ExecutionSummary:
     file_summary = summarize_file_changes(run)
     command_outcomes = []
@@ -804,6 +894,7 @@ def _drive_initial_decision(ctx: _Ctx, env: _DriveEnv) -> str:
     ctx.save()
 
     snapshot = build_project_snapshot(env.loaded.root)
+    evidence = _build_evidence(ctx, env)
     if is_stage:
         assert env.stage_context is not None
         sc = env.stage_context
@@ -812,14 +903,14 @@ def _drive_initial_decision(ctx: _Ctx, env: _DriveEnv) -> str:
                 roadmap=sc.roadmap, current_stage_id=sc.current_stage_id, stage_index=sc.stage_index,
                 project=env.loaded.profile, snapshot=snapshot, capability_manifest=sc.capability_manifest,
                 prior_stage_summaries=sc.prior_stage_summaries, prior_attempt_notes=sc.prior_attempt_notes,
-                timeout_seconds=env.manager_timeout_seconds, human_answers=human_answers,
+                timeout_seconds=env.manager_timeout_seconds, human_answers=human_answers, evidence=evidence,
             )
         )
     else:
         goal_response = env.manager.analyze_goal(
             ManagerGoalRequest(
                 goal=session.original_goal, project=env.loaded.profile, snapshot=snapshot,
-                timeout_seconds=env.manager_timeout_seconds, human_answers=human_answers,
+                timeout_seconds=env.manager_timeout_seconds, human_answers=human_answers, evidence=evidence,
             )
         )
     _record_usage(ctx, provider=goal_response.provider_name or env.manager.name, role="manager", invocation_type="analyze_goal", outcome=goal_response.status)
@@ -883,6 +974,46 @@ def _advance_worker_task_created(ctx: _Ctx, env: _DriveEnv, last: IterationRecor
     return "CONTINUE"
 
 
+def _record_plan_questions(
+    ctx: _Ctx, *, task_id: str, plan_id: str, iteration: int, questions: tuple
+) -> None:
+    """Durably record every classified plan question from one worker plan
+    -- see `orch.orchestration_session.PersistedPlanQuestion` and this
+    milestone's "QUESTION CLASSIFICATION". A `ROUTINE_IMPLEMENTATION`/
+    `CAPABILITY_LIMITATION` question is recorded ALREADY resolved (Orch's
+    own deterministic, conservative mapping -- see module docstring
+    "WORKER-RAISED QUESTION ROUTING"); a `HUMAN_DECISION_REQUIRED` one is
+    recorded unresolved, pending a human answer via `submit_human_answers`
+    (see `_resolve_plan_questions_from_human_answer`).
+    """
+    if not questions:
+        return
+    now = _utc_now_iso()
+    records = []
+    for question in questions:
+        if question.classification == QuestionClassification.HUMAN_DECISION_REQUIRED:
+            resolved, source, text = False, "", ""
+        elif question.classification == QuestionClassification.CAPABILITY_LIMITATION:
+            resolved, source, text = (
+                True, "capability_handling",
+                "Recorded as capability evidence for the manager; Orch's existing execution-refusal "
+                "handling governs any actual capability gap.",
+            )
+        else:
+            resolved, source, text = (
+                True, "orch_conservative_default",
+                "Routine implementation choice; Orch let the worker's own plan proceed as proposed.",
+            )
+        records.append(
+            PersistedPlanQuestion(
+                question_id=question.question_id, text=question.text, classification=question.classification,
+                task_id=task_id, plan_id=plan_id, iteration=iteration, created_at=now,
+                resolved=resolved, resolution_source=source, resolution_text=text,
+            )
+        )
+    ctx.session = _replace(ctx.session, plan_questions=ctx.session.plan_questions + tuple(records))
+
+
 def _advance_worker_completed(ctx: _Ctx, env: _DriveEnv, last: IterationRecord) -> str:
     task = _find_worker_task(ctx.session, last.task_id)
     advisory_text = compose_advisory_decomposition_text(task)
@@ -892,9 +1023,18 @@ def _advance_worker_completed(ctx: _Ctx, env: _DriveEnv, last: IterationRecord) 
     # `orch.executor` can actually run (see
     # `orch.executor_capabilities`'s module docstring for the TaskFlow
     # root-cause this directly fixes).
+    #
+    # `human_answers` is always the session's cumulative answers -- see
+    # module docstring "WORKER-RAISED QUESTION ROUTING": if a PRIOR call to
+    # this same function paused for a `human_decision_required` plan
+    # question (never advancing `last.stage` past `WORKER_TASK_CREATED`),
+    # a resume re-enters HERE, now with the human's answer available to the
+    # worker so it can actually resolve what it asked instead of being
+    # asked again with no new information.
     planning_session: PlanningSession = prepare_planning_session(
         env.loaded.root, ctx.session.original_goal, advisory_decomposition=advisory_text,
         supported_action_types=EXECUTOR_SUPPORTED_ACTION_TYPES,
+        human_answers=_current_human_answers(ctx.session),
     )
 
     ctx.add_event(OrchestrationEventType.WORKER_REQUESTED, "Asking the worker to propose an implementation.", task_id=task.task_id)
@@ -951,7 +1091,32 @@ def _advance_worker_completed(ctx: _Ctx, env: _DriveEnv, last: IterationRecord) 
     ctx.session = _replace(ctx.session, plan_ids=ctx.session.plan_ids + (persisted_plan.plan_id,))
     ctx.add_event(OrchestrationEventType.PLAN_PERSISTED, "Worker's plan saved.", plan_id=persisted_plan.plan_id)
 
+    _record_plan_questions(
+        ctx, task_id=task.task_id, plan_id=persisted_plan.plan_id, iteration=last.iteration_number,
+        questions=persisted_plan.plan.structured_questions,
+    )
+
     worker_result = worker_result_from_plan_response(task.task_id, routed, plan_id=persisted_plan.plan_id)
+
+    if persisted_plan.plan.has_blocking_questions:
+        # A HUMAN_DECISION_REQUIRED plan question -- Orch enforces the
+        # pause deterministically (see module docstring "WORKER-RAISED
+        # QUESTION ROUTING"), never asking the manager whether this counts
+        # as consequential. `last.stage` is deliberately left at
+        # `WORKER_TASK_CREATED` (never advanced to `WORKER_COMPLETED`), so
+        # a resume after the human answers re-enters this SAME function --
+        # see `_record_plan_questions` and the `human_answers` wiring
+        # above.
+        worker_result = dataclasses.replace(worker_result, kind=WorkerResultKind.NEEDS_MORE_CONTEXT)
+        ctx.session = _replace(ctx.session, worker_results=ctx.session.worker_results + (worker_result,))
+        ctx.add_event(
+            OrchestrationEventType.WORKER_RESULT_RECEIVED,
+            "Worker's plan raised a question requiring human input.",
+            plan_id=persisted_plan.plan_id, kind=worker_result.kind.value,
+        )
+        _finish(ctx, status=OrchestrationStatus.AWAITING_HUMAN_INPUT, human_questions=persisted_plan.plan.blocking_question_texts)
+        return "STOP"
+
     ctx.session = _replace(ctx.session, worker_results=ctx.session.worker_results + (worker_result,))
     ctx.add_event(OrchestrationEventType.WORKER_RESULT_RECEIVED, "Worker proposed a plan.", plan_id=persisted_plan.plan_id)
     ctx.session = _update_iteration(ctx.session, last.iteration_number, stage=IterationStage.WORKER_COMPLETED, plan_id=persisted_plan.plan_id)
@@ -1219,6 +1384,15 @@ def _do_evaluate(ctx: _Ctx, env: _DriveEnv, last: IterationRecord, summary: Exec
     ctx.add_event(OrchestrationEventType.MANAGER_EVALUATION_REQUESTED, "Asking the manager to evaluate the result.")
     ctx.save()
 
+    evidence = _build_evidence(ctx, env)
+    # CONVERGENCE ENFORCEMENT, NOT INFERENCE: `force_notice` is computed
+    # from the log AS IT STANDS BEFORE this call -- see module docstring
+    # "WORKER-RAISED QUESTION ROUTING" for the analogous "Orch decides
+    # deterministically" posture. Warning the manager here (rather than
+    # inserting a SEPARATE extra round-trip afterward) means the forced
+    # check never costs an additional bounded iteration: this SAME
+    # evaluation call already carries the notice when warranted.
+    force_notice = should_force_convergence_evaluation(ctx.session.convergence_log)
     if is_stage:
         assert env.stage_context is not None
         sc = env.stage_context
@@ -1227,7 +1401,8 @@ def _do_evaluate(ctx: _Ctx, env: _DriveEnv, last: IterationRecord, summary: Exec
                 roadmap=sc.roadmap, current_stage_id=sc.current_stage_id, stage_index=sc.stage_index,
                 original_goal=ctx.session.original_goal, delegated_task=task, worker_result=worker_result,
                 execution_summary=summary, project=env.loaded.profile, capability_manifest=sc.capability_manifest,
-                timeout_seconds=env.manager_timeout_seconds, human_answers=human_answers,
+                timeout_seconds=env.manager_timeout_seconds, human_answers=human_answers, evidence=evidence,
+                force_convergence_notice=force_notice,
             )
         )
     else:
@@ -1235,6 +1410,7 @@ def _do_evaluate(ctx: _Ctx, env: _DriveEnv, last: IterationRecord, summary: Exec
             ManagerEvaluationRequest(
                 original_goal=ctx.session.original_goal, delegated_task=task, worker_result=worker_result, execution_summary=summary,
                 project=env.loaded.profile, timeout_seconds=env.manager_timeout_seconds, human_answers=human_answers,
+                evidence=evidence, force_convergence_notice=force_notice,
             )
         )
     _record_usage(ctx, provider=eval_response.provider_name or env.manager.name, role="manager", invocation_type="evaluate_result", outcome=eval_response.status)
@@ -1253,6 +1429,52 @@ def _do_evaluate(ctx: _Ctx, env: _DriveEnv, last: IterationRecord, summary: Exec
         OrchestrationEventType.MANAGER_EVALUATION_RECEIVED, f"Manager evaluation: {eval_decision.decision_type.value}.",
         decision_type=eval_decision.decision_type.value,
     )
+
+    previous_fingerprint = (
+        ctx.session.convergence_log[-1].evidence_fingerprint_after
+        if ctx.session.convergence_log
+        else evidence_fingerprint(OrchestrationEvidence().to_fingerprint_payload())
+    )
+    current_fingerprint = evidence_fingerprint(evidence.to_fingerprint_payload())
+    convergence_record = ConvergenceRecord(
+        iteration=last.iteration_number,
+        objective_fingerprint=objective_fingerprint(task.objective, task.instructions),
+        evidence_fingerprint_before=previous_fingerprint,
+        evidence_fingerprint_after=current_fingerprint,
+        material_delta=previous_fingerprint != current_fingerprint,
+        manager_decision_kind=eval_decision.kind.value,
+    )
+
+    if (
+        force_notice
+        and eval_decision.kind == DecisionKind.DELEGATE
+        and not convergence_record.material_delta
+        and is_equivalent_objective(eval_decision.objective, eval_decision.instructions, ctx.session.convergence_log)
+    ):
+        # CONVERGENCE BLOCK: Orch warned the manager (this call carried
+        # `force_convergence_notice=True`), the manager still proposed an
+        # equivalent delegation, AND this round produced no material
+        # evidence progress either. Orch refuses to dispatch it -- never
+        # itself inferring completion (see module docstring "CONVERGENCE
+        # ENFORCEMENT, NOT INFERENCE"); a human may review the accumulated
+        # evidence and start a FRESH session if warranted.
+        ctx.session = _replace(ctx.session, convergence_log=ctx.session.convergence_log + (convergence_record,))
+        ctx.add_event(
+            OrchestrationEventType.ITERATION_COMPLETED,
+            "Convergence blocked: manager repeated equivalent work after a forced convergence notice.",
+            iteration=str(last.iteration_number), objective=bounded_diagnostic(eval_decision.objective),
+        )
+        _finish(
+            ctx, status=OrchestrationStatus.CONVERGENCE_BLOCKED,
+            error_message=(
+                "Orch stopped delegating: the manager repeated substantially the same task after being told "
+                "no material evidence progress had occurred. A human should review the accumulated evidence "
+                "and either resolve the blocker or start a fresh session."
+            ),
+        )
+        return "STOP"
+
+    ctx.session = _replace(ctx.session, convergence_log=ctx.session.convergence_log + (convergence_record,))
     ctx.session = _update_iteration(ctx.session, last.iteration_number, stage=IterationStage.EVALUATED)
     ctx.add_event(OrchestrationEventType.ITERATION_COMPLETED, f"Iteration {last.iteration_number} completed.", iteration=str(last.iteration_number))
     ctx.save()
@@ -1759,8 +1981,23 @@ def submit_human_answers(
             HumanAnswer(question=q, answer=a, skipped=False, answered_at=now)
             for q, a in zip(fresh_session.human_questions, answers)
         )
+        # Also resolve any still-unresolved `HUMAN_DECISION_REQUIRED` plan
+        # question whose exact text matches one of the questions just
+        # answered -- see module docstring "WORKER-RAISED QUESTION ROUTING"
+        # and `_record_plan_questions`. A manager-raised `NEEDS_HUMAN_INPUT`
+        # question with no matching plan question simply resolves nothing
+        # here, which is correct: it never had a `PersistedPlanQuestion` to
+        # begin with.
+        answers_by_text = dict(zip(fresh_session.human_questions, answers))
+        resolved_plan_questions = tuple(
+            dataclasses.replace(pq, resolved=True, resolution_source="human", resolution_text=answers_by_text[pq.text])
+            if not pq.resolved and pq.text in answers_by_text
+            else pq
+            for pq in fresh_session.plan_questions
+        )
         updated = dataclasses.replace(
-            fresh_session, human_answers=fresh_session.human_answers + new_answers, human_questions=(), updated_at=now
+            fresh_session, human_answers=fresh_session.human_answers + new_answers, human_questions=(),
+            plan_questions=resolved_plan_questions, updated_at=now,
         )
         ctx = _Ctx(orch_dir=loaded.orch_dir, session=updated)
         ctx.add_event(OrchestrationEventType.HUMAN_INPUT_RECEIVED, f"Recorded {len(new_answers)} human answer(s).", count=str(len(new_answers)))

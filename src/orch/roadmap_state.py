@@ -42,6 +42,7 @@ from enum import Enum
 from pathlib import Path
 
 from orch.errors import RoadmapRunNotFoundError, RoadmapStateCorruptionError, RoadmapStateWriteError
+from orch.stage_evidence import StageEvidenceSummary
 
 ROADMAP_STATE_SCHEMA_VERSION = 1
 ROADMAPS_SUBDIR = "roadmaps"
@@ -83,6 +84,10 @@ class RoadmapStatus(str, Enum):
     STAGE_FAILED = "stage_failed"
     TOTAL_ITERATION_LIMIT_REACHED = "total_iteration_limit_reached"
     PROJECT_COMPLETE = "project_complete"
+    # See `StageStatus.BLOCKED_CONVERGENCE` -- kept distinct from
+    # `STAGE_BLOCKED` (a capability gap) so a human/GUI can tell the two
+    # apart without inspecting session-level detail.
+    STAGE_BLOCKED_CONVERGENCE = "stage_blocked_convergence"
 
     @property
     def is_resumable(self) -> bool:
@@ -113,6 +118,11 @@ class StageStatus(str, Enum):
     INCOMPLETE_ITERATION_LIMIT = "incomplete_iteration_limit"
     BLOCKED = "blocked"
     FAILED = "failed"
+    # See `orch.convergence`/this milestone's "STAGE CONVERGENCE": distinct
+    # from `BLOCKED` (a capability gap) so a human/GUI can tell "stuck on a
+    # missing capability" from "stuck repeating equivalent work with no new
+    # evidence" at a glance.
+    BLOCKED_CONVERGENCE = "blocked_convergence"
 
 
 _STAGE_ATTEMPT_ALLOWED_KEYS: frozenset[str] = frozenset(
@@ -197,13 +207,24 @@ class StageAttempt:
 
 
 _STAGE_RUN_RECORD_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {"stage_id", "title", "status", "attempts", "completion_summary", "started_at", "completed_at"}
+    {"stage_id", "title", "status", "attempts", "completion_summary", "started_at", "completed_at", "evidence_summary"}
 )
 
 
 @dataclass(frozen=True)
 class StageRunRecord:
-    """Durable runtime record for ONE roadmap stage. See module docstring."""
+    """Durable runtime record for ONE roadmap stage. See module docstring.
+
+    `evidence_summary` is `None` until this stage reaches `COMPLETE` (set
+    exactly once, by `orch.roadmap_orchestrator._advance_stage`, from that
+    stage's final attempt's `orch.orchestration_evidence.OrchestrationEvidence`
+    snapshot -- see `orch.stage_evidence.StageEvidenceSummary`). Purely
+    additive: a stage run record persisted before this milestone simply has
+    no `"evidence_summary"` key on disk, which parses as `None` here --
+    no schema-version bump needed for this field (mirrors
+    `orch.run_model.FileChangeRecord.content_changed`'s identical
+    backward-compatible pattern).
+    """
 
     stage_id: str
     title: str
@@ -212,6 +233,7 @@ class StageRunRecord:
     completion_summary: str = ""
     started_at: str = ""
     completed_at: str = ""
+    evidence_summary: "StageEvidenceSummary | None" = None
 
     @property
     def active_attempt(self) -> StageAttempt | None:
@@ -229,6 +251,7 @@ class StageRunRecord:
             "completion_summary": self.completion_summary,
             "started_at": self.started_at,
             "completed_at": self.completed_at,
+            "evidence_summary": self.evidence_summary.to_dict() if self.evidence_summary is not None else None,
         }
 
     @staticmethod
@@ -264,6 +287,11 @@ class StageRunRecord:
                 raise RoadmapStateCorruptionError(f"Stage run record '{stage_id}' field '{key}' must be a string.")
             return value
 
+        raw_evidence_summary = data.get("evidence_summary")
+        evidence_summary = (
+            StageEvidenceSummary.from_dict(raw_evidence_summary) if raw_evidence_summary is not None else None
+        )
+
         return StageRunRecord(
             stage_id=stage_id,
             title=title,
@@ -272,6 +300,7 @@ class StageRunRecord:
             completion_summary=completion_summary,
             started_at=_string("started_at"),
             completed_at=_string("completed_at"),
+            evidence_summary=evidence_summary,
         )
 
 

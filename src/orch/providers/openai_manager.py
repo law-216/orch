@@ -332,6 +332,7 @@ class OpenAIManagerProvider(ManagerProvider):
             prompt = build_manager_goal_prompt(
                 request.goal, request.project, request.snapshot,
                 max_snapshot_bytes=self.max_snapshot_bytes, human_answers=request.human_answers,
+                evidence=request.evidence,
             )
         except SnapshotTooLargeForAnalysisError as exc:
             return ManagerResponse(status=ProviderStatus.FAILED, provider_name=self.name, message="Project snapshot is too large to send for a manager decision.", diagnostic=str(exc))
@@ -346,7 +347,8 @@ class OpenAIManagerProvider(ManagerProvider):
 
         prompt = build_manager_evaluation_prompt(
             request.original_goal, request.delegated_task, request.worker_result, request.execution_summary, request.project,
-            human_answers=request.human_answers,
+            human_answers=request.human_answers, evidence=request.evidence,
+            force_convergence_notice=request.force_convergence_notice,
         )
         raw = self._run_prompt_raw(prompt, scratch_prefix="orch-openai-manager-eval-")
         return self._to_manager_response(raw)
@@ -389,6 +391,7 @@ class OpenAIManagerProvider(ManagerProvider):
                 prior_stage_summaries=request.prior_stage_summaries,
                 prior_attempt_notes=request.prior_attempt_notes,
                 max_snapshot_bytes=self.max_snapshot_bytes, human_answers=request.human_answers,
+                evidence=request.evidence,
             )
         except SnapshotTooLargeForAnalysisError as exc:
             return StageManagerResponse(status=ProviderStatus.FAILED, provider_name=self.name, message="Project snapshot is too large to send for a stage manager decision.", diagnostic=str(exc))
@@ -405,6 +408,7 @@ class OpenAIManagerProvider(ManagerProvider):
             request.roadmap, request.current_stage_id, request.original_goal, request.delegated_task,
             request.worker_result, request.execution_summary, request.project,
             capability_manifest=request.capability_manifest, human_answers=request.human_answers,
+            evidence=request.evidence, force_convergence_notice=request.force_convergence_notice,
         )
         raw = self._run_prompt_raw(prompt, scratch_prefix="orch-openai-stage-manager-eval-")
         return self._to_stage_manager_response(raw)

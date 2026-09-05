@@ -24,9 +24,11 @@ from orch.errors import InvalidPlanResponseError, PlanNotFoundError, PlanStateCo
 from orch.plan_model import (
     PLAN_SCHEMA_VERSION_V1,
     PLAN_SCHEMA_VERSION_V2,
+    PLAN_SCHEMA_VERSION_V3,
     ProjectPlan,
     parse_project_plan_v1,
     parse_project_plan_v2,
+    parse_project_plan_v3,
 )
 from orch.plan_permissions import PlanStepPermission
 from orch.snapshot_fingerprint import SnapshotFingerprint
@@ -34,13 +36,15 @@ from orch.state import PLAN_STATE_SCHEMA_VERSION, PersistedPlan, plans_dir
 
 # Every nested `plan.schema_version` this Orch version can still load,
 # mapped to the parser that understands it -- see `orch.plan_model`'s
-# "SCHEMA VERSIONING". Both stay loadable forever: v1 for historical
-# display (see `orch.execution_preflight`, which permanently blocks a v1
-# command-bearing plan rather than trusting a silent upgrade), v2 as the
-# current schema. A future v3 adds a third entry here, never replaces one.
+# "SCHEMA VERSIONING". All three stay loadable forever: v1/v2 for
+# historical display (see `orch.execution_preflight`, which permanently
+# blocks a v1 command-bearing plan rather than trusting a silent upgrade),
+# v3 as the current schema. A future v4 adds a fourth entry here, never
+# replaces one.
 _NESTED_PLAN_PARSERS: dict[int, object] = {
     PLAN_SCHEMA_VERSION_V1: parse_project_plan_v1,
     PLAN_SCHEMA_VERSION_V2: parse_project_plan_v2,
+    PLAN_SCHEMA_VERSION_V3: parse_project_plan_v3,
 }
 
 # Every top-level key a saved plan file may contain -- exactly

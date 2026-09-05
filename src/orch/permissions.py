@@ -39,6 +39,14 @@ class ActionType(str, Enum):
     RUN_BUILD = "run_build"
     RUN_LINTER = "run_linter"
     INSTALL_DEPENDENCY = "install_dependency"
+    # A narrow, validated subset of `RUN_COMMAND`: launching the CURRENT
+    # trusted Python interpreter against a module/script that structurally
+    # resolves inside THIS project -- see `orch.project_command`. Never a
+    # general-purpose command execution capability; `DEFAULT_ACTION_POLICY`'s
+    # `AUTOMATIC` entry for this type is only ever reached AFTER
+    # `orch.plan_permissions` has already run `orch.project_command.validate_project_command_spec`
+    # and confirmed the proposal is safe -- see that module's docstring.
+    RUN_PROJECT_COMMAND = "run_project_command"
 
     # Git
     GIT_STATUS = "git_status"
@@ -98,6 +106,7 @@ DEFAULT_ACTION_POLICY: dict[ActionType, PermissionOutcome] = {
     ActionType.RUN_BUILD: PermissionOutcome.AUTOMATIC,
     ActionType.RUN_LINTER: PermissionOutcome.AUTOMATIC,
     ActionType.INSTALL_DEPENDENCY: PermissionOutcome.AUTOMATIC,
+    ActionType.RUN_PROJECT_COMMAND: PermissionOutcome.AUTOMATIC,
     ActionType.GIT_STATUS: PermissionOutcome.AUTOMATIC,
     ActionType.GIT_DIFF: PermissionOutcome.AUTOMATIC,
     ActionType.GIT_CREATE_BRANCH: PermissionOutcome.AUTOMATIC,

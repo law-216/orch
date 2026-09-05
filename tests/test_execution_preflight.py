@@ -670,16 +670,21 @@ def test_v2_plan_permissions_all_automatic_and_command_ready_together(
 # ---------------------------------------------------------------------------
 
 
-def _valid_plan_data_with_questions(questions: list[str]) -> dict:
+def _valid_plan_data_with_questions(questions: list[str], *, classification: str = "human_decision_required") -> dict:
     data = _valid_plan_data()
-    data["questions"] = questions
+    data["structured_questions"] = [
+        {"question_id": f"q{i}", "text": text, "classification": classification}
+        for i, text in enumerate(questions)
+    ]
     return data
 
 
-def _build_persisted_plan_with_questions(project_root: Path, registry: ProjectRegistry, *, questions: list[str]):
+def _build_persisted_plan_with_questions(
+    project_root: Path, registry: ProjectRegistry, *, questions: list[str], classification: str = "human_decision_required"
+):
     _initialize(project_root, registry)
     session = prepare_planning_session(project_root, "Replace the placeholder tests.")
-    plan = parse_project_plan(_valid_plan_data_with_questions(questions), goal=session.goal)
+    plan = parse_project_plan(_valid_plan_data_with_questions(questions, classification=classification), goal=session.goal)
     analyzer = _ScriptedPlanAnalyzer(
         "claude", [PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")]
     )
@@ -709,6 +714,34 @@ def test_no_questions_does_not_block_eligibility(project_root: Path, registry: P
     assert preflight.questions_block_execution is False
     assert preflight.eligible is True
     assert not any(b.code == PreflightBlockerCode.UNRESOLVED_PLAN_QUESTIONS for b in preflight.blockers)
+
+
+def test_routine_classified_question_does_not_block_eligibility(project_root: Path, registry: ProjectRegistry):
+    """A v3 plan question classified `routine_implementation` must never
+    block eligibility -- only `human_decision_required` does (see
+    `orch.plan_model.ProjectPlan.has_blocking_questions` and
+    `orch.question_classification`).
+    """
+    persisted = _build_persisted_plan_with_questions(
+        project_root, registry, questions=["Should the helper be named _fmt or _format?"], classification="routine_implementation"
+    )
+
+    preflight = compute_execution_preflight(persisted, project_root)
+
+    assert preflight.questions_block_execution is False
+    assert preflight.eligible is True
+    assert not any(b.code == PreflightBlockerCode.UNRESOLVED_PLAN_QUESTIONS for b in preflight.blockers)
+
+
+def test_capability_classified_question_does_not_block_eligibility(project_root: Path, registry: ProjectRegistry):
+    persisted = _build_persisted_plan_with_questions(
+        project_root, registry, questions=["Can Orch run a network request?"], classification="capability_limitation"
+    )
+
+    preflight = compute_execution_preflight(persisted, project_root)
+
+    assert preflight.questions_block_execution is False
+    assert preflight.eligible is True
 
 
 def test_assumptions_and_uncertainties_never_block_eligibility(project_root: Path, registry: ProjectRegistry):

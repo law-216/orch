@@ -30,6 +30,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
 from orch.manager_decision import ManagerDecision
+from orch.orchestration_evidence import OrchestrationEvidence
 from orch.orchestration_session import ExecutionSummary
 from orch.project_profile import HumanAnswer, ProjectProfile
 from orch.project_snapshot import ProjectSnapshot
@@ -65,6 +66,12 @@ class ManagerGoalRequest:
     snapshot: ProjectSnapshot
     timeout_seconds: float = 120.0
     human_answers: tuple[HumanAnswer, ...] = ()
+    # See `orch.orchestration_evidence`'s module docstring -- Orch's own
+    # computed, bounded account of everything it already knows about this
+    # session (worker questions, human answers, file/command/rollback
+    # evidence). Empty by construction for a session's FIRST goal call
+    # (nothing has happened yet); non-empty on a resume.
+    evidence: OrchestrationEvidence = OrchestrationEvidence()
 
 
 @dataclass(frozen=True)
@@ -88,6 +95,16 @@ class ManagerEvaluationRequest:
     project: ProjectProfile
     timeout_seconds: float = 120.0
     human_answers: tuple[HumanAnswer, ...] = ()
+    evidence: OrchestrationEvidence = OrchestrationEvidence()
+    # See `orch.convergence`/this milestone's "STAGE CONVERGENCE": True
+    # exactly when Orch itself has detected no material evidence progress
+    # across the last several iterations for the SAME delegated objective.
+    # When True, the prompt tells the manager explicitly that it may NOT
+    # delegate another equivalent task -- see
+    # `orch.providers.manager_prompt`'s "CONVERGENCE NOTICE". `False`
+    # (default) renders byte-identical prompt output to before this field
+    # existed.
+    force_convergence_notice: bool = False
 
 
 @dataclass(frozen=True)
@@ -149,6 +166,7 @@ class StageManagerGoalRequest:
     prior_attempt_notes: tuple[str, ...] = ()
     timeout_seconds: float = 120.0
     human_answers: tuple[HumanAnswer, ...] = ()
+    evidence: OrchestrationEvidence = OrchestrationEvidence()
 
 
 @dataclass(frozen=True)
@@ -170,6 +188,8 @@ class StageManagerEvaluationRequest:
     capability_manifest: tuple[str, ...] = ()
     timeout_seconds: float = 120.0
     human_answers: tuple[HumanAnswer, ...] = ()
+    evidence: OrchestrationEvidence = OrchestrationEvidence()
+    force_convergence_notice: bool = False
 
 
 @dataclass(frozen=True)

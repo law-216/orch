@@ -1,7 +1,12 @@
-"""Tests for ProjectPlan schema v2 (`orch.plan_model.parse_project_plan_v2`,
-exported as the plain `orch.plan_model.parse_project_plan` -- see that
-module's "SCHEMA VERSIONING"). This is the CURRENT schema every fresh
-provider response and `orch plan` call produces today.
+"""Tests for ProjectPlan schema v2 (`orch.plan_model.parse_project_plan_v2`)
+-- see `orch.plan_model`'s "SCHEMA VERSIONING". v2 is now HISTORICAL (kept
+permanently loadable, per that module's docstring) -- v3
+(`orch.plan_model.parse_project_plan_v3`, exported as the plain
+`orch.plan_model.parse_project_plan`) is the current schema. v2's own step
+schema (structured `command_spec`, command-bearing ActionType rules) is
+unchanged and reused verbatim by v3 -- only the top-level question
+representation differs (see `test_plan_model_v3.py`) -- so every test below
+still exercises real, current behavior via `parse_project_plan_v2` directly.
 
 Mirrors test_plan_model.py's structure (which covers the same generic
 ProjectPlan-level rules against the historical v1 schema) but focuses on
@@ -16,7 +21,7 @@ import pytest
 from orch.command_spec import CommandSpec
 from orch.errors import InvalidPlanResponseError
 from orch.permissions import ActionType
-from orch.plan_model import COMMAND_BEARING_ACTION_TYPES, parse_project_plan, parse_project_plan_v2
+from orch.plan_model import COMMAND_BEARING_ACTION_TYPES, parse_project_plan_v2
 
 
 def _step(**overrides) -> dict:
@@ -57,24 +62,15 @@ def _plan(**overrides) -> dict:
     return payload
 
 
-# ---------------------------------------------------------------------------
-# parse_project_plan is parse_project_plan_v2 -- the CURRENT schema.
-# ---------------------------------------------------------------------------
-
-
-def test_parse_project_plan_is_the_v2_parser():
-    assert parse_project_plan is parse_project_plan_v2
-
-
 def test_parses_a_valid_v2_plan_with_no_command():
-    plan = parse_project_plan(_plan(), goal="Replace the placeholder tests.")
+    plan = parse_project_plan_v2(_plan(), goal="Replace the placeholder tests.")
     assert plan.schema_version == 2
     assert plan.steps[0].command_spec is None
     assert plan.steps[0].proposed_command is None
 
 
 def test_parses_a_valid_v2_plan_with_a_command_bearing_step():
-    plan = parse_project_plan(_plan(steps=[_step(), _command_step(step_id="s2")]), goal="goal")
+    plan = parse_project_plan_v2(_plan(steps=[_step(), _command_step(step_id="s2")]), goal="goal")
     step = plan.steps[1]
     assert step.command_spec == CommandSpec(argv=("pytest",), cwd=".", purpose="Run the test suite.")
     assert step.proposed_command is None
@@ -88,7 +84,7 @@ def test_parses_a_valid_v2_plan_with_a_command_bearing_step():
 def test_proposed_command_field_is_rejected():
     data = _plan(steps=[_step(proposed_command="pytest")])
     with pytest.raises(InvalidPlanResponseError, match="proposed_command"):
-        parse_project_plan(data, goal="goal")
+        parse_project_plan_v2(data, goal="goal")
 
 
 def test_proposed_command_null_is_still_rejected_as_unknown_field():
@@ -97,7 +93,7 @@ def test_proposed_command_null_is_still_rejected_as_unknown_field():
     """
     data = _plan(steps=[_step(proposed_command=None)])
     with pytest.raises(InvalidPlanResponseError, match="proposed_command"):
-        parse_project_plan(data, goal="goal")
+        parse_project_plan_v2(data, goal="goal")
 
 
 # ---------------------------------------------------------------------------
@@ -112,6 +108,7 @@ def test_command_bearing_action_types_are_exactly_the_documented_set():
         ActionType.RUN_LINTER,
         ActionType.RUN_COMMAND,
         ActionType.INSTALL_DEPENDENCY,
+        ActionType.RUN_PROJECT_COMMAND,
     }
 
 
@@ -121,7 +118,7 @@ def test_command_bearing_action_types_are_exactly_the_documented_set():
 def test_command_bearing_action_type_missing_command_spec_is_rejected(action_type):
     data = _plan(steps=[_step(proposed_action_type=action_type, target_paths=[], command_spec=None)])
     with pytest.raises(InvalidPlanResponseError, match="command_spec"):
-        parse_project_plan(data, goal="goal")
+        parse_project_plan_v2(data, goal="goal")
 
 
 @pytest.mark.parametrize(
@@ -137,7 +134,7 @@ def test_command_bearing_action_type_with_valid_command_spec_is_accepted(action_
             )
         ]
     )
-    plan = parse_project_plan(data, goal="goal")
+    plan = parse_project_plan_v2(data, goal="goal")
     assert plan.steps[0].command_spec.argv == ("do-the-thing",)
 
 
@@ -173,12 +170,12 @@ def test_non_command_bearing_action_type_with_command_spec_is_rejected(action_ty
         ]
     )
     with pytest.raises(InvalidPlanResponseError, match="command_spec"):
-        parse_project_plan(data, goal="goal")
+        parse_project_plan_v2(data, goal="goal")
 
 
 def test_non_command_bearing_action_type_with_null_command_spec_is_fine():
     data = _plan(steps=[_step(proposed_action_type="git_push", target_paths=[], command_spec=None)])
-    plan = parse_project_plan(data, goal="goal")
+    plan = parse_project_plan_v2(data, goal="goal")
     assert plan.steps[0].command_spec is None
 
 
@@ -191,25 +188,25 @@ def test_non_command_bearing_action_type_with_null_command_spec_is_fine():
 def test_command_spec_empty_argv_is_rejected():
     data = _plan(steps=[_command_step(command_spec={"argv": [], "cwd": ".", "purpose": ""})])
     with pytest.raises(InvalidPlanResponseError):
-        parse_project_plan(data, goal="goal")
+        parse_project_plan_v2(data, goal="goal")
 
 
 def test_command_spec_non_string_argv_item_is_rejected():
     data = _plan(steps=[_command_step(command_spec={"argv": ["pytest", 123], "cwd": ".", "purpose": ""})])
     with pytest.raises(InvalidPlanResponseError):
-        parse_project_plan(data, goal="goal")
+        parse_project_plan_v2(data, goal="goal")
 
 
 def test_command_spec_absolute_cwd_is_rejected():
     data = _plan(steps=[_command_step(command_spec={"argv": ["pytest"], "cwd": "/etc", "purpose": ""})])
     with pytest.raises(InvalidPlanResponseError):
-        parse_project_plan(data, goal="goal")
+        parse_project_plan_v2(data, goal="goal")
 
 
 def test_command_spec_dotdot_cwd_is_rejected():
     data = _plan(steps=[_command_step(command_spec={"argv": ["pytest"], "cwd": "..", "purpose": ""})])
     with pytest.raises(InvalidPlanResponseError):
-        parse_project_plan(data, goal="goal")
+        parse_project_plan_v2(data, goal="goal")
 
 
 def test_command_spec_unknown_key_is_rejected():
@@ -221,20 +218,20 @@ def test_command_spec_unknown_key_is_rejected():
         ]
     )
     with pytest.raises(InvalidPlanResponseError):
-        parse_project_plan(data, goal="goal")
+        parse_project_plan_v2(data, goal="goal")
 
 
 @pytest.mark.parametrize("bad_key", ["shell", "shell_true", "execute_now", "permission", "approved"])
 def test_command_spec_shell_and_permission_style_keys_are_rejected(bad_key):
     data = _plan(steps=[_command_step(command_spec={"argv": ["pytest"], bad_key: True})])
     with pytest.raises(InvalidPlanResponseError):
-        parse_project_plan(data, goal="goal")
+        parse_project_plan_v2(data, goal="goal")
 
 
 def test_command_spec_not_an_object_is_rejected():
     data = _plan(steps=[_command_step(command_spec="pytest")])
     with pytest.raises(InvalidPlanResponseError):
-        parse_project_plan(data, goal="goal")
+        parse_project_plan_v2(data, goal="goal")
 
 
 def test_command_spec_shell_metacharacters_in_argv_are_accepted_as_literal_data():
@@ -242,7 +239,7 @@ def test_command_spec_shell_metacharacters_in_argv_are_accepted_as_literal_data(
     string is just a literal argument, structurally valid.
     """
     data = _plan(steps=[_command_step(command_spec={"argv": ["echo", "a && b"], "cwd": "."})])
-    plan = parse_project_plan(data, goal="goal")
+    plan = parse_project_plan_v2(data, goal="goal")
     assert plan.steps[0].command_spec.argv == ("echo", "a && b")
 
 
@@ -256,19 +253,19 @@ def test_ai_supplied_permission_field_is_rejected():
     data = _plan()
     data["permission"] = "automatic"
     with pytest.raises(InvalidPlanResponseError):
-        parse_project_plan(data, goal="goal")
+        parse_project_plan_v2(data, goal="goal")
 
 
 def test_ai_supplied_approved_field_on_a_step_is_rejected():
     data = _plan(steps=[_step(approved=True)])
     with pytest.raises(InvalidPlanResponseError):
-        parse_project_plan(data, goal="goal")
+        parse_project_plan_v2(data, goal="goal")
 
 
 def test_unknown_step_field_is_rejected():
     data = _plan(steps=[_step(unexpected_field="whatever")])
     with pytest.raises(InvalidPlanResponseError):
-        parse_project_plan(data, goal="goal")
+        parse_project_plan_v2(data, goal="goal")
 
 
 # ---------------------------------------------------------------------------
@@ -286,4 +283,4 @@ def test_v2_parsing_never_invokes_a_subprocess(monkeypatch):
     monkeypatch.setattr(subprocess, "Popen", _boom)
 
     data = _plan(steps=[_step(), _command_step(step_id="s2")])
-    parse_project_plan(data, goal="goal")  # must not raise
+    parse_project_plan_v2(data, goal="goal")  # must not raise

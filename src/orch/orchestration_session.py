@@ -40,8 +40,10 @@ from orch.errors import (
     OrchestrationStateCorruptionError,
     ProjectProfileCorruptionError,
 )
+from orch.convergence import ConvergenceRecord
 from orch.manager_decision import ManagerDecision, parse_manager_decision
 from orch.project_profile import HumanAnswer
+from orch.question_classification import QuestionClassification
 from orch.stage_decision import StageManagerDecision, parse_stage_manager_decision
 from orch.worker_result import WorkerResult
 from orch.worker_task import WorkerTask
@@ -55,7 +57,14 @@ DECISION_SCHEMA_FREEFORM = "freeform"
 DECISION_SCHEMA_STAGE = "stage"
 _DECISION_SCHEMAS: frozenset[str] = frozenset({DECISION_SCHEMA_FREEFORM, DECISION_SCHEMA_STAGE})
 
-ORCHESTRATION_STATE_SCHEMA_VERSION = 1
+# v2 (current) adds `plan_questions`/`convergence_log` -- see this
+# milestone's "SCHEMA VERSIONING STRATEGY". A v1 session on disk is
+# upgraded on load (`_upgrade_session_dict`) by inserting empty lists for
+# both, never guessed at semantically -- an old session simply has no
+# question-classification/convergence history for iterations that predate
+# this milestone, which is always a safe, honest default.
+ORCHESTRATION_STATE_SCHEMA_VERSION = 2
+_PREVIOUS_ORCHESTRATION_STATE_SCHEMA_VERSION = 1
 
 DEFAULT_MAX_ITERATIONS = 5
 
@@ -110,6 +119,16 @@ class OrchestrationStatus(str, Enum):
     # cannot help; a human must address the missing capability (or the
     # goal/stage itself) and start fresh.
     BLOCKED_CAPABILITY = "blocked_capability"
+    # See `orch.convergence`/this milestone's "STAGE CONVERGENCE": Orch
+    # itself detected `NO_PROGRESS_THRESHOLD` consecutive iterations with
+    # the same delegated objective and no material evidence delta, issued
+    # one forced convergence-notice evaluation, and the manager STILL
+    # returned an equivalent delegation. Not resumable -- retrying the
+    # identical stuck session cannot help; see
+    # `orch.orchestrator._do_evaluate`'s "CONVERGENCE ENFORCEMENT, NOT
+    # INFERENCE" for why this is never inferred, only reached after an
+    # actual manager decision.
+    CONVERGENCE_BLOCKED = "convergence_blocked"
 
     @property
     def is_resumable(self) -> bool:
@@ -639,6 +658,109 @@ class RoadmapStageRef:
         return RoadmapStageRef(roadmap_run_id=roadmap_run_id, stage_id=stage_id)
 
 
+_PLAN_QUESTION_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "question_id",
+        "text",
+        "classification",
+        "task_id",
+        "plan_id",
+        "iteration",
+        "created_at",
+        "resolved",
+        "resolution_source",
+        "resolution_text",
+    }
+)
+
+
+@dataclass(frozen=True)
+class PersistedPlanQuestion:
+    """One worker-raised, classified plan question's durable history entry
+    -- see `orch.question_classification.PlanQuestion` for the plan-schema
+    (v3+) shape this is built from, and `orch.orchestrator` for where it is
+    appended (on plan creation) and later updated (a new tuple entry with
+    `resolved=True`, never mutated in place) as it is resolved.
+
+    `question_id` is namespaced to `(task_id, plan_id)`, not globally
+    unique -- see `orch.question_classification.PlanQuestion.question_id`'s
+    docstring; a durable, session-scoped identity is never needed beyond
+    "which plan raised this."
+
+    `resolution_source` is one of `"manager"`, `"human"`,
+    `"capability_handling"`, or `"orch_conservative_default"` -- a plain
+    string, not an enum, so a future resolution source can be added without
+    another schema version bump (this field is descriptive evidence, never
+    itself a control-flow input).
+    """
+
+    question_id: str
+    text: str
+    classification: QuestionClassification
+    task_id: str
+    plan_id: str
+    iteration: int
+    created_at: str
+    resolved: bool
+    resolution_source: str = ""
+    resolution_text: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "question_id": self.question_id,
+            "text": self.text,
+            "classification": self.classification.value,
+            "task_id": self.task_id,
+            "plan_id": self.plan_id,
+            "iteration": self.iteration,
+            "created_at": self.created_at,
+            "resolved": self.resolved,
+            "resolution_source": self.resolution_source,
+            "resolution_text": self.resolution_text,
+        }
+
+    @staticmethod
+    def from_dict(data: object) -> "PersistedPlanQuestion":
+        if not isinstance(data, dict):
+            raise OrchestrationStateCorruptionError(f"Malformed plan question record: {data!r}")
+        unexpected = sorted(set(data.keys()) - _PLAN_QUESTION_ALLOWED_KEYS)
+        if unexpected:
+            raise OrchestrationStateCorruptionError(f"Unexpected field(s) in plan question record: {', '.join(unexpected)}.")
+
+        def _string(key: str, *, required: bool = True) -> str:
+            value = data.get(key, "")
+            if not isinstance(value, str) or (required and not value):
+                raise OrchestrationStateCorruptionError(f"Plan question record is missing a non-empty '{key}'.")
+            return value
+
+        raw_classification = data.get("classification")
+        if not isinstance(raw_classification, str) or raw_classification not in {c.value for c in QuestionClassification}:
+            raise OrchestrationStateCorruptionError(
+                f"Plan question record has an unrecognized classification {raw_classification!r}."
+            )
+
+        iteration = data.get("iteration")
+        if not isinstance(iteration, int) or isinstance(iteration, bool):
+            raise OrchestrationStateCorruptionError("Plan question record field 'iteration' must be an integer.")
+
+        resolved = data.get("resolved")
+        if not isinstance(resolved, bool):
+            raise OrchestrationStateCorruptionError("Plan question record field 'resolved' must be a boolean.")
+
+        return PersistedPlanQuestion(
+            question_id=_string("question_id"),
+            text=_string("text"),
+            classification=QuestionClassification(raw_classification),
+            task_id=_string("task_id"),
+            plan_id=_string("plan_id"),
+            iteration=iteration,
+            created_at=_string("created_at"),
+            resolved=resolved,
+            resolution_source=_string("resolution_source", required=False),
+            resolution_text=_string("resolution_text", required=False),
+        )
+
+
 _SESSION_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "orchestration_id",
@@ -667,6 +789,8 @@ _SESSION_ALLOWED_KEYS: frozenset[str] = frozenset(
         "events",
         "provider_usage",
         "error_message",
+        "plan_questions",
+        "convergence_log",
     }
 )
 
@@ -713,6 +837,12 @@ class OrchestrationSession:
     events: tuple[OrchestrationEvent, ...] = ()
     provider_usage: tuple[ProviderUsageRecord, ...] = ()
     error_message: str = ""
+    # v2+ (see `ORCHESTRATION_STATE_SCHEMA_VERSION`) -- durable, structured
+    # worker-question and convergence history, see `PersistedPlanQuestion`/
+    # `orch.convergence.ConvergenceRecord`. Both empty for a session created
+    # (or, on load, upgraded from) before this milestone.
+    plan_questions: tuple[PersistedPlanQuestion, ...] = ()
+    convergence_log: tuple[ConvergenceRecord, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -742,6 +872,8 @@ class OrchestrationSession:
             "events": [e.to_dict() for e in self.events],
             "provider_usage": [u.to_dict() for u in self.provider_usage],
             "error_message": self.error_message,
+            "plan_questions": [q.to_dict() for q in self.plan_questions],
+            "convergence_log": [c.to_dict() for c in self.convergence_log],
         }
 
     @staticmethod
@@ -753,10 +885,19 @@ class OrchestrationSession:
             raise OrchestrationStateCorruptionError(f"Unexpected field(s) in orchestration session: {', '.join(unexpected)}.")
 
         schema_version = data.get("schema_version")
-        if schema_version != ORCHESTRATION_STATE_SCHEMA_VERSION:
+        if schema_version == _PREVIOUS_ORCHESTRATION_STATE_SCHEMA_VERSION:
+            # Upgrade-on-load: a v1 session never had `plan_questions`/
+            # `convergence_log` -- both default to empty, never guessed at
+            # semantically. See this milestone's "SCHEMA VERSIONING STRATEGY".
+            data = dict(data)
+            data.setdefault("plan_questions", [])
+            data.setdefault("convergence_log", [])
+            schema_version = ORCHESTRATION_STATE_SCHEMA_VERSION
+        elif schema_version != ORCHESTRATION_STATE_SCHEMA_VERSION:
             raise OrchestrationStateCorruptionError(
                 f"Orchestration session has schema_version {schema_version!r}, but this version of Orch only "
-                f"understands orchestration-state schema_version {ORCHESTRATION_STATE_SCHEMA_VERSION}."
+                f"understands orchestration-state schema_version {ORCHESTRATION_STATE_SCHEMA_VERSION} "
+                f"(or {_PREVIOUS_ORCHESTRATION_STATE_SCHEMA_VERSION}, upgraded automatically on load)."
             )
 
         def _string(key: str, *, required: bool = True) -> str:
@@ -845,6 +986,16 @@ class OrchestrationSession:
         raw_wait = data.get("pending_provider_wait")
         pending_provider_wait = ProviderWaitInfo.from_dict(raw_wait) if raw_wait is not None else None
 
+        raw_plan_questions = data.get("plan_questions", [])
+        if not isinstance(raw_plan_questions, list):
+            raise OrchestrationStateCorruptionError("Orchestration session field 'plan_questions' must be a list.")
+        plan_questions = tuple(PersistedPlanQuestion.from_dict(q) for q in raw_plan_questions)
+
+        raw_convergence_log = data.get("convergence_log", [])
+        if not isinstance(raw_convergence_log, list):
+            raise OrchestrationStateCorruptionError("Orchestration session field 'convergence_log' must be a list.")
+        convergence_log = tuple(ConvergenceRecord.from_dict(c) for c in raw_convergence_log)
+
         return OrchestrationSession(
             orchestration_id=_string("orchestration_id"),
             schema_version=schema_version,
@@ -872,6 +1023,8 @@ class OrchestrationSession:
             events=events,
             provider_usage=provider_usage,
             error_message=_string("error_message", required=False),
+            plan_questions=plan_questions,
+            convergence_log=convergence_log,
         )
 
 

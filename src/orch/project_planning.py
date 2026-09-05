@@ -33,6 +33,7 @@ from orch.plan_model import ProjectPlan
 from orch.plan_permissions import PlanStepPermission, classify_plan_steps
 from orch.project_init import build_provider_chain
 from orch.project_loader import LoadedProject, load_initialized_project
+from orch.project_profile import HumanAnswer
 from orch.project_snapshot import ProjectSnapshot, build_project_snapshot
 from orch.providers.base import PlanRequest, ProjectAnalyzer
 from orch.providers.router import AnalyzerRouter, RetryPolicy, RoutedPlanResult
@@ -66,6 +67,8 @@ class PlanningSession:
     # `orch.executor_capabilities.EXECUTOR_SUPPORTED_ACTION_TYPES` because
     # orchestration always intends to execute what it delegates.
     supported_action_types: "frozenset[ActionType] | None" = None
+    # OPTIONAL, empty by default -- see `orch.providers.base.PlanRequest.human_answers`.
+    human_answers: tuple[HumanAnswer, ...] = ()
 
 
 def prepare_planning_session(
@@ -74,6 +77,7 @@ def prepare_planning_session(
     *,
     advisory_decomposition: str = "",
     supported_action_types: "frozenset[ActionType] | None" = None,
+    human_answers: tuple[HumanAnswer, ...] = (),
 ) -> PlanningSession:
     """Load the initialized project at `project_root` and build a fresh snapshot.
 
@@ -91,6 +95,7 @@ def prepare_planning_session(
         goal=goal,
         advisory_decomposition=advisory_decomposition,
         supported_action_types=supported_action_types,
+        human_answers=human_answers,
     )
 
 
@@ -134,6 +139,7 @@ def run_planning_with_fallback(
         timeout_seconds=timeout_seconds,
         advisory_decomposition=session.advisory_decomposition,
         supported_action_types=session.supported_action_types,
+        human_answers=session.human_answers,
     )
     return router.run_planning(request)
 

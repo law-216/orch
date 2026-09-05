@@ -6,6 +6,7 @@ from orch.approval_model import ApprovalRequest, ApprovalStatus
 from orch.command_spec import CommandSpec
 from orch.errors import InvalidRunTransitionError, RunStateCorruptionError
 from orch.run_model import (
+    FileApplicationStatus,
     FileChangeRecord,
     RollbackStatus,
     RunRecord,
@@ -217,6 +218,44 @@ def test_file_change_record_bad_rollback_status_rejected():
     data["rollback_status"] = "nonsense"
     with pytest.raises(RunStateCorruptionError):
         FileChangeRecord.from_dict(data)
+
+
+def test_file_change_record_content_changed_round_trips():
+    record = FileChangeRecord(relative_path="src/a.py", operation="edit", content_changed=False)
+    restored = FileChangeRecord.from_dict(record.to_dict())
+    assert restored.content_changed is False
+
+
+def test_file_change_record_missing_content_changed_derives_from_hashes_for_edit():
+    """A pre-milestone record on disk never had `content_changed` -- see
+    this milestone's "NO-CONTENT-CHANGE REPRESENTATION". Loading it must
+    derive a conservative default from the hashes it DOES have, never fail
+    closed for this purely additive/informational field.
+    """
+    data = FileChangeRecord(
+        relative_path="src/a.py", operation="edit", pre_change_hash="h1", after_hash="h1",
+        application_status=FileApplicationStatus.APPLIED,
+    ).to_dict()
+    del data["content_changed"]
+    restored = FileChangeRecord.from_dict(data)
+    assert restored.content_changed is False
+
+    data2 = FileChangeRecord(
+        relative_path="src/a.py", operation="edit", pre_change_hash="h1", after_hash="h2",
+        application_status=FileApplicationStatus.APPLIED,
+    ).to_dict()
+    del data2["content_changed"]
+    restored2 = FileChangeRecord.from_dict(data2)
+    assert restored2.content_changed is True
+
+
+def test_file_change_record_missing_content_changed_defaults_true_for_create():
+    data = FileChangeRecord(
+        relative_path="src/a.py", operation="create", after_hash="h1", application_status=FileApplicationStatus.APPLIED
+    ).to_dict()
+    del data["content_changed"]
+    restored = FileChangeRecord.from_dict(data)
+    assert restored.content_changed is True
 
 
 # ---------------------------------------------------------------------------

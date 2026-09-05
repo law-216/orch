@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from orch.convergence import ConvergenceRecord
 from orch.errors import OrchestrationNotFoundError, OrchestrationStateCorruptionError
 from orch.manager_decision import ManagerDecision, ManagerDecisionType
 from orch.orchestration_session import (
@@ -12,11 +13,13 @@ from orch.orchestration_session import (
     OrchestrationEventType,
     OrchestrationSession,
     OrchestrationStatus,
+    PersistedPlanQuestion,
     ProviderUsageRecord,
     new_event,
     new_orchestration_session,
 )
 from orch.orchestration_state import load_orchestration, orchestrations_dir, save_orchestration
+from orch.question_classification import QuestionClassification
 from orch.worker_result import WorkerResult, WorkerResultKind
 from orch.worker_task import WorkerTask
 
@@ -93,6 +96,61 @@ def test_session_from_dict_rejects_bad_status():
 def test_event_round_trip():
     event = new_event(OrchestrationEventType.RUN_STARTED, "started", run_id="r1")
     assert OrchestrationEvent.from_dict(event.to_dict()) == event
+
+
+# ---------------------------------------------------------------------------
+# plan_questions / convergence_log -- this milestone's schema additions.
+# ---------------------------------------------------------------------------
+
+
+def test_session_with_plan_questions_and_convergence_log_round_trips():
+    import dataclasses
+
+    session = _sample_session()
+    question = PersistedPlanQuestion(
+        question_id="q1", text="Should this use snake_case?", classification=QuestionClassification.ROUTINE_IMPLEMENTATION,
+        task_id="t1", plan_id="plan-1", iteration=1, created_at="2026-01-01T00:00:00+00:00",
+        resolved=True, resolution_source="orch_conservative_default", resolution_text="Proceeded as proposed.",
+    )
+    record = ConvergenceRecord(
+        iteration=1, objective_fingerprint="fp1", evidence_fingerprint_before="e0", evidence_fingerprint_after="e1",
+        material_delta=True, manager_decision_kind="delegate_task",
+    )
+    session = dataclasses.replace(session, plan_questions=(question,), convergence_log=(record,))
+
+    round_tripped = OrchestrationSession.from_dict(session.to_dict())
+
+    assert round_tripped == session
+    assert round_tripped.plan_questions == (question,)
+    assert round_tripped.convergence_log == (record,)
+
+
+def test_session_schema_v1_upgrades_on_load_with_empty_defaults():
+    """A session persisted before this milestone (schema v1) has no
+    `plan_questions`/`convergence_log` keys at all -- loading it must
+    upgrade to v2 with empty defaults, never fail closed on a purely
+    additive field. See `orch.orchestration_session`'s "SCHEMA VERSIONING
+    STRATEGY".
+    """
+    session = _sample_session()
+    data = session.to_dict()
+    data["schema_version"] = 1
+    del data["plan_questions"]
+    del data["convergence_log"]
+
+    loaded = OrchestrationSession.from_dict(data)
+
+    assert loaded.schema_version == 2
+    assert loaded.plan_questions == ()
+    assert loaded.convergence_log == ()
+    assert loaded.status == session.status  # everything else still loads correctly
+
+
+def test_session_unrecognized_schema_version_still_fails_closed():
+    data = _sample_session().to_dict()
+    data["schema_version"] = 999
+    with pytest.raises(OrchestrationStateCorruptionError):
+        OrchestrationSession.from_dict(data)
 
 
 def test_event_from_dict_rejects_unexpected_field():

@@ -107,6 +107,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -147,9 +148,10 @@ from orch.execution_preflight import ExecutionPreflight, compute_execution_prefl
 from orch.file_application import apply_prepared_change_set, prepare_change_set, rollback_file_changes
 from orch.permissions import ActionType, PermissionEngine, PermissionOutcome, is_path_within_root
 from orch.plan_loader import load_plan
-from orch.plan_model import PLAN_SCHEMA_VERSION_V2, PlanStep, ProjectPlan
+from orch.plan_model import PLAN_SCHEMA_VERSION_V2, PLAN_SCHEMA_VERSION_V3, PlanStep, ProjectPlan
 from orch.plan_permissions import PlanStepPermission, classify_plan_step
 from orch.process_liveness import ProcessLiveness, check_process_liveness, current_host
+from orch.project_command import validate_project_command_spec
 from orch.project_init import build_provider_chain
 from orch.project_loader import LoadedProject, load_initialized_project
 from orch.project_snapshot import build_project_snapshot
@@ -213,7 +215,7 @@ _MUTATION_ACTION_TYPES: frozenset[ActionType] = frozenset(
 )
 _DIRECTORY_ACTION_TYPES: frozenset[ActionType] = frozenset({ActionType.CREATE_DIRECTORY})
 _COMMAND_ACTION_TYPES: frozenset[ActionType] = frozenset(
-    {ActionType.RUN_TESTS, ActionType.RUN_BUILD, ActionType.RUN_LINTER}
+    {ActionType.RUN_TESTS, ActionType.RUN_BUILD, ActionType.RUN_LINTER, ActionType.RUN_PROJECT_COMMAND}
 )
 
 DEFAULT_CHANGE_GENERATION_TIMEOUT_SECONDS = 120.0
@@ -318,7 +320,11 @@ def check_start_eligibility(
             ),
         )
 
-    if persisted.plan.schema_version != PLAN_SCHEMA_VERSION_V2:
+    if persisted.plan.schema_version not in (PLAN_SCHEMA_VERSION_V2, PLAN_SCHEMA_VERSION_V3):
+        # v2 and v3 share the identical execution-safe step schema
+        # (structured `command_spec`, never a raw `proposed_command`) --
+        # see `orch.plan_model`'s "SCHEMA VERSIONING". Only a v1 plan (or
+        # any future schema this Orch version predates) is refused here.
         return StartEligibility(
             preflight=None,
             refusals=(
@@ -664,6 +670,17 @@ def _execute_command_step(context: _RunExecutionContext, step: PlanStep) -> None
     _check_fingerprint(loaded, context.expected_fingerprint)
 
     assert step.command_spec is not None  # guaranteed: v2 schema + EXECUTOR_SUPPORTED_ACTION_TYPES
+
+    if step.proposed_action_type == ActionType.RUN_PROJECT_COMMAND:
+        # TOCTOU re-check immediately before launch -- mirrors every other
+        # command-bearing step's fingerprint re-check above, and
+        # `orch.command_execution`'s own cwd re-validation. A meaningful
+        # amount of time (a full AI planning round-trip) may have passed
+        # since `orch.plan_permissions.classify_plan_step` first validated
+        # this proposal; never trust that earlier check alone.
+        validation = validate_project_command_spec(step.command_spec, loaded.root, sys.executable)
+        if not validation.ok:
+            raise _StepExecutionFailed(f"run_project_command re-validation failed: {validation.reason}")
 
     try:
         result = execute_command_spec(step.command_spec, loaded.root, timeout_seconds=context.command_timeout_seconds)

@@ -289,9 +289,10 @@ class ExecutionPreflight:
 
     @property
     def questions_block_execution(self) -> bool:
-        """True when `ProjectPlan.questions` is non-empty -- see module
-        docstring "UNRESOLVED PLAN QUESTIONS". Deliberately independent of
-        `assumptions`/`uncertainties`, which never block eligibility.
+        """True when the plan has an unresolved, blocking question -- see
+        module docstring "UNRESOLVED PLAN QUESTIONS". Deliberately
+        independent of `assumptions`/`uncertainties`, which never block
+        eligibility.
         """
         return bool(self.unresolved_questions)
 
@@ -372,7 +373,11 @@ def compute_execution_preflight(
         command_replan_step_ids = tuple(
             step.step_id for step in persisted.plan.steps if step.proposed_command is not None
         )
-    elif persisted.plan.schema_version == PLAN_SCHEMA_VERSION_V2:
+    elif persisted.plan.schema_version >= PLAN_SCHEMA_VERSION_V2:
+        # v2 and v3+ share the exact same step-level command schema
+        # (`command_spec`) -- see `orch.plan_model`'s "SCHEMA VERSIONING":
+        # v3 only changes the top-level question representation. Both get
+        # the same cwd-escape check.
         command_cwd_escape_step_ids = tuple(
             step.step_id
             for step in persisted.plan.steps
@@ -415,11 +420,12 @@ def compute_execution_preflight(
                 "yourself before proceeding.",
             )
         )
-    if persisted.plan.questions:
+    blocking_questions = persisted.plan.blocking_question_texts
+    if blocking_questions:
         blockers.append(
             PreflightBlocker(
                 PreflightBlockerCode.UNRESOLVED_PLAN_QUESTIONS,
-                f"This plan has {len(persisted.plan.questions)} unresolved question(s) needing human "
+                f"This plan has {len(blocking_questions)} unresolved question(s) needing human "
                 "clarification before it can proceed confidently. Answer them and re-plan before "
                 "executing -- Orch will not decide them automatically.",
             )
@@ -457,7 +463,7 @@ def compute_execution_preflight(
         current_fingerprint=current_fingerprint,
         project_identity_matches=identity_matches,
         project_rules=project_rules,
-        unresolved_questions=persisted.plan.questions,
+        unresolved_questions=blocking_questions,
         current_permissions=current_permissions,
         command_replan_step_ids=command_replan_step_ids,
         command_cwd_escape_step_ids=command_cwd_escape_step_ids,

@@ -128,6 +128,12 @@ class PlanRequest:
     snapshot: ProjectSnapshot
     timeout_seconds: float = 120.0
     advisory_decomposition: str = ""
+    # OPTIONAL, empty by default -- see `orch.providers.prompt.build_planning_prompt`'s
+    # `human_answers` parameter. Set by `orch.orchestrator` when re-planning
+    # after a human answered a `human_decision_required` plan question this
+    # SAME worker task previously raised (see `orch.question_classification`).
+    # Never set for an ordinary `orch plan` call.
+    human_answers: tuple[HumanAnswer, ...] = ()
     # OPTIONAL, `None` by default -- when a caller (see `orch.orchestrator`,
     # both freeform and roadmap modes) knows the plan will actually be
     # EXECUTED, it supplies the executor's real capability manifest (see

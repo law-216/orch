@@ -51,6 +51,40 @@ def test_edit_applies_new_content_and_backs_up_original(project_root: Path, orch
     assert Path(record.backup_location).read_bytes() == original_bytes
 
 
+def test_edit_with_actually_different_content_is_content_changed(project_root: Path, orch_dir: Path):
+    cs = ChangeSet(
+        step_id="s1",
+        changes=(
+            FileChange(operation=FileChangeOperation.EDIT, relative_path="tests/test_x.py", new_content="def test_real():\n    assert 1 == 1\n"),
+        ),
+    )
+    result = apply_change_set(project_root, orch_dir, "run1", "s1", cs)
+    record = result.file_changes[0]
+    assert record.pre_change_hash != record.after_hash
+    assert record.content_changed is True
+
+
+def test_edit_with_identical_content_is_not_content_changed(project_root: Path, orch_dir: Path):
+    """An edit step that rewrites a file with the EXACT SAME bytes it
+    already had must be reported as `content_changed=False` -- see this
+    milestone's "NO-CONTENT-CHANGE REPRESENTATION" (the TaskFlow smoke's
+    misleading no-op-edit reports).
+    """
+    # Read raw bytes (never `.read_text()`, which applies universal-newline
+    # translation on Windows and would make the "identical content"
+    # round-trip write back DIFFERENT bytes than the original).
+    original = (project_root / "tests" / "test_x.py").read_bytes().decode("utf-8")
+    cs = ChangeSet(
+        step_id="s1",
+        changes=(FileChange(operation=FileChangeOperation.EDIT, relative_path="tests/test_x.py", new_content=original),),
+    )
+    result = apply_change_set(project_root, orch_dir, "run1", "s1", cs)
+    record = result.file_changes[0]
+    assert record.pre_change_hash == record.after_hash
+    assert record.content_changed is False
+    assert record.application_status == FileApplicationStatus.APPLIED
+
+
 def test_create_writes_new_file_with_no_pre_change_hash(project_root: Path, orch_dir: Path):
     cs = ChangeSet(
         step_id="s2",

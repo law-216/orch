@@ -176,6 +176,7 @@ _FILE_CHANGE_RECORD_KEYS: frozenset[str] = frozenset(
         "after_hash",
         "application_status",
         "rollback_status",
+        "content_changed",
     }
 )
 
@@ -207,6 +208,17 @@ class FileChangeRecord:
     after_hash: str | None = None
     application_status: FileApplicationStatus = FileApplicationStatus.PREPARED
     rollback_status: RollbackStatus = RollbackStatus.NOT_APPLICABLE
+    # Only meaningful once `application_status == APPLIED` (like
+    # `rollback_status`) -- set by `orch.file_application._apply_one`:
+    # `True` for create/delete (existence itself changed), or
+    # `pre_change_hash != after_hash` for an edit. Defaults `True` for a
+    # still-`PREPARED`/`FAILED` record, where it is not yet meaningful --
+    # see this milestone's "NO-CONTENT-CHANGE REPRESENTATION". Distinct
+    # from a new `FileApplicationStatus` member on purpose: several call
+    # sites already branch on `application_status == APPLIED` for
+    # rollback-eligibility, and a boolean flag cannot change any of that
+    # existing behavior by construction.
+    content_changed: bool = True
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -218,6 +230,7 @@ class FileChangeRecord:
             "after_hash": self.after_hash,
             "application_status": self.application_status.value,
             "rollback_status": self.rollback_status.value,
+            "content_changed": self.content_changed,
         }
 
     @staticmethod
@@ -253,6 +266,24 @@ class FileChangeRecord:
         raw_rollback_status = data.get("rollback_status", RollbackStatus.NOT_APPLICABLE.value)
         if raw_rollback_status not in {s.value for s in RollbackStatus}:
             raise RunStateCorruptionError(f"File change record has an unrecognized rollback_status {raw_rollback_status!r}.")
+
+        raw_content_changed = data.get("content_changed")
+        if raw_content_changed is None:
+            # Pre-dates this milestone's "content_changed" field -- derive
+            # conservatively rather than fail closed (purely additive,
+            # informational data): a create/delete always changed
+            # existence; an edit changed content iff its hash actually
+            # differs; anything not yet APPLIED defaults True (never
+            # meaningful yet).
+            if operation in ("create", "delete") or pre_change_hash is None or after_hash is None:
+                content_changed = True
+            else:
+                content_changed = pre_change_hash != after_hash
+        elif isinstance(raw_content_changed, bool):
+            content_changed = raw_content_changed
+        else:
+            raise RunStateCorruptionError("File change record field 'content_changed' must be a boolean.")
+
         return FileChangeRecord(
             relative_path=relative_path,
             operation=operation,
@@ -262,6 +293,7 @@ class FileChangeRecord:
             after_hash=after_hash,
             application_status=FileApplicationStatus(raw_application_status),
             rollback_status=RollbackStatus(raw_rollback_status),
+            content_changed=content_changed,
         )
 
 

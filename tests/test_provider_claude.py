@@ -883,7 +883,7 @@ def _valid_plan_payload(**overrides: object) -> dict[str, object]:
         ],
         "assumptions": [],
         "uncertainties": [],
-        "questions": [],
+        "structured_questions": [],
         "verification_strategy": "Run pytest.",
     }
     payload.update(overrides)

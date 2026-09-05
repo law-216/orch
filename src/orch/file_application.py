@@ -297,23 +297,36 @@ def _apply_one(project_root: Path, change: FileChange, record: FileChangeRecord)
         tmp_path = target.with_name(f"{target.name}.orch-tmp-{uuid.uuid4().hex}")
         tmp_path.write_bytes(content_bytes)
         os.replace(tmp_path, target)
+        # A create always changes existence -- content_changed=True
+        # unconditionally (see run_model.FileChangeRecord's docstring).
         return dataclasses.replace(
-            record, after_hash=_hash_bytes(content_bytes), application_status=FileApplicationStatus.APPLIED
+            record, after_hash=_hash_bytes(content_bytes), application_status=FileApplicationStatus.APPLIED,
+            content_changed=True,
         )
 
     _require_unchanged_since_backup(target, record, change.relative_path)
 
     if change.operation == FileChangeOperation.DELETE:
         target.unlink()
-        return dataclasses.replace(record, after_hash=None, application_status=FileApplicationStatus.APPLIED)
+        # A delete always changes existence -- content_changed=True
+        # unconditionally.
+        return dataclasses.replace(
+            record, after_hash=None, application_status=FileApplicationStatus.APPLIED, content_changed=True
+        )
 
     assert change.new_content is not None
     content_bytes = change.new_content.encode("utf-8")
+    new_hash = _hash_bytes(content_bytes)
     tmp_path = target.with_name(f"{target.name}.orch-tmp-{uuid.uuid4().hex}")
     tmp_path.write_bytes(content_bytes)
     os.replace(tmp_path, target)
+    # An edit only changed CONTENT if the new bytes actually differ from
+    # the original backed-up bytes -- see this milestone's "NO-CONTENT-
+    # CHANGE REPRESENTATION" (fixes the TaskFlow smoke's misleading
+    # no-op-edit reports).
     return dataclasses.replace(
-        record, after_hash=_hash_bytes(content_bytes), application_status=FileApplicationStatus.APPLIED
+        record, after_hash=new_hash, application_status=FileApplicationStatus.APPLIED,
+        content_changed=new_hash != record.pre_change_hash,
     )
 
 

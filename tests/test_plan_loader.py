@@ -8,7 +8,7 @@ import pytest
 
 from orch.errors import PlanNotFoundError, PlanStateCorruptionError
 from orch.plan_loader import get_most_recent_plan, list_plans, load_plan, parse_persisted_plan
-from orch.plan_model import parse_project_plan, parse_project_plan_v1
+from orch.plan_model import PLAN_SCHEMA_VERSION_V3, parse_project_plan, parse_project_plan_v1
 from orch.plan_permissions import classify_plan_steps
 from orch.project_profile import build_project_profile
 from orch.project_snapshot import build_project_snapshot
@@ -391,15 +391,15 @@ def test_v1_plan_is_never_upgraded_to_v2_on_load(project_root: Path):
     assert loaded.plan.steps[0].command_spec is None
 
 
-def test_v1_and_v2_plans_coexist_in_the_same_plans_directory(project_root: Path):
+def test_v1_and_current_plans_coexist_in_the_same_plans_directory(project_root: Path):
     orch_dir = project_root / ".orch"
     v1 = dataclasses.replace(_persisted_v1(project_root, goal="v1 goal"), created_at="2026-01-01T00:00:00+00:00")
-    v2 = dataclasses.replace(_persisted(project_root, goal="v2 goal"), created_at="2026-01-02T00:00:00+00:00")
+    current = dataclasses.replace(_persisted(project_root, goal="current goal"), created_at="2026-01-02T00:00:00+00:00")
     save_plan(orch_dir, v1)
-    save_plan(orch_dir, v2)
+    save_plan(orch_dir, current)
 
     plans = list_plans(orch_dir)
-    assert [p.plan.schema_version for p in plans] == [1, 2]
+    assert [p.plan.schema_version for p in plans] == [1, PLAN_SCHEMA_VERSION_V3]
 
 
 # ---------------------------------------------------------------------------

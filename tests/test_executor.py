@@ -130,7 +130,12 @@ def _real_test_content() -> str:
 
 
 def _plan_dict(
-    *, command_argv: tuple[str, ...], cwd: str = ".", extra_steps: list | None = None, questions: list[str] | None = None
+    *,
+    command_argv: tuple[str, ...],
+    cwd: str = ".",
+    extra_steps: list | None = None,
+    questions: list[str] | None = None,
+    question_classification: str = "human_decision_required",
 ) -> dict:
     steps = [
         {
@@ -168,7 +173,10 @@ def _plan_dict(
         steps.extend(extra_steps)
     plan: dict = {"summary": "Replace placeholder tests.", "steps": steps}
     if questions:
-        plan["questions"] = questions
+        plan["structured_questions"] = [
+            {"question_id": f"q{i}", "text": text, "classification": question_classification}
+            for i, text in enumerate(questions)
+        ]
     return plan
 
 

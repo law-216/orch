@@ -255,6 +255,7 @@ EXIT_ROADMAP_STAGE_BLOCKED = 115
 EXIT_ROADMAP_STAGE_FAILED = 116
 EXIT_ROADMAP_TOTAL_ITERATION_LIMIT_REACHED = 117
 EXIT_ROADMAP_RESUME_REFUSED = 118
+EXIT_ROADMAP_STAGE_BLOCKED_CONVERGENCE = 119
 EXIT_ROADMAP_ANSWER_RECORDED = 120
 EXIT_ROADMAP_ANSWER_REFUSED = 121
 EXIT_ROADMAP_STATUS_NOT_FOUND = 122
@@ -1251,6 +1252,7 @@ _ROADMAP_EXIT_CODES: dict[RoadmapStatus, int] = {
     RoadmapStatus.WAITING_FOR_APPROVAL: EXIT_ROADMAP_WAITING_FOR_APPROVAL,
     RoadmapStatus.WAITING_FOR_PROVIDER: EXIT_ROADMAP_WAITING_FOR_PROVIDER,
     RoadmapStatus.STAGE_BLOCKED: EXIT_ROADMAP_STAGE_BLOCKED,
+    RoadmapStatus.STAGE_BLOCKED_CONVERGENCE: EXIT_ROADMAP_STAGE_BLOCKED_CONVERGENCE,
     RoadmapStatus.STAGE_FAILED: EXIT_ROADMAP_STAGE_FAILED,
     RoadmapStatus.TOTAL_ITERATION_LIMIT_REACHED: EXIT_ROADMAP_TOTAL_ITERATION_LIMIT_REACHED,
     RoadmapStatus.PROJECT_COMPLETE: EXIT_ROADMAP_PROJECT_COMPLETE,
@@ -1301,6 +1303,12 @@ def _render_roadmap_pause_hints(state: RoadmapRunState) -> list[str]:
     elif state.status in (RoadmapStatus.STAGE_BLOCKED, RoadmapStatus.STAGE_FAILED):
         lines.append("")
         lines.append("This stage requires human attention -- see 'orch roadmap status' for full attempt history.")
+    elif state.status == RoadmapStatus.STAGE_BLOCKED_CONVERGENCE:
+        lines.append("")
+        lines.append(
+            "This stage stopped: repeated equivalent work produced no new evidence. See 'orch roadmap status' "
+            "for the accumulated evidence and the manager's repeated objective."
+        )
     return lines
 
 
@@ -1382,9 +1390,29 @@ def _cmd_roadmap_answer(args: argparse.Namespace) -> int:
 
 def _render_roadmap_status(view: RoadmapRunView) -> str:
     lines = [_render_roadmap_progress(view.state), ""]
+    if view.blockers:
+        lines.append(f"Blocker: {', '.join(view.blockers)}")
+    else:
+        lines.append("Blocker: none")
+    lines.append("")
     for stage_view in view.stages:
         record = stage_view.record
         lines.append(f"Stage '{record.stage_id}' ({record.status.value}):")
+        verified, partial, unverified = stage_view.acceptance_criteria_counts
+        if verified or partial or unverified:
+            lines.append(f"  Acceptance criteria: {verified} VERIFIED / {partial} PARTIAL / {unverified} UNVERIFIED")
+        if stage_view.latest_manager_decision_kind:
+            lines.append(f"  Latest manager decision: {stage_view.latest_manager_decision_kind}")
+        lines.append(f"  Evidence: {stage_view.evidence_progress}")
+        counts = stage_view.question_counts
+        if any(counts.values()):
+            lines.append(
+                f"  Questions: {counts['routine_resolved']} routine (auto-resolved), "
+                f"{counts['capability_related']} capability-related, "
+                f"{counts['human_required_pending']} human-required pending"
+            )
+        if stage_view.evidence is not None and not stage_view.evidence.rollback.complete:
+            lines.append(f"  Rollback: INCOMPLETE -- {stage_view.evidence.rollback.failure_reason}")
         for attempt, session in zip(record.attempts, stage_view.sessions):
             ended = attempt.ended_status or "active"
             lines.append(f"  Attempt {attempt.attempt_number}: {attempt.orchestration_id} -- {ended} ({attempt.iterations_used} iteration(s))")

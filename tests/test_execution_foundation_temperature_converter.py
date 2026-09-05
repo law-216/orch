@@ -48,7 +48,7 @@ from orch.errors import RunNotEligibleError
 from orch.execution_preflight import PreflightBlockerCode, compute_execution_preflight
 from orch.permissions import PermissionOutcome
 from orch.plan_loader import load_plan
-from orch.plan_model import parse_project_plan, parse_project_plan_v1
+from orch.plan_model import PLAN_SCHEMA_VERSION_V3, parse_project_plan, parse_project_plan_v1
 from orch.project_finalize import finalize_project_initialization
 from orch.project_planning import finalize_plan, prepare_planning_session, run_planning_with_fallback
 from orch.project_profile import build_project_profile
@@ -410,7 +410,7 @@ def test_v2_temperature_converter_plan_with_command_spec_is_execution_eligible(
     # --- orch plan (v2, current) -------------------------------------------
     session = prepare_planning_session(project_root, "Replace the placeholder tests with real converter tests.")
     plan = parse_project_plan(_v2_plan_data(), goal=session.goal)
-    assert plan.schema_version == 2
+    assert plan.schema_version == PLAN_SCHEMA_VERSION_V3
     analyzer = _ScriptedPlanAnalyzer(
         "claude", [PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")]
     )
@@ -425,7 +425,7 @@ def test_v2_temperature_converter_plan_with_command_spec_is_execution_eligible(
     orch_dir = project_root / ".orch"
     save_plan(orch_dir, persisted)
     reloaded_plan = load_plan(orch_dir, persisted.plan_id)
-    assert reloaded_plan.plan.schema_version == 2
+    assert reloaded_plan.plan.schema_version == PLAN_SCHEMA_VERSION_V3
 
     # --- execution preflight --------------------------------------------
     preflight = compute_execution_preflight(reloaded_plan, project_root)
