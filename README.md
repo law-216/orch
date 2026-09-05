@@ -22,10 +22,13 @@ human question flow, a final human-reviewed project profile, and (only on
 explicit approval) `.orch/` project-profile generation and global project
 registration -- and now `orch plan`, which turns a plain-language task goal
 into a read-only, structured, deterministically-permission-classified task
-plan for an already-initialized project. There is still no agent loop, no
-autonomous project execution (`orch plan` never runs anything a plan
-proposes), and no automatic background resume of blocked analysis/planning
-work yet -- see "Not yet implemented" below.
+plan for an already-initialized project, plus a bounded manager/worker
+orchestration loop and a local `orch ui` web dashboard (read-only project/
+roadmap visibility, plus human-question/approval/resume actions on an
+already-started roadmap -- see "Web UI" below). There is still no automatic
+background resume of blocked analysis/planning work, and no starting or
+resuming a project/roadmap from the web UI itself yet -- see "Not yet
+implemented" below.
 
 ## Command line
 
@@ -37,6 +40,7 @@ orch init [PATH]
 orch projects
 orch plan "GOAL"
 orch plan PATH "GOAL"
+orch ui [--host 127.0.0.1] [--port 8765] [--no-browser]
 ```
 
 - `orch init [PATH]` runs Orch's full project onboarding flow against the
@@ -861,6 +865,47 @@ not replace `orch plan`/`orch start`/`orch approve`/`orch reject`/`orch
 resume`/`orch recover` -- all remain valid, directly-controlled
 lower-level workflows, unregressed by this milestone.
 
+## Web UI
+
+```
+cd web
+npm install
+npm run build     # produces web/dist/, a local build artifact (gitignored)
+cd ..
+orch ui            # serves the API + the built frontend at http://127.0.0.1:8765
+```
+
+`orch ui` (`src/orch/ui_server.py`, `src/orch/api/`) is a **thin client**
+over Orch's existing project registry and roadmap-orchestration services --
+it never contains business logic of its own. Every route under
+`/api/v1/*` (`src/orch/api/routes/`) resolves inputs, calls an
+already-existing, UI-agnostic domain function (`describe_roadmap_run`,
+`resume_roadmap_run`, `submit_roadmap_human_answers`,
+`orch.executor.approve_run`/`reject_run`), and maps the result to a
+Pydantic response model -- the same permission, billing, claim, and
+crash-safety systems the CLI already enforces apply identically here, since
+the API never bypasses them.
+
+**Local-only by default.** `orch ui` binds to `127.0.0.1` unless you pass
+`--host` with an explicit non-loopback address AND `--unsafe-allow-remote`
+-- otherwise it refuses to start rather than silently exposing this
+project's data and action endpoints (answers, approvals, resume) to your
+network. `--port` (default `8765`) and `--no-browser` (skip auto-opening a
+browser tab) are also available; see `orch ui --help`.
+
+**Frontend development.** The commands above build once and serve
+statically -- the production-like local experience this milestone targets.
+For active frontend iteration instead, run the API and the Vite dev server
+as two separate processes (`orch ui --no-browser` in one terminal, `cd web
+&& npm run dev` in another -- `web/vite.config.ts` proxies `/api` to
+`http://127.0.0.1:8765`).
+
+**Status: foundation only.** The Projects list and a Project Detail page
+(Overview/Roadmap/Activity tabs) are fully implemented against real backend
+data; Providers/Settings are placeholders that never fake data. There is no
+"start a new project/roadmap" action from the UI yet -- see "Not yet
+implemented" below.
+
 ## Not yet implemented
 
 `orch init` completes project onboarding, `orch plan` creates read-only
@@ -885,8 +930,11 @@ default billing policy (still `BILLING_UNCERTAIN` on the currently
 installed Codex CLI -- an upstream observability limitation, not an
 orchestration-logic gap; see "AI providers" above), Git commit/push
 automation, `orch reinit`, a
-background provider scheduler, a web dashboard, VM/container sandboxing
-for command execution, deployment, or any financial or trading actions.
+background provider scheduler, starting or resuming a project/roadmap from
+the web UI (read-only visibility plus human-question/approval/resume
+actions on an already-started roadmap only -- see "Web UI" above),
+VM/container sandboxing for command execution, deployment, or any
+financial or trading actions.
 `orch recover` is a command a human (or a future GUI) runs explicitly
 against a specific run ID -- Orch never automatically detects and
 recovers a crashed run on the next `orch start` invocation; a project left
@@ -895,11 +943,18 @@ locked by a crash stays refused until `orch recover` is run.
 ## Requirements
 
 - Python 3.13+
+- Node.js 20+ (only needed to build/develop the web UI -- see "Web UI" above)
 
 ## Setup
 
 ```
 python -m pip install -e ".[dev]"
+```
+
+Add `ui` to develop the web UI's backend (`orch ui`) alongside the CLI:
+
+```
+python -m pip install -e ".[dev,ui]"
 ```
 
 ## Running tests

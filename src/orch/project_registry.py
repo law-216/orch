@@ -129,6 +129,20 @@ class ProjectRegistry:
                 return project
         return None
 
+    def find_by_id(self, project_id: str) -> RegisteredProject | None:
+        """Look up a registered project by its stable `project_id` (a
+        `uuid4().hex` generated once at registration -- see
+        `RegisteredProject`/`add_project`) rather than by filesystem root.
+
+        This is the identifier a GUI/API should use: it never changes if a
+        project is moved, and never exposes a raw filesystem path through
+        a URL/request parameter (see `orch.api.deps.resolve_project`).
+        """
+        for project in self.load():
+            if project.project_id == project_id:
+                return project
+        return None
+
     def add_project(
         self,
         root: Path | str,

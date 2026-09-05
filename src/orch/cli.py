@@ -73,9 +73,11 @@ from __future__ import annotations
 
 import argparse
 import sys
+import webbrowser
 from pathlib import Path
 
 from orch import __version__
+from orch import ui_server
 from orch.crash_recovery import RecoveryOutcome, recover_run
 from orch.errors import OrchError, OrchestrationClaimHeldError, ProjectNotInitializedError
 from orch.executor import (
@@ -259,6 +261,8 @@ EXIT_ROADMAP_STAGE_BLOCKED_CONVERGENCE = 119
 EXIT_ROADMAP_ANSWER_RECORDED = 120
 EXIT_ROADMAP_ANSWER_REFUSED = 121
 EXIT_ROADMAP_STATUS_NOT_FOUND = 122
+
+EXIT_UI_REFUSED = 130
 
 
 def _yes_no(value: bool) -> str:
@@ -1542,6 +1546,46 @@ def _cmd_projects(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ui(args: argparse.Namespace) -> int:
+    """Start the local Orch web UI.
+
+    Calls `ui_server.create_app`/`ui_server.run_server`/`webbrowser.open`
+    by name (module-level lookups at call time, not bound-at-definition
+    defaults) -- the same `monkeypatch.setattr(cli.ui_server, "...", fake)`
+    seam every other CLI command in this module already uses (see
+    `run_project_analysis_with_fallback`/`start_run` etc. above), so no
+    test ever binds a real socket or opens a real browser.
+    """
+    host: str = args.host
+    port: int = args.port
+
+    if not ui_server.is_loopback_host(host) and not args.unsafe_allow_remote:
+        print(
+            f"Orch UI refused to start: --host {host} is not a loopback address.\n"
+            "Binding Orch's UI to a non-loopback address exposes this project's data and "
+            "action endpoints (answers, approvals, resume) to your network. Pass "
+            "--unsafe-allow-remote to override, understanding this risk.",
+            file=sys.stderr,
+        )
+        return EXIT_UI_REFUSED
+
+    app = ui_server.create_app()
+    url = f"http://{host}:{port}"
+
+    lines = ["Orch UI", "", f"Running at {url}"]
+    if ui_server.resolve_frontend_dist() is None:
+        lines.append("(Frontend not built yet -- serving the API only. Run 'cd web && npm install && npm run build'.)")
+    lines.append("")
+    lines.append("Press Ctrl+C to stop.")
+    print("\n".join(lines))
+
+    if not args.no_browser:
+        webbrowser.open(url)
+
+    ui_server.run_server(app, host=host, port=port)
+    return EXIT_SUCCESS
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="orch",
@@ -1789,6 +1833,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--stage", default=None, help="Limit attempt history to a single stage id (default: every stage)."
     )
     roadmap_status_parser.set_defaults(func=_cmd_roadmap_status)
+
+    ui_parser = subparsers.add_parser(
+        "ui", help="Start the local Orch web UI (API + built frontend), bound to localhost by default."
+    )
+    ui_parser.add_argument(
+        "--host", default=ui_server.DEFAULT_HOST,
+        help=f"Bind address (default {ui_server.DEFAULT_HOST}). A non-loopback host is refused unless "
+        "--unsafe-allow-remote is also passed.",
+    )
+    ui_parser.add_argument(
+        "--port", type=int, default=ui_server.DEFAULT_PORT, help=f"Bind port (default {ui_server.DEFAULT_PORT})."
+    )
+    ui_parser.add_argument(
+        "--no-browser", action="store_true", default=False, help="Do not automatically open a browser tab."
+    )
+    ui_parser.add_argument(
+        "--unsafe-allow-remote", action="store_true", default=False,
+        help="Explicitly allow binding --host to a non-loopback address. Exposes Orch on your network.",
+    )
+    ui_parser.set_defaults(func=_cmd_ui)
 
     return parser
 

@@ -100,6 +100,20 @@ def test_find_by_root_returns_entry_when_present(tmp_path: Path, registry: Proje
     assert found.root == str(project_root.resolve())
 
 
+def test_find_by_id_returns_none_when_absent(registry: ProjectRegistry):
+    assert registry.find_by_id("no-such-id") is None
+
+
+def test_find_by_id_returns_entry_when_present(tmp_path: Path, registry: ProjectRegistry):
+    project_root = tmp_path / "proj-d2"
+    project_root.mkdir()
+    added = registry.add_project(project_root)
+    found = registry.find_by_id(added.project_id)
+    assert found is not None
+    assert found.root == str(project_root.resolve())
+    assert found.project_id == added.project_id
+
+
 def test_moved_or_deleted_project_does_not_crash_loading(tmp_path: Path, registry: ProjectRegistry):
     project_root = tmp_path / "proj-e"
     project_root.mkdir()

@@ -1,0 +1,66 @@
+.panel {
+  padding: var(--space-4);
+  border: 1px solid color-mix(in srgb, var(--color-waiting) 45%, var(--color-border));
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--color-waiting) 8%, var(--color-surface));
+  margin-bottom: var(--space-4);
+}
+
+.heading {
+  margin: 0 0 var(--space-2);
+  font-weight: 600;
+  color: var(--color-waiting);
+}
+
+.factList {
+  margin: 0 0 var(--space-3);
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: var(--space-1) var(--space-3);
+  font-size: var(--font-size-sm);
+}
+
+.factList dt {
+  color: var(--color-text-faint);
+}
+
+.factList dd {
+  margin: 0;
+}
+
+.error {
+  color: var(--color-blocked);
+  font-size: var(--font-size-sm);
+  margin: 0 0 var(--space-3);
+}
+
+.actions {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.approveButton {
+  padding: var(--space-2) var(--space-4);
+  background: var(--color-complete);
+  color: #06170f;
+  border: none;
+  border-radius: var(--radius-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rejectButton {
+  padding: var(--space-2) var(--space-4);
+  background: transparent;
+  color: var(--color-blocked);
+  border: 1px solid var(--color-blocked);
+  border-radius: var(--radius-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.approveButton:disabled,
+.rejectButton:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}

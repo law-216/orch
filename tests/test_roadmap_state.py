@@ -12,6 +12,8 @@ from orch.roadmap_state import (
     RoadmapStatus,
     StageAttempt,
     StageStatus,
+    get_most_recent_roadmap_run,
+    list_roadmap_runs,
     load_roadmap_run,
     new_roadmap_run_state,
     save_roadmap_run,
@@ -109,6 +111,54 @@ def test_load_rejects_unsafe_id(tmp_path: Path):
     orch_dir = tmp_path / ".orch"
     with pytest.raises(RoadmapRunNotFoundError):
         load_roadmap_run(orch_dir, "../escape")
+
+
+# ---------------------------------------------------------------------------
+# list_roadmap_runs / get_most_recent_roadmap_run
+# ---------------------------------------------------------------------------
+
+
+def test_list_roadmap_runs_empty_when_no_directory(tmp_path: Path):
+    assert list_roadmap_runs(tmp_path / ".orch") == ()
+
+
+def test_list_roadmap_runs_returns_every_saved_run_sorted_by_updated_at(tmp_path: Path):
+    orch_dir = tmp_path / ".orch"
+    older = dataclasses.replace(_state(roadmap_run_id="run-a"), updated_at="2026-01-01T00:00:00+00:00")
+    newer = dataclasses.replace(_state(roadmap_run_id="run-b"), updated_at="2026-01-02T00:00:00+00:00")
+    save_roadmap_run(orch_dir, newer)
+    save_roadmap_run(orch_dir, older)
+
+    runs = list_roadmap_runs(orch_dir)
+
+    assert [r.roadmap_run_id for r in runs] == ["run-a", "run-b"]
+
+
+def test_list_roadmap_runs_skips_tmp_files(tmp_path: Path):
+    orch_dir = tmp_path / ".orch"
+    save_roadmap_run(orch_dir, _state(roadmap_run_id="run-a"))
+    (orch_dir / "state" / "roadmaps" / "stray.json.tmp").write_text("not json at all", encoding="utf-8")
+
+    runs = list_roadmap_runs(orch_dir)
+
+    assert [r.roadmap_run_id for r in runs] == ["run-a"]
+
+
+def test_get_most_recent_roadmap_run_returns_none_when_empty(tmp_path: Path):
+    assert get_most_recent_roadmap_run(tmp_path / ".orch") is None
+
+
+def test_get_most_recent_roadmap_run_returns_latest(tmp_path: Path):
+    orch_dir = tmp_path / ".orch"
+    older = dataclasses.replace(_state(roadmap_run_id="run-a"), updated_at="2026-01-01T00:00:00+00:00")
+    newer = dataclasses.replace(_state(roadmap_run_id="run-b"), updated_at="2026-01-02T00:00:00+00:00")
+    save_roadmap_run(orch_dir, older)
+    save_roadmap_run(orch_dir, newer)
+
+    latest = get_most_recent_roadmap_run(orch_dir)
+
+    assert latest is not None
+    assert latest.roadmap_run_id == "run-b"
 
 
 def test_corrupt_json_raises_corruption_error(tmp_path: Path):

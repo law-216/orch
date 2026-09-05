@@ -99,6 +99,26 @@ class RoadmapStatus(str, Enum):
             RoadmapStatus.TOTAL_ITERATION_LIMIT_REACHED,
         )
 
+    @property
+    def blocker(self) -> str | None:
+        """A single-word, GUI-renderable reason this status isn't
+        automatically progressing -- `None` for `RUNNING`/`PROJECT_COMPLETE`/
+        `TOTAL_ITERATION_LIMIT_REACHED` (resumable with a raised budget, not
+        really "blocked"). The ONE source of truth for this mapping --
+        `orch.roadmap_orchestrator.RoadmapRunView.blockers` (needs a full
+        `describe_roadmap_run` view) and a bare `RoadmapRunState.status`
+        (cheap, e.g. for a project list page) both read this property
+        rather than each defining their own copy of the mapping.
+        """
+        return {
+            RoadmapStatus.STAGE_BLOCKED: "capability",
+            RoadmapStatus.STAGE_BLOCKED_CONVERGENCE: "convergence",
+            RoadmapStatus.STAGE_FAILED: "provider",
+            RoadmapStatus.WAITING_FOR_APPROVAL: "approval",
+            RoadmapStatus.WAITING_FOR_PROVIDER: "provider",
+            RoadmapStatus.AWAITING_HUMAN_INPUT: "human",
+        }.get(self)
+
 
 class StageStatus(str, Enum):
     """Where one stage currently stands. `INCOMPLETE_ITERATION_LIMIT` is
@@ -594,3 +614,43 @@ def load_roadmap_run(orch_dir: Path | str, roadmap_run_id: str) -> RoadmapRunSta
     except json.JSONDecodeError as exc:
         raise RoadmapStateCorruptionError(f"Saved roadmap run '{path}' is not valid JSON: {exc}") from exc
     return RoadmapRunState.from_dict(data)
+
+
+def list_roadmap_runs(orch_dir: Path | str) -> tuple[RoadmapRunState, ...]:
+    """Return every saved roadmap run for this project, oldest first.
+
+    Mirrors `orch.plan_loader.list_plans`/`orch.run_loader.list_runs`
+    exactly -- the roadmap-run analogue neither of those two modules has.
+    Exists so callers (a future GUI's API layer in particular) never need
+    to scan `<orch_dir>/state/roadmaps/` directly; only this module knows
+    that layout. Ordering is deterministic: by `updated_at` (an ISO-8601
+    UTC timestamp, so lexicographic order is chronological order), with
+    `roadmap_run_id` as a tiebreaker. Returns an empty tuple if the
+    project has no saved roadmap runs yet -- never raises for that. Only
+    ever reads `*.json` files directly inside `<orch_dir>/state/roadmaps/`;
+    a `.tmp` file from an in-progress `save_roadmap_run` write is
+    deliberately skipped. Deliberately returns the SHALLOW `RoadmapRunState`
+    only (no per-stage `OrchestrationSession` loading, unlike
+    `orch.roadmap_orchestrator.describe_roadmap_run`) -- cheap enough to
+    call once per project on a list-style view.
+    """
+    directory = roadmaps_dir(orch_dir)
+    if not directory.is_dir():
+        return ()
+    states = []
+    for path in sorted(directory.glob("*.json")):
+        if path.name.endswith(".tmp"):
+            continue
+        try:
+            raw = path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RoadmapStateCorruptionError(f"Saved roadmap run '{path}' could not be read: {exc}") from exc
+        states.append(RoadmapRunState.from_dict(data))
+    return tuple(sorted(states, key=lambda s: (s.updated_at, s.roadmap_run_id)))
+
+
+def get_most_recent_roadmap_run(orch_dir: Path | str) -> RoadmapRunState | None:
+    """Return the most recently updated saved roadmap run, or `None` if none exist."""
+    states = list_roadmap_runs(orch_dir)
+    return states[-1] if states else None

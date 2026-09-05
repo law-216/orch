@@ -1,0 +1,86 @@
+:root {
+  /* Surfaces (dark, near-black base) */
+  --color-bg: #0b0c0f;
+  --color-surface: #16181d;
+  --color-surface-raised: #1e2128;
+  --color-border: #2a2e37;
+
+  /* Text */
+  --color-text: #e6e8ec;
+  --color-text-muted: #9aa0ac;
+  --color-text-faint: #666c78;
+
+  /* Accent */
+  --color-accent: #5b8cff;
+  --color-accent-text: #ffffff;
+
+  /* Status */
+  --color-complete: #3ecf8e;
+  --color-active: #5b8cff;
+  --color-waiting: #e8b23d;
+  --color-blocked: #ef5a5a;
+  --color-unknown: #666c78;
+
+  /* Type scale */
+  --font-sans: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  --font-size-xs: 0.75rem;
+  --font-size-sm: 0.875rem;
+  --font-size-md: 1rem;
+  --font-size-lg: 1.25rem;
+  --font-size-xl: 1.75rem;
+
+  /* Spacing (8px scale) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 16px;
+  --space-4: 24px;
+  --space-5: 32px;
+  --space-6: 48px;
+
+  --radius-sm: 4px;
+  --radius-md: 8px;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --color-bg: #f5f6f8;
+    --color-surface: #ffffff;
+    --color-surface-raised: #ffffff;
+    --color-border: #dde1e7;
+    --color-text: #1a1c20;
+    --color-text-muted: #565c68;
+    --color-text-faint: #8a909c;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-md);
+}
+
+code,
+.mono {
+  font-family: var(--font-mono);
+}
+
+button {
+  font-family: inherit;
+}
+
+a {
+  color: var(--color-accent);
+}

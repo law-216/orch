@@ -1,0 +1,11 @@
+.shell {
+  display: flex;
+  min-height: 100%;
+}
+
+.main {
+  flex: 1;
+  padding: var(--space-5) var(--space-6);
+  max-width: 1100px;
+  min-width: 0;
+}

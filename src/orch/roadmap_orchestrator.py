@@ -742,17 +742,12 @@ class RoadmapRunView:
         """A bounded, GUI-renderable summary of why this run isn't
         currently making automatic progress -- empty while `RUNNING` or
         `PROJECT_COMPLETE`. See this milestone's "ROADMAP STRUCTURED STATUS
-        FOR FUTURE GUI".
+        FOR FUTURE GUI". Delegates to `RoadmapStatus.blocker` -- the single
+        source of truth also used by any caller that only has a bare
+        `RoadmapRunState` (e.g. a project list view, no full
+        `describe_roadmap_run` needed).
         """
-        mapping = {
-            RoadmapStatus.STAGE_BLOCKED: "capability",
-            RoadmapStatus.STAGE_BLOCKED_CONVERGENCE: "convergence",
-            RoadmapStatus.STAGE_FAILED: "provider",
-            RoadmapStatus.WAITING_FOR_APPROVAL: "approval",
-            RoadmapStatus.WAITING_FOR_PROVIDER: "provider",
-            RoadmapStatus.AWAITING_HUMAN_INPUT: "human",
-        }
-        blocker = mapping.get(self.state.status)
+        blocker = self.state.status.blocker
         return (blocker,) if blocker is not None else ()
 
 

@@ -40,3 +40,11 @@ config/secrets.yaml
 *.log
 .orch/
 state/
+
+# Frontend / Node (web/ -- see "Web UI" in README for the build workflow;
+# web/dist/ is a local build artifact `orch ui` serves, not a distributed
+# Python package asset in this milestone)
+web/node_modules/
+web/dist/
+web/.vite/
+*.tsbuildinfo

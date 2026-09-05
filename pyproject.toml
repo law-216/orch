@@ -11,7 +11,8 @@ requires-python = ">=3.13"
 dependencies = ["pyyaml>=6.0"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "httpx2>=2.0"]
+ui = ["fastapi>=0.115", "uvicorn>=0.30"]
 
 [project.scripts]
 orch = "orch.cli:main"
