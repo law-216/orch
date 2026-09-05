@@ -108,6 +108,39 @@ class RoadmapDefinition:
         return tuple(s.stage_id for s in self.stages)
 
 
+@dataclass(frozen=True)
+class RoadmapFieldError:
+    """One structured validation problem, for a GUI form to render inline.
+
+    `path` addresses the offending field using a small, dotted/indexed
+    convention: `"name"`, `"stages[2].id"`, `"stages[2].acceptance_criteria[0]"`
+    -- always relative to the roadmap document root, never a Python
+    attribute path. `code` is a stable, machine-readable short identifier
+    (e.g. `"required"`, `"too_long"`, `"invalid_stage_id"`,
+    `"duplicate_stage_id"`, `"unexpected_field"`) a frontend can switch on
+    without parsing `message`; `message` is the human-readable text.
+    """
+
+    path: str
+    message: str
+    code: str
+
+
+@dataclass(frozen=True)
+class RoadmapValidationResult:
+    """The outcome of `validate_roadmap_definition`.
+
+    `definition` is set if and only if `ok` is `True`. Unlike
+    `parse_roadmap_definition` (which raises on the first problem found),
+    this collects every problem it safely can -- see that function's
+    docstring for the two fatal shape errors that still short-circuit.
+    """
+
+    ok: bool
+    definition: RoadmapDefinition | None
+    errors: tuple[RoadmapFieldError, ...]
+
+
 def _require_string(data: dict[str, object], key: str, *, max_chars: int, context: str) -> str:
     value = data.get(key)
     if not isinstance(value, str) or not value.strip():
@@ -222,6 +255,213 @@ def parse_roadmap_definition(data: object) -> RoadmapDefinition:
         seen_ids.add(stage.stage_id)
 
     return RoadmapDefinition(schema_version=schema_version, name=name, goal=goal, stages=stages)
+
+
+def _field_path(path_prefix: str, key: str) -> str:
+    return f"{path_prefix}.{key}" if path_prefix else key
+
+
+def _collect_required_string(
+    errors: list[RoadmapFieldError], data: dict[str, object], key: str, *, max_chars: int, path_prefix: str
+) -> str | None:
+    value = data.get(key)
+    path = _field_path(path_prefix, key)
+    if not isinstance(value, str) or not value.strip():
+        errors.append(RoadmapFieldError(path=path, message=f"'{key}' must be a non-empty string.", code="required"))
+        return None
+    if len(value) > max_chars:
+        errors.append(
+            RoadmapFieldError(
+                path=path, message=f"'{key}' exceeds the maximum length of {max_chars} characters.", code="too_long"
+            )
+        )
+        return None
+    return value
+
+
+def _collect_optional_string(
+    errors: list[RoadmapFieldError], data: dict[str, object], key: str, *, max_chars: int, path_prefix: str
+) -> str:
+    value = data.get(key, "")
+    path = _field_path(path_prefix, key)
+    if not isinstance(value, str):
+        errors.append(RoadmapFieldError(path=path, message=f"'{key}' must be a string.", code="invalid_type"))
+        return ""
+    if len(value) > max_chars:
+        errors.append(
+            RoadmapFieldError(
+                path=path, message=f"'{key}' exceeds the maximum length of {max_chars} characters.", code="too_long"
+            )
+        )
+        return ""
+    return value
+
+
+def _collect_string_list(
+    errors: list[RoadmapFieldError], data: dict[str, object], key: str, *, path_prefix: str
+) -> tuple[str, ...]:
+    value = data.get(key, [])
+    path = _field_path(path_prefix, key)
+    if not isinstance(value, list):
+        errors.append(RoadmapFieldError(path=path, message=f"'{key}' must be a list of strings.", code="invalid_type"))
+        return ()
+    if len(value) > _MAX_LIST_ITEMS:
+        errors.append(
+            RoadmapFieldError(path=path, message=f"'{key}' has more than {_MAX_LIST_ITEMS} items.", code="too_many_items")
+        )
+
+    items: list[str] = []
+    for index, item in enumerate(value[:_MAX_LIST_ITEMS]):
+        item_path = f"{path}[{index}]"
+        if not isinstance(item, str) or not item.strip():
+            errors.append(
+                RoadmapFieldError(path=item_path, message=f"'{key}' must contain only non-empty strings.", code="invalid_item")
+            )
+            continue
+        if len(item) > _MAX_LIST_ITEM_CHARS:
+            errors.append(
+                RoadmapFieldError(
+                    path=item_path, message=f"Item exceeds {_MAX_LIST_ITEM_CHARS} characters.", code="too_long"
+                )
+            )
+            continue
+        items.append(item)
+    return tuple(items)
+
+
+def _collect_stage(data: object, *, index: int, errors: list[RoadmapFieldError]) -> RoadmapStage | None:
+    path_prefix = f"stages[{index}]"
+    if not isinstance(data, dict):
+        errors.append(RoadmapFieldError(path=path_prefix, message="Stage must be a mapping.", code="invalid_type"))
+        return None
+
+    for key in sorted(set(data.keys()) - _STAGE_ALLOWED_KEYS):
+        errors.append(
+            RoadmapFieldError(path=_field_path(path_prefix, key), message=f"Unexpected field '{key}'.", code="unexpected_field")
+        )
+
+    raw_id = data.get("id")
+    id_path = _field_path(path_prefix, "id")
+    stage_id: str | None = None
+    if not isinstance(raw_id, str) or not raw_id:
+        errors.append(RoadmapFieldError(path=id_path, message="'id' must be a non-empty string.", code="required"))
+    elif not _STAGE_ID_PATTERN.match(raw_id):
+        errors.append(
+            RoadmapFieldError(
+                path=id_path,
+                message=(
+                    "Stage id must be kebab-case (lowercase letters, digits, hyphens; "
+                    "must start with a letter or digit)."
+                ),
+                code="invalid_stage_id",
+            )
+        )
+    else:
+        stage_id = raw_id
+
+    title = _collect_required_string(errors, data, "title", max_chars=_MAX_STAGE_TITLE_CHARS, path_prefix=path_prefix)
+    objective = _collect_required_string(
+        errors, data, "objective", max_chars=_MAX_STAGE_OBJECTIVE_CHARS, path_prefix=path_prefix
+    )
+    acceptance_criteria = _collect_string_list(errors, data, "acceptance_criteria", path_prefix=path_prefix)
+    constraints = _collect_string_list(errors, data, "constraints", path_prefix=path_prefix)
+    notes = _collect_optional_string(errors, data, "notes", max_chars=_MAX_STAGE_NOTES_CHARS, path_prefix=path_prefix)
+
+    if stage_id is None or title is None or objective is None:
+        return None
+
+    return RoadmapStage(
+        stage_id=stage_id,
+        title=title,
+        objective=objective,
+        acceptance_criteria=acceptance_criteria,
+        constraints=constraints,
+        notes=notes,
+    )
+
+
+def validate_roadmap_definition(data: object) -> RoadmapValidationResult:
+    """Validate `data` the same way `parse_roadmap_definition` does, but
+    collect EVERY problem found instead of raising on the first one.
+
+    Reuses the exact same field constants, regex, and size limits as
+    `parse_roadmap_definition` (this module's single source of truth for
+    roadmap schema rules) -- this is a different control-flow shape around
+    the identical rules, not a second, independently-maintained schema.
+    Iterates every stage and collects every stage's problems, EXCEPT for
+    two fatal, unrecoverable shape errors where nothing further can be
+    safely inspected: the document root is not a mapping, or `stages` is
+    not a list at all -- both return immediately with that single error.
+
+    On zero errors, delegates to `parse_roadmap_definition` to build the
+    resulting `RoadmapDefinition` -- this guarantees the two functions can
+    never disagree about what counts as valid.
+    """
+    if not isinstance(data, dict):
+        return RoadmapValidationResult(
+            ok=False,
+            definition=None,
+            errors=(
+                RoadmapFieldError(
+                    path="", message=f"Roadmap must be a mapping, got {type(data).__name__}.", code="invalid_type"
+                ),
+            ),
+        )
+
+    raw_stages = data.get("stages")
+    if not isinstance(raw_stages, list):
+        return RoadmapValidationResult(
+            ok=False,
+            definition=None,
+            errors=(RoadmapFieldError(path="stages", message="'stages' must be a non-empty list.", code="invalid_type"),),
+        )
+
+    errors: list[RoadmapFieldError] = []
+
+    for key in sorted(set(data.keys()) - _ROADMAP_ALLOWED_KEYS):
+        errors.append(RoadmapFieldError(path=key, message=f"Unexpected top-level field '{key}'.", code="unexpected_field"))
+
+    schema_version = data.get("schema_version", ROADMAP_SCHEMA_VERSION)
+    if schema_version != ROADMAP_SCHEMA_VERSION:
+        errors.append(
+            RoadmapFieldError(
+                path="schema_version",
+                message=(
+                    f"Roadmap has schema_version {schema_version!r}, but this version of Orch only "
+                    f"understands roadmap schema_version {ROADMAP_SCHEMA_VERSION}."
+                ),
+                code="unsupported_schema_version",
+            )
+        )
+
+    _collect_required_string(errors, data, "name", max_chars=_MAX_NAME_CHARS, path_prefix="")
+    _collect_required_string(errors, data, "goal", max_chars=_MAX_GOAL_CHARS, path_prefix="")
+
+    if not raw_stages:
+        errors.append(RoadmapFieldError(path="stages", message="'stages' must be a non-empty list.", code="required"))
+    if len(raw_stages) > _MAX_STAGES:
+        errors.append(
+            RoadmapFieldError(path="stages", message=f"Roadmap has more than {_MAX_STAGES} stages.", code="too_many_items")
+        )
+
+    seen_ids: set[str] = set()
+    for index, item in enumerate(raw_stages[:_MAX_STAGES]):
+        stage = _collect_stage(item, index=index, errors=errors)
+        if stage is None:
+            continue
+        if stage.stage_id in seen_ids:
+            errors.append(
+                RoadmapFieldError(
+                    path=f"stages[{index}].id", message=f"Duplicate stage id '{stage.stage_id}'.", code="duplicate_stage_id"
+                )
+            )
+            continue
+        seen_ids.add(stage.stage_id)
+
+    if errors:
+        return RoadmapValidationResult(ok=False, definition=None, errors=tuple(errors))
+
+    return RoadmapValidationResult(ok=True, definition=parse_roadmap_definition(data), errors=())
 
 
 def roadmap_fingerprint(definition: RoadmapDefinition) -> str:

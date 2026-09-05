@@ -277,6 +277,107 @@ class RoadmapClaimHeldError(OrchError):
     """
 
 
+class InvalidProjectLocationError(OrchError):
+    """A requested "New Empty Project" parent location or project name is unsafe.
+
+    Covers a missing/non-directory parent, an empty/unsafe project name
+    (path separators, `..`, a reserved Windows device name, control
+    characters), a resulting path that would escape the parent, or a
+    resulting path that resolves onto a denylisted system location. Raised
+    by `orch.project_directory_service.validate_new_project_location`
+    before anything touches disk -- see that module's docstring.
+    """
+
+
+class ProjectDirectoryConflictError(OrchError):
+    """A "New Empty Project" target directory already exists and is not usable.
+
+    Raised when the target path exists but is not a directory, or is a
+    non-empty directory -- Orch never writes into a location that might
+    already hold unrelated user content. See
+    `orch.project_directory_service.create_project_directory`.
+    """
+
+
+class BrowseLocationNotFoundError(OrchError):
+    """A requested filesystem-browser `location_id` is not one of the
+    small, fixed set of approved local roots.
+
+    See `orch.filesystem_browse_service.list_browse_locations` -- the GUI's
+    directory browser only ever exposes a few named locations (Home,
+    Projects, Desktop), never an arbitrary absolute path.
+    """
+
+
+class BrowseOutOfBoundsError(OrchError):
+    """A requested filesystem-browser `relative_path` is unsafe.
+
+    Covers an absolute-looking path, a `..` segment, or a resolved target
+    that (via a symlink or any other means) would land outside its
+    location's root. Fails closed -- see
+    `orch.filesystem_browse_service.browse`.
+    """
+
+
+class InitSessionNotFoundError(OrchError):
+    """No saved GUI project-initialization session with the requested ID
+    exists under `<get_orch_home()>/state/init_sessions/`.
+
+    See `orch.init_session_state`/`orch.project_init_session`.
+    """
+
+
+class InitSessionCorruptionError(OrchError):
+    """A saved GUI project-initialization session is not valid, loadable data.
+
+    Mirrors `OrchestrationStateCorruptionError` for `InitSession` records;
+    see `orch.init_session_state`.
+    """
+
+
+class InitSessionStateWriteError(OrchError):
+    """Saving a GUI project-initialization session's local state file failed."""
+
+
+class InitStageConflictError(OrchError):
+    """A GUI project-initialization request does not match the session's
+    current stage (e.g. answering a question while the session is still
+    `analyzing`, or finalizing before profile review).
+
+    See `orch.project_init_session_service` -- every stage transition is
+    validated explicitly rather than assumed from request order, since a
+    GUI client may retry, refresh, or race a request against itself.
+    """
+
+
+class RoadmapWriteError(OrchError):
+    """Writing a human-authored `.orch/roadmap.yaml` failed.
+
+    Raised only for the write phase itself (see
+    `orch.roadmap_write_service`). When this is raised, no roadmap.yaml
+    was left behind.
+    """
+
+
+class RoadmapAlreadyExistsError(OrchError):
+    """A GUI roadmap-save request targets a project that already has
+    `.orch/roadmap.yaml`.
+
+    Orch never silently overwrites an existing, human-authored roadmap --
+    see `orch.roadmap_write_service.save_roadmap_definition`.
+    """
+
+
+class RoadmapRunAlreadyExistsError(OrchError):
+    """A GUI roadmap-save request targets a project that already has a
+    saved roadmap run (of any status).
+
+    Mirrors `orch.roadmap_orchestrator.can_start_new_roadmap_run`'s
+    "any run of any status" check -- see
+    `orch.roadmap_write_service.save_roadmap_definition`.
+    """
+
+
 class InvalidChangeSetError(OrchError):
     """A `ChangeSet`/`FileChange` (or its raw JSON) is malformed.
 

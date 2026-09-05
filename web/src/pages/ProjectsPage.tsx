@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import type { ProjectSummary } from "../api/types";
 import { useProjects } from "../api/hooks";
 import { PageHeader } from "../components/PageHeader";
@@ -52,11 +53,27 @@ export function ProjectsPage() {
 
   return (
     <>
-      <PageHeader title="Projects" subtitle={data ? `${data.length} registered` : undefined} />
+      <PageHeader
+        title="Projects"
+        subtitle={data ? `${data.length} registered` : undefined}
+        actions={
+          <Link to="/projects/new" className={styles.newProjectButton}>
+            + New Project
+          </Link>
+        }
+      />
       {loading && !data ? <LoadingState label="Loading projects…" /> : null}
       {error ? <ErrorState code={error.code} message={error.message} onRetry={refetch} /> : null}
       {!error && data && data.length === 0 ? (
-        <EmptyState title="No projects registered yet" detail="Run 'orch init' in a project directory to get started." />
+        <EmptyState
+          title="Welcome to Orch"
+          detail="Create your first project to get started."
+          action={
+            <Link to="/projects/new" className={styles.newProjectButton}>
+              + New Project
+            </Link>
+          }
+        />
       ) : null}
       {!error && data && data.length > 0 ? (
         <>

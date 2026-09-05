@@ -34,6 +34,7 @@ const COMPLETED_PROJECT: ProjectSummary = {
   },
   blockers: [],
   can_start_roadmap: false,
+  status: "complete",
 };
 
 const RUNNING_PROJECT: ProjectSummary = {
@@ -55,6 +56,7 @@ const RUNNING_PROJECT: ProjectSummary = {
   },
   blockers: [],
   can_start_roadmap: false,
+  status: "running",
 };
 
 const BLOCKED_PROJECT: ProjectSummary = {
@@ -76,6 +78,7 @@ const BLOCKED_PROJECT: ProjectSummary = {
   },
   blockers: ["human"],
   can_start_roadmap: false,
+  status: "needs_attention",
 };
 
 const NO_ROADMAP_PROJECT: ProjectSummary = {
@@ -87,6 +90,7 @@ const NO_ROADMAP_PROJECT: ProjectSummary = {
   roadmap: null,
   blockers: [],
   can_start_roadmap: true,
+  status: "no_roadmap",
 };
 
 describe("ProjectsPage", () => {
@@ -180,7 +184,8 @@ describe("ProjectsPage", () => {
       </MemoryRouter>
     );
 
-    await waitFor(() => expect(screen.getByText("No projects registered yet")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("Welcome to Orch")).toBeInTheDocument());
+    expect(screen.getAllByRole("link", { name: "+ New Project" }).length).toBeGreaterThan(0);
   });
 
   it("renders an ErrorState (not a raw dump) when the API returns an error envelope", async () => {

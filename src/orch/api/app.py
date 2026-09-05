@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from orch import __version__
 from orch.api.deps import get_registry
 from orch.api.errors import install_error_handlers
-from orch.api.routes import activity, health, projects, providers, roadmaps, runs, settings
+from orch.api.routes import activity, health, project_creation, projects, providers, roadmap_authoring, roadmaps, runs, settings
 from orch.project_registry import ProjectRegistry
 
 API_V1_PREFIX = "/api/v1"
@@ -39,9 +39,11 @@ def create_app(*, registry: ProjectRegistry | None = None) -> FastAPI:
     app.include_router(health.router, prefix=API_V1_PREFIX)
     app.include_router(projects.router, prefix=API_V1_PREFIX)
     app.include_router(roadmaps.router, prefix=API_V1_PREFIX)
+    app.include_router(roadmap_authoring.router, prefix=API_V1_PREFIX)
     app.include_router(runs.router, prefix=API_V1_PREFIX)
     app.include_router(activity.router, prefix=API_V1_PREFIX)
     app.include_router(providers.router, prefix=API_V1_PREFIX)
     app.include_router(settings.router, prefix=API_V1_PREFIX)
+    app.include_router(project_creation.router, prefix=API_V1_PREFIX)
 
     return app

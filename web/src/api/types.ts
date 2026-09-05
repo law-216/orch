@@ -24,6 +24,7 @@ export interface ProjectSummary {
   roadmap: RoadmapRunSummary | null;
   blockers: string[];
   can_start_roadmap: boolean;
+  status: string;
 }
 
 export interface ProjectDetail {
@@ -43,6 +44,7 @@ export interface ProjectDetail {
   run_commands: string[];
   roadmaps: RoadmapRunSummary[];
   can_start_roadmap: boolean;
+  permissions: PermissionPolicySummarySchema | null;
 }
 
 export interface AttemptSchema {
@@ -202,6 +204,208 @@ export interface SettingsStatus {
 export interface HealthResponse {
   status: string;
   version: string;
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem browsing (see `orch.filesystem_browse_service`). Never an
+// absolute path -- only an opaque `location_id` plus a location-relative
+// `relative_path`.
+// ---------------------------------------------------------------------------
+
+export interface BrowseLocation {
+  location_id: string;
+  display_name: string;
+}
+
+export interface BrowseEntry {
+  name: string;
+  relative_path: string;
+}
+
+export interface BrowseResult {
+  location_id: string;
+  relative_path: string;
+  entries: BrowseEntry[];
+}
+
+export interface DefaultLocationResponse {
+  location_id: string;
+  relative_path: string;
+}
+
+// ---------------------------------------------------------------------------
+// New Empty Project directory creation (see `orch.project_directory_service`).
+// ---------------------------------------------------------------------------
+
+export interface NewDirectoryRequest {
+  parent_location_id: string;
+  parent_relative_path?: string;
+  name: string;
+  description?: string | null;
+}
+
+export interface NewDirectoryResponse {
+  outcome: "created" | "already_exists_empty" | string;
+  location_id: string;
+  relative_path: string;
+  readme_written: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// GUI project-initialization session (see `orch.project_init_session`,
+// `orch.project_init_session_service`).
+// ---------------------------------------------------------------------------
+
+export type InitSessionStage =
+  | "inspecting"
+  | "analyzing"
+  | "questions"
+  | "reconciling"
+  | "profile_review"
+  | "finalizing"
+  | "completed"
+  | "cancelled"
+  | "failed";
+
+export type CreationMode = "existing_folder" | "new_empty_project";
+
+export interface HumanAnswerSchema {
+  question: string;
+  answer: string | null;
+  skipped: boolean;
+  answered_at: string;
+}
+
+export interface ProjectAnalysisSchema {
+  purpose: string;
+  project_type: string;
+  languages: string[];
+  frameworks: string[];
+  source_directories: string[];
+  test_directories: string[];
+  entry_points: string[];
+  test_commands: string[];
+  build_commands: string[];
+  run_commands: string[];
+  important_files: string[];
+  architectural_notes: string[];
+  existing_instructions: string[];
+  uncertainties: string[];
+  questions: string[];
+  confidence: string;
+  warnings: string[];
+}
+
+export interface PermissionPolicySummarySchema {
+  automatic: string[];
+  human_approval_required: string[];
+  notes: string[];
+}
+
+export interface ProjectProfileDraft {
+  project_name: string;
+  purpose: string;
+  project_type: string;
+  languages: string[];
+  frameworks: string[];
+  source_directories: string[];
+  test_directories: string[];
+  entry_points: string[];
+  test_commands: string[];
+  build_commands: string[];
+  run_commands: string[];
+  important_files: string[];
+  architectural_notes: string[];
+  existing_instructions: string[];
+  human_answers: HumanAnswerSchema[];
+  remaining_uncertainties: string[];
+  warnings: string[];
+  project_rules: string[];
+  permissions: PermissionPolicySummarySchema;
+}
+
+export interface InitSession {
+  session_id: string;
+  project_root: string;
+  creation_mode: CreationMode | string;
+  stage: InitSessionStage;
+  created_at: string;
+  updated_at: string;
+  analyzer_name: string;
+  analysis: ProjectAnalysisSchema | null;
+  questions: string[];
+  current_question_index: number;
+  answers: HumanAnswerSchema[];
+  reconciled_analysis: ProjectAnalysisSchema | null;
+  profile_draft: ProjectProfileDraft | null;
+  project_id: string | null;
+  error_message: string;
+  retryable: boolean;
+}
+
+export interface StartInitSessionRequest {
+  creation_mode: CreationMode | string;
+  location_id: string;
+  relative_path?: string;
+}
+
+export interface InitAnswerRequest {
+  answer?: string | null;
+  skipped?: boolean;
+}
+
+export interface InitProfileEditRequest {
+  project_name?: string;
+  purpose?: string;
+  project_type?: string;
+  test_commands?: string[];
+  build_commands?: string[];
+  run_commands?: string[];
+  remaining_uncertainties?: string[];
+  project_rules?: string[];
+}
+
+// ---------------------------------------------------------------------------
+// GUI roadmap authoring (see `orch.roadmap_model`, `orch.roadmap_write_service`).
+// ---------------------------------------------------------------------------
+
+export interface RoadmapStageSchema {
+  id: string;
+  title: string;
+  objective: string;
+  acceptance_criteria: string[];
+  constraints: string[];
+  notes: string;
+}
+
+export interface RoadmapDefinitionSchema {
+  schema_version: number;
+  name: string;
+  goal: string;
+  stages: RoadmapStageSchema[];
+}
+
+export interface RoadmapFieldError {
+  path: string;
+  message: string;
+  code: string;
+}
+
+export interface RoadmapValidation {
+  ok: boolean;
+  definition: RoadmapDefinitionSchema | null;
+  errors: RoadmapFieldError[];
+}
+
+export interface RoadmapDraftStatus {
+  exists: boolean;
+  definition: RoadmapDefinitionSchema | null;
+  can_save: boolean;
+}
+
+export interface RoadmapSaveRequest {
+  roadmap?: Record<string, unknown>;
+  roadmap_yaml?: string;
 }
 
 // The one error envelope shape every failure response in this API uses --

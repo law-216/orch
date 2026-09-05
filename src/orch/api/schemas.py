@@ -15,10 +15,15 @@ from pydantic import BaseModel
 
 from orch.activity import GlobalActivityEntry, stage_activity
 from orch.dashboard_settings import SettingsStatus
+from orch.filesystem_browse_service import BrowseEntry, BrowseLocation, BrowseResult
 from orch.orchestration_session import OrchestrationSession
-from orch.project_profile import ProjectProfile
+from orch.project_analysis import ProjectAnalysis
+from orch.project_directory_service import DirectoryCreationResult
+from orch.project_init_session import InitSession
+from orch.project_profile import HumanAnswer, PermissionPolicySummary, ProjectProfile
 from orch.project_registry import RegisteredProject
 from orch.provider_status import ProviderStatusInfo
+from orch.roadmap_model import RoadmapDefinition, RoadmapStage, RoadmapValidationResult
 from orch.roadmap_orchestrator import RoadmapRunView, StageView
 from orch.roadmap_state import RoadmapRunState, StageAttempt, StageRunRecord
 from orch.run_model import RunRecord
@@ -77,15 +82,32 @@ class ProjectSummary(BaseModel):
     roadmap: RoadmapRunSummary | None = None
     blockers: tuple[str, ...] = ()
     can_start_roadmap: bool = False
+    status: str = "no_roadmap"
 
 
 def project_summary(
-    record: RegisteredProject, *, roadmap: RoadmapRunSummary | None, can_start_roadmap: bool = False
+    record: RegisteredProject,
+    *,
+    roadmap: RoadmapRunSummary | None,
+    can_start_roadmap: bool = False,
+    status: str = "no_roadmap",
 ) -> ProjectSummary:
     return ProjectSummary(
         project_id=record.project_id, name=record.name, root=record.root, init_status=record.init_status,
         last_used_at=record.last_used_at, roadmap=roadmap, blockers=roadmap.blockers if roadmap is not None else (),
-        can_start_roadmap=can_start_roadmap,
+        can_start_roadmap=can_start_roadmap, status=status,
+    )
+
+
+class PermissionPolicySummarySchema(BaseModel):
+    automatic: tuple[str, ...]
+    human_approval_required: tuple[str, ...]
+    notes: tuple[str, ...]
+
+
+def _permission_policy_summary_schema(summary: PermissionPolicySummary) -> PermissionPolicySummarySchema:
+    return PermissionPolicySummarySchema(
+        automatic=summary.automatic, human_approval_required=summary.human_approval_required, notes=summary.notes
     )
 
 
@@ -106,6 +128,7 @@ class ProjectDetail(BaseModel):
     run_commands: tuple[str, ...]
     roadmaps: tuple[RoadmapRunSummary, ...]
     can_start_roadmap: bool = False
+    permissions: PermissionPolicySummarySchema | None = None
 
 
 def project_detail(
@@ -123,6 +146,7 @@ def project_detail(
         test_commands=profile.test_commands, build_commands=profile.build_commands, run_commands=profile.run_commands,
         roadmaps=tuple(roadmap_run_summary_from_state(s) for s in roadmaps),
         can_start_roadmap=can_start_roadmap,
+        permissions=_permission_policy_summary_schema(profile.permissions),
     )
 
 
@@ -425,3 +449,292 @@ def settings_status_schema(status: SettingsStatus) -> SettingsStatusSchema:
         subscription_only=status.subscription_only, allow_paid_fallback=status.allow_paid_fallback,
         on_usage_limit=status.on_usage_limit, outside_project_access=status.outside_project_access,
     )
+
+
+# ---------------------------------------------------------------------------
+# Filesystem browsing (read-only; see `orch.filesystem_browse_service`).
+# Never exposes an absolute path -- only opaque `location_id`s and
+# location-relative `relative_path` strings.
+# ---------------------------------------------------------------------------
+
+
+class BrowseLocationSchema(BaseModel):
+    location_id: str
+    display_name: str
+
+
+def browse_location_schema(location: BrowseLocation) -> BrowseLocationSchema:
+    return BrowseLocationSchema(location_id=location.location_id, display_name=location.display_name)
+
+
+class BrowseEntrySchema(BaseModel):
+    name: str
+    relative_path: str
+
+
+def browse_entry_schema(entry: BrowseEntry) -> BrowseEntrySchema:
+    return BrowseEntrySchema(name=entry.name, relative_path=entry.relative_path)
+
+
+class BrowseResultSchema(BaseModel):
+    location_id: str
+    relative_path: str
+    entries: tuple[BrowseEntrySchema, ...]
+
+
+def browse_result_schema(result: BrowseResult) -> BrowseResultSchema:
+    return BrowseResultSchema(
+        location_id=result.location_id, relative_path=result.relative_path,
+        entries=tuple(browse_entry_schema(e) for e in result.entries),
+    )
+
+
+class DefaultLocationResponse(BaseModel):
+    location_id: str
+    relative_path: str = ""
+
+
+# ---------------------------------------------------------------------------
+# New Empty Project directory creation (see `orch.project_directory_service`).
+# ---------------------------------------------------------------------------
+
+
+class NewDirectoryRequest(BaseModel):
+    parent_location_id: str
+    parent_relative_path: str = ""
+    name: str
+    description: str | None = None
+
+
+class NewDirectoryResponse(BaseModel):
+    outcome: str
+    location_id: str
+    relative_path: str
+    readme_written: bool
+
+
+def new_directory_response(
+    result: DirectoryCreationResult, *, location_id: str, relative_path: str
+) -> NewDirectoryResponse:
+    return NewDirectoryResponse(
+        outcome=result.outcome.value, location_id=location_id, relative_path=relative_path,
+        readme_written=result.readme_written,
+    )
+
+
+# ---------------------------------------------------------------------------
+# GUI project-initialization session (see `orch.project_init_session`,
+# `orch.project_init_session_service`).
+# ---------------------------------------------------------------------------
+
+
+class HumanAnswerSchema(BaseModel):
+    question: str
+    answer: str | None
+    skipped: bool
+    answered_at: str
+
+
+def human_answer_schema(answer: HumanAnswer) -> HumanAnswerSchema:
+    return HumanAnswerSchema(
+        question=answer.question, answer=answer.answer, skipped=answer.skipped, answered_at=answer.answered_at
+    )
+
+
+class ProjectAnalysisSchema(BaseModel):
+    purpose: str
+    project_type: str
+    languages: tuple[str, ...]
+    frameworks: tuple[str, ...]
+    source_directories: tuple[str, ...]
+    test_directories: tuple[str, ...]
+    entry_points: tuple[str, ...]
+    test_commands: tuple[str, ...]
+    build_commands: tuple[str, ...]
+    run_commands: tuple[str, ...]
+    important_files: tuple[str, ...]
+    architectural_notes: tuple[str, ...]
+    existing_instructions: tuple[str, ...]
+    uncertainties: tuple[str, ...]
+    questions: tuple[str, ...]
+    confidence: str
+    warnings: tuple[str, ...]
+
+
+def _project_analysis_schema(analysis: ProjectAnalysis | None) -> ProjectAnalysisSchema | None:
+    if analysis is None:
+        return None
+    return ProjectAnalysisSchema(
+        purpose=analysis.purpose, project_type=analysis.project_type, languages=analysis.languages,
+        frameworks=analysis.frameworks, source_directories=analysis.source_directories,
+        test_directories=analysis.test_directories, entry_points=analysis.entry_points,
+        test_commands=analysis.test_commands, build_commands=analysis.build_commands,
+        run_commands=analysis.run_commands, important_files=analysis.important_files,
+        architectural_notes=analysis.architectural_notes, existing_instructions=analysis.existing_instructions,
+        uncertainties=analysis.uncertainties, questions=analysis.questions, confidence=analysis.confidence,
+        warnings=analysis.warnings,
+    )
+
+
+class ProjectProfileDraftSchema(BaseModel):
+    project_name: str
+    purpose: str
+    project_type: str
+    languages: tuple[str, ...]
+    frameworks: tuple[str, ...]
+    source_directories: tuple[str, ...]
+    test_directories: tuple[str, ...]
+    entry_points: tuple[str, ...]
+    test_commands: tuple[str, ...]
+    build_commands: tuple[str, ...]
+    run_commands: tuple[str, ...]
+    important_files: tuple[str, ...]
+    architectural_notes: tuple[str, ...]
+    existing_instructions: tuple[str, ...]
+    human_answers: tuple[HumanAnswerSchema, ...]
+    remaining_uncertainties: tuple[str, ...]
+    warnings: tuple[str, ...]
+    project_rules: tuple[str, ...]
+    permissions: PermissionPolicySummarySchema
+
+
+def _project_profile_draft_schema(profile: ProjectProfile | None) -> ProjectProfileDraftSchema | None:
+    if profile is None:
+        return None
+    return ProjectProfileDraftSchema(
+        project_name=profile.project_name, purpose=profile.purpose, project_type=profile.project_type,
+        languages=profile.languages, frameworks=profile.frameworks, source_directories=profile.source_directories,
+        test_directories=profile.test_directories, entry_points=profile.entry_points,
+        test_commands=profile.test_commands, build_commands=profile.build_commands, run_commands=profile.run_commands,
+        important_files=profile.important_files, architectural_notes=profile.architectural_notes,
+        existing_instructions=profile.existing_instructions,
+        human_answers=tuple(human_answer_schema(a) for a in profile.human_answers),
+        remaining_uncertainties=profile.remaining_uncertainties, warnings=profile.warnings,
+        project_rules=profile.project_rules, permissions=_permission_policy_summary_schema(profile.permissions),
+    )
+
+
+class InitSessionSchema(BaseModel):
+    session_id: str
+    project_root: str
+    creation_mode: str
+    stage: str
+    created_at: str
+    updated_at: str
+    analyzer_name: str
+    analysis: ProjectAnalysisSchema | None
+    questions: tuple[str, ...]
+    current_question_index: int
+    answers: tuple[HumanAnswerSchema, ...]
+    reconciled_analysis: ProjectAnalysisSchema | None
+    profile_draft: ProjectProfileDraftSchema | None
+    project_id: str | None
+    error_message: str
+    retryable: bool
+
+
+def init_session_schema(session: InitSession) -> InitSessionSchema:
+    return InitSessionSchema(
+        session_id=session.session_id, project_root=session.project_root, creation_mode=session.creation_mode,
+        stage=session.stage.value, created_at=session.created_at, updated_at=session.updated_at,
+        analyzer_name=session.analyzer_name, analysis=_project_analysis_schema(session.analysis),
+        questions=session.questions, current_question_index=session.current_question_index,
+        answers=tuple(human_answer_schema(a) for a in session.answers),
+        reconciled_analysis=_project_analysis_schema(session.reconciled_analysis),
+        profile_draft=_project_profile_draft_schema(session.profile_draft),
+        project_id=session.project_id, error_message=session.error_message, retryable=session.retryable,
+    )
+
+
+class StartInitSessionRequest(BaseModel):
+    creation_mode: str
+    location_id: str
+    relative_path: str = ""
+
+
+class InitAnswerRequest(BaseModel):
+    answer: str | None = None
+    skipped: bool = False
+
+
+class InitProfileEditRequest(BaseModel):
+    project_name: str | None = None
+    purpose: str | None = None
+    project_type: str | None = None
+    test_commands: list[str] | None = None
+    build_commands: list[str] | None = None
+    run_commands: list[str] | None = None
+    remaining_uncertainties: list[str] | None = None
+    project_rules: list[str] | None = None
+
+
+# ---------------------------------------------------------------------------
+# GUI roadmap authoring (see `orch.roadmap_model`, `orch.roadmap_write_service`).
+# ---------------------------------------------------------------------------
+
+
+class RoadmapStageSchema(BaseModel):
+    id: str
+    title: str
+    objective: str
+    acceptance_criteria: list[str] = []
+    constraints: list[str] = []
+    notes: str = ""
+
+
+def _roadmap_stage_schema(stage: RoadmapStage) -> RoadmapStageSchema:
+    return RoadmapStageSchema(
+        id=stage.stage_id, title=stage.title, objective=stage.objective,
+        acceptance_criteria=list(stage.acceptance_criteria), constraints=list(stage.constraints), notes=stage.notes,
+    )
+
+
+class RoadmapDefinitionSchema(BaseModel):
+    schema_version: int
+    name: str
+    goal: str
+    stages: list[RoadmapStageSchema]
+
+
+def roadmap_definition_schema(definition: RoadmapDefinition) -> RoadmapDefinitionSchema:
+    return RoadmapDefinitionSchema(
+        schema_version=definition.schema_version, name=definition.name, goal=definition.goal,
+        stages=[_roadmap_stage_schema(s) for s in definition.stages],
+    )
+
+
+class RoadmapFieldErrorSchema(BaseModel):
+    path: str
+    message: str
+    code: str
+
+
+class RoadmapValidationSchema(BaseModel):
+    ok: bool
+    definition: RoadmapDefinitionSchema | None
+    errors: tuple[RoadmapFieldErrorSchema, ...]
+
+
+def roadmap_validation_schema(result: RoadmapValidationResult) -> RoadmapValidationSchema:
+    return RoadmapValidationSchema(
+        ok=result.ok,
+        definition=roadmap_definition_schema(result.definition) if result.definition is not None else None,
+        errors=tuple(RoadmapFieldErrorSchema(path=e.path, message=e.message, code=e.code) for e in result.errors),
+    )
+
+
+class RoadmapDraftStatusSchema(BaseModel):
+    exists: bool
+    definition: RoadmapDefinitionSchema | None
+    can_save: bool
+
+
+class RoadmapSaveRequest(BaseModel):
+    # Exactly one of these is given: `roadmap` for the guided builder
+    # (already-structured JSON), `roadmap_yaml` for the GUI's advanced raw
+    # YAML editing mode -- see `orch.api.routes.roadmap_authoring`'s
+    # resolution helper. Never both/neither in a well-formed request, but
+    # that is enforced by the route, not by Pydantic, so a clear structured
+    # validation error can be returned instead of a raw 422.
+    roadmap: dict[str, object] | None = None
+    roadmap_yaml: str | None = None

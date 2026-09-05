@@ -3,16 +3,28 @@ import type {
   AnswerResponse,
   ApprovalActionRequest,
   ApprovalActionResponse,
+  BrowseResult,
+  BrowseLocation,
+  DefaultLocationResponse,
   ErrorEnvelope,
   GlobalActivityEntry,
   HealthResponse,
+  InitAnswerRequest,
+  InitProfileEditRequest,
+  InitSession,
+  NewDirectoryRequest,
+  NewDirectoryResponse,
   ProjectDetail,
   ProjectSummary,
   ProviderStatus,
   ResumeRequest,
+  RoadmapDraftStatus,
   RoadmapRunDetail,
   RoadmapRunSummary,
+  RoadmapSaveRequest,
+  RoadmapValidation,
   SettingsStatus,
+  StartInitSessionRequest,
   StartRoadmapRequest,
 } from "./types";
 
@@ -125,4 +137,49 @@ export const api = {
   getProviders: () => request<ProviderStatus[]>("/providers"),
 
   getSettingsStatus: () => request<SettingsStatus>("/settings/status"),
+
+  // -- Project creation (see orch.api.routes.project_creation) --------------
+  listBrowseLocations: () => request<BrowseLocation[]>("/init/locations"),
+  browse: (locationId: string, relativePath = "") => {
+    const query = new URLSearchParams({ location_id: locationId });
+    if (relativePath) query.set("relative_path", relativePath);
+    return request<BrowseResult>(`/init/browse?${query.toString()}`);
+  },
+  getDefaultLocation: () => request<DefaultLocationResponse>("/init/default-location"),
+  createProjectDirectory: (body: NewDirectoryRequest) =>
+    request<NewDirectoryResponse>("/init/new-directory", { method: "POST", body: JSON.stringify(body) }),
+
+  startInitSession: (body: StartInitSessionRequest) =>
+    request<InitSession>("/init/sessions", { method: "POST", body: JSON.stringify(body) }),
+  getInitSession: (sessionId: string) => request<InitSession>(`/init/sessions/${encodeURIComponent(sessionId)}`),
+  beginAnalysis: (sessionId: string) =>
+    request<InitSession>(`/init/sessions/${encodeURIComponent(sessionId)}/analyze`, { method: "POST" }),
+  answerInitQuestion: (sessionId: string, body: InitAnswerRequest) =>
+    request<InitSession>(`/init/sessions/${encodeURIComponent(sessionId)}/answer`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateProfileDraft: (sessionId: string, body: InitProfileEditRequest) =>
+    request<InitSession>(`/init/sessions/${encodeURIComponent(sessionId)}/profile`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  finalizeInitSession: (sessionId: string) =>
+    request<InitSession>(`/init/sessions/${encodeURIComponent(sessionId)}/finalize`, { method: "POST" }),
+  cancelInitSession: (sessionId: string) =>
+    request<InitSession>(`/init/sessions/${encodeURIComponent(sessionId)}/cancel`, { method: "POST" }),
+
+  // -- Roadmap authoring (see orch.api.routes.roadmap_authoring) ------------
+  getRoadmapDraftStatus: (projectId: string) =>
+    request<RoadmapDraftStatus>(`/projects/${encodeURIComponent(projectId)}/roadmap/draft`),
+  validateRoadmap: (projectId: string, body: RoadmapSaveRequest) =>
+    request<RoadmapValidation>(`/projects/${encodeURIComponent(projectId)}/roadmap/validate`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  saveRoadmap: (projectId: string, body: RoadmapSaveRequest) =>
+    request<RoadmapValidation>(`/projects/${encodeURIComponent(projectId)}/roadmap/save`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 };

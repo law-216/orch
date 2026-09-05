@@ -30,6 +30,8 @@ _SUFFIX_STATUS_RULES: tuple[tuple[str, int], ...] = (
     ("ClaimHeldError", 409),
     ("AlreadyInitializedError", 409),
     ("AlreadyDecidedError", 409),
+    ("AlreadyExistsError", 409),
+    ("ConflictError", 409),
     ("FingerprintMismatchError", 409),
     ("OwnershipError", 409),
     ("CorruptionError", 500),

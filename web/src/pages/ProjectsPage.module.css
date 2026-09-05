@@ -50,3 +50,18 @@
   border-color: var(--color-accent);
   color: var(--color-text);
 }
+
+.newProjectButton {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-1) var(--space-3);
+  background: var(--color-accent);
+  border-radius: var(--radius-sm);
+  color: var(--color-bg, #fff);
+  font-size: var(--font-size-sm);
+  text-decoration: none;
+}
+
+.newProjectButton:hover {
+  opacity: 0.9;
+}

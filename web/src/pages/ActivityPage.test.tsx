@@ -23,6 +23,7 @@ const PROJECTS: ProjectSummary[] = [
     roadmap: null,
     blockers: [],
     can_start_roadmap: false,
+    status: "no_roadmap",
   },
 ];
 

@@ -42,6 +42,7 @@ const BASE_DETAIL: ProjectDetail = {
     },
   ],
   can_start_roadmap: false,
+  permissions: { automatic: [], human_approval_required: [], notes: [] },
 };
 
 const BASE_ROADMAP: RoadmapRunDetail = {

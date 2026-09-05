@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, api } from "./client";
 import type {
   GlobalActivityEntry,
+  InitSession,
   ProjectDetail,
   ProjectSummary,
   ProviderStatus,
@@ -117,6 +118,21 @@ export function useRoadmap(projectId: string, roadmapRunId: string | null): Poll
       [projectId, roadmapRunId]
     ),
     getPollIntervalMs()
+  );
+}
+
+// A shorter, fixed poll interval -- while an init session is `analyzing`/
+// `reconciling` a background AI call is in flight (see
+// `orch.project_init_session_service`), and the wizard should notice
+// completion sooner than the dashboard's general 3s default. `sessionId`
+// may be `null` before a session exists yet, exactly like `useRoadmap`'s
+// identical `roadmapRunId | null` pattern.
+const INIT_SESSION_POLL_INTERVAL_MS = 1500;
+
+export function useInitSession(sessionId: string | null): PollingResult<InitSession | null> {
+  return usePolling(
+    useCallback(() => (sessionId ? api.getInitSession(sessionId) : Promise.resolve(null)), [sessionId]),
+    INIT_SESSION_POLL_INTERVAL_MS
   );
 }
 

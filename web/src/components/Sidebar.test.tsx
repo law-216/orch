@@ -21,6 +21,7 @@ const CLEAN_PROJECT: ProjectSummary = {
   roadmap: null,
   blockers: [],
   can_start_roadmap: false,
+  status: "no_roadmap",
 };
 
 const BLOCKED_PROJECT: ProjectSummary = { ...CLEAN_PROJECT, project_id: "proj-2", blockers: ["human"] };
