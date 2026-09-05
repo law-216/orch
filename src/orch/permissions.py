@@ -178,6 +178,17 @@ class PermissionDecision:
         return self.outcome == PermissionOutcome.HUMAN_APPROVAL_REQUIRED
 
 
+# The real, always-on outcome of `PermissionEngine.evaluate`'s out-of-root
+# branch below -- a hardcoded escalation, not something read from
+# `config/global.yaml`'s descriptive `permissions.default_policy` section
+# (that YAML is documentation only; see its own top-of-file comment and
+# `orch.config.load_config`, which does not parse it). A dashboard Settings
+# page must source "outside-project access" from THIS constant, kept next
+# to the code it describes, never from the YAML -- see
+# `orch.dashboard_settings`.
+OUTSIDE_PROJECT_ROOT_POLICY = "human_approval_required"
+
+
 class PermissionEngine:
     """Evaluates proposed actions against Orch's permission policy.
 

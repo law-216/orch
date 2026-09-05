@@ -13,11 +13,15 @@ from __future__ import annotations
 
 from pydantic import BaseModel
 
-from orch.orchestration_session import OrchestrationEvent, OrchestrationSession
+from orch.activity import GlobalActivityEntry, stage_activity
+from orch.dashboard_settings import SettingsStatus
+from orch.orchestration_session import OrchestrationSession
 from orch.project_profile import ProjectProfile
 from orch.project_registry import RegisteredProject
+from orch.provider_status import ProviderStatusInfo
 from orch.roadmap_orchestrator import RoadmapRunView, StageView
 from orch.roadmap_state import RoadmapRunState, StageAttempt, StageRunRecord
+from orch.run_model import RunRecord
 
 # ---------------------------------------------------------------------------
 # Roadmap run summary (list views -- built from a SHALLOW RoadmapRunState,
@@ -72,12 +76,16 @@ class ProjectSummary(BaseModel):
     last_used_at: str | None
     roadmap: RoadmapRunSummary | None = None
     blockers: tuple[str, ...] = ()
+    can_start_roadmap: bool = False
 
 
-def project_summary(record: RegisteredProject, *, roadmap: RoadmapRunSummary | None) -> ProjectSummary:
+def project_summary(
+    record: RegisteredProject, *, roadmap: RoadmapRunSummary | None, can_start_roadmap: bool = False
+) -> ProjectSummary:
     return ProjectSummary(
         project_id=record.project_id, name=record.name, root=record.root, init_status=record.init_status,
         last_used_at=record.last_used_at, roadmap=roadmap, blockers=roadmap.blockers if roadmap is not None else (),
+        can_start_roadmap=can_start_roadmap,
     )
 
 
@@ -97,10 +105,15 @@ class ProjectDetail(BaseModel):
     build_commands: tuple[str, ...]
     run_commands: tuple[str, ...]
     roadmaps: tuple[RoadmapRunSummary, ...]
+    can_start_roadmap: bool = False
 
 
 def project_detail(
-    record: RegisteredProject, profile: ProjectProfile, roadmaps: tuple[RoadmapRunState, ...]
+    record: RegisteredProject,
+    profile: ProjectProfile,
+    roadmaps: tuple[RoadmapRunState, ...],
+    *,
+    can_start_roadmap: bool = False,
 ) -> ProjectDetail:
     return ProjectDetail(
         project_id=record.project_id, name=record.name, root=record.root, init_status=record.init_status,
@@ -109,6 +122,7 @@ def project_detail(
         test_directories=profile.test_directories, entry_points=profile.entry_points,
         test_commands=profile.test_commands, build_commands=profile.build_commands, run_commands=profile.run_commands,
         roadmaps=tuple(roadmap_run_summary_from_state(s) for s in roadmaps),
+        can_start_roadmap=can_start_roadmap,
     )
 
 
@@ -211,22 +225,64 @@ class ActivityEntry(BaseModel):
 
 
 def _activity(stages: tuple[StageView, ...]) -> tuple[ActivityEntry, ...]:
-    entries: list[ActivityEntry] = []
-    for stage_view in stages:
-        for session in stage_view.sessions:
-            for event in session.events:
-                entries.append(
-                    ActivityEntry(
-                        stage_id=stage_view.record.stage_id, event_type=event.event_type.value, at=event.at,
-                        summary=event.summary, detail=dict(event.detail),
-                    )
-                )
-    return tuple(sorted(entries, key=lambda e: e.at))
+    return tuple(
+        ActivityEntry(stage_id=e.stage_id, event_type=e.event_type, at=e.at, summary=e.summary, detail=e.detail)
+        for e in stage_activity(stages)
+    )
+
+
+class GlobalActivityEntrySchema(BaseModel):
+    event_id: str
+    project_id: str
+    project_name: str
+    roadmap_run_id: str
+    stage_id: str
+    event_type: str
+    at: str
+    summary: str
+    detail: dict[str, str]
+    severity: str
+
+
+def global_activity_entry(entry: GlobalActivityEntry) -> GlobalActivityEntrySchema:
+    return GlobalActivityEntrySchema(
+        event_id=entry.event_id, project_id=entry.project_id, project_name=entry.project_name,
+        roadmap_run_id=entry.roadmap_run_id, stage_id=entry.stage_id, event_type=entry.event_type,
+        at=entry.at, summary=entry.summary, detail=dict(entry.detail), severity=entry.severity,
+    )
 
 
 class PendingApproval(BaseModel):
     run_id: str
     approval_id: str
+    action_type: str = ""
+    targets: tuple[str, ...] = ()
+    command_summary: str = ""
+    reason: str = ""
+
+
+def _command_summary(command_spec: object) -> str:
+    if command_spec is None:
+        return ""
+    argv = getattr(command_spec, "argv", ())
+    purpose = getattr(command_spec, "purpose", "")
+    summary = " ".join(argv)
+    return f"{summary} -- {purpose}" if purpose else summary
+
+
+def pending_approval_from_run(run: RunRecord, *, run_id: str, approval_id: str) -> PendingApproval:
+    """Enrich the bare `run_id`/`approval_id` pair (all `describe_roadmap_run`
+    itself tracks) with the matching `orch.approval_model.ApprovalRequest`'s
+    display fields, given an already-loaded `RunRecord` -- a pure reshape,
+    the actual `orch.run_loader.load_run` I/O happens in the route.
+    """
+    request = next((a for a in run.approval_requests if a.approval_id == approval_id), None)
+    if request is None:
+        return PendingApproval(run_id=run_id, approval_id=approval_id)
+    return PendingApproval(
+        run_id=run_id, approval_id=approval_id, action_type=request.action_type,
+        targets=request.targets, command_summary=_command_summary(request.command_spec), reason=request.reason,
+    )
 
 
 class RoadmapRunDetail(BaseModel):
@@ -311,3 +367,61 @@ class ApprovalActionResponse(BaseModel):
     run_status: str | None
     rolled_back_paths: tuple[str, ...] = ()
     manual_attention_paths: tuple[str, ...] = ()
+
+
+class StartRoadmapRequest(BaseModel):
+    # No default -- see `ResumeRequest`'s identical "MUST be supplied
+    # explicitly on every request" rationale above.
+    confirm_auto_reload_off: bool
+    max_stage_iterations: int | None = None
+    max_total_iterations: int | None = None
+
+
+# ---------------------------------------------------------------------------
+# Provider status (read-only; see `orch.provider_status`).
+# ---------------------------------------------------------------------------
+
+
+class ProviderStatusSchema(BaseModel):
+    provider_key: str
+    display_name: str
+    role: str
+    status: str
+    authenticated: bool | None
+    subscription_type: str | None
+    detail_message: str
+    shared_account_with: str | None
+    subscription_only: bool
+    paid_fallback_allowed: bool
+
+
+def provider_status_schema(info: ProviderStatusInfo) -> ProviderStatusSchema:
+    return ProviderStatusSchema(
+        provider_key=info.provider_key, display_name=info.display_name, role=info.role, status=info.status,
+        authenticated=info.authenticated, subscription_type=info.subscription_type,
+        detail_message=info.detail_message, shared_account_with=info.shared_account_with,
+        subscription_only=info.subscription_only, paid_fallback_allowed=info.paid_fallback_allowed,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Settings status (read-only; see `orch.dashboard_settings`).
+# ---------------------------------------------------------------------------
+
+
+class SettingsStatusSchema(BaseModel):
+    host: str
+    port: int
+    is_loopback: bool
+    subscription_only: bool
+    allow_paid_fallback: bool
+    on_usage_limit: str
+    outside_project_access: str
+
+
+def settings_status_schema(status: SettingsStatus) -> SettingsStatusSchema:
+    return SettingsStatusSchema(
+        host=status.host, port=status.port, is_loopback=status.is_loopback,
+        subscription_only=status.subscription_only, allow_paid_fallback=status.allow_paid_fallback,
+        on_usage_limit=status.on_usage_limit, outside_project_access=status.outside_project_access,
+    )

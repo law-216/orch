@@ -12,9 +12,12 @@ from orch.project_registry import ProjectRegistry  # noqa: E402
 from orch.roadmap_orchestrator import start_roadmap_run  # noqa: E402
 
 from tests.api_test_helpers import api_client, project_root, register_project, registry  # noqa: E402,F401
+from tests.test_executor import _ScriptedChangeGenerator, _success  # noqa: E402
 from tests.test_roadmap_orchestrator import (  # noqa: E402
     _ReadOnlyPlanAnalyzer,
     _ScriptedStageManager,
+    _StageEchoPlanAnalyzer,
+    _edit_change_set,
     _stage_delegate,
     _stage_needs_human_input,
     _stage_success,
@@ -140,6 +143,38 @@ def test_resume_requires_confirm_auto_reload_off_field(
     )
 
     assert response.status_code == 422
+
+
+def test_pending_approval_is_enriched_with_action_details(
+    api_client: TestClient, project_root: Path, registry: ProjectRegistry
+):
+    """`GET .../roadmaps/{id}` must surface WHY an approval is pending
+    (action_type/targets/command_summary/reason), not just the bare
+    run_id/approval_id linkage -- see `orch.api.schemas.pending_approval_from_run`.
+    """
+    from orch.permissions import DEFAULT_ACTION_POLICY, ActionType, PermissionEngine, PermissionOutcome
+
+    record = register_project(project_root, registry)
+    _single_stage_roadmap(project_root)
+
+    policy = dict(DEFAULT_ACTION_POLICY)
+    policy[ActionType.EDIT_FILE] = PermissionOutcome.HUMAN_APPROVAL_REQUIRED
+    engine = PermissionEngine(project_root, action_policy=policy)
+
+    manager = _ScriptedStageManager([_stage_success(_stage_delegate())])
+    worker = _StageEchoPlanAnalyzer()
+    state = start_roadmap_run(
+        project_root, manager=manager, worker_plan_analyzers=[worker],
+        worker_change_generators=[_ScriptedChangeGenerator([_success(_edit_change_set())])], engine=engine,
+    )
+    assert state.status.value == "waiting_for_approval"
+
+    detail = api_client.get(f"/api/v1/projects/{record.project_id}/roadmaps/{state.roadmap_run_id}").json()
+
+    pending = detail["pending_approval"]
+    assert pending is not None
+    assert pending["action_type"] == "edit_file"
+    assert pending["targets"]
 
 
 def test_resume_on_already_complete_run_never_calls_a_provider(

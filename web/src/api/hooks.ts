@@ -1,8 +1,33 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, api } from "./client";
-import type { ProjectDetail, ProjectSummary, RoadmapRunDetail } from "./types";
+import type {
+  GlobalActivityEntry,
+  ProjectDetail,
+  ProjectSummary,
+  ProviderStatus,
+  RoadmapRunDetail,
+  SettingsStatus,
+} from "./types";
 
 const DEFAULT_POLL_INTERVAL_MS = 3000;
+const POLL_INTERVAL_STORAGE_KEY = "orch.dashboard.pollIntervalMs";
+
+// The dashboard's own polling cadence -- a UI-only preference (see
+// `orch.dashboard_settings`'s docstring: core Orch policy is never
+// silently persisted from the frontend, but THIS is purely how often the
+// browser re-fetches already-public data, not a safety setting). Read
+// once per hook call, not reactively -- changing it in Settings takes
+// effect on next navigation/poll cycle, not a live-router-wide broadcast.
+export function getPollIntervalMs(): number {
+  if (typeof window === "undefined") return DEFAULT_POLL_INTERVAL_MS;
+  const raw = window.localStorage.getItem(POLL_INTERVAL_STORAGE_KEY);
+  const parsed = raw ? Number(raw) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_POLL_INTERVAL_MS;
+}
+
+export function setPollIntervalMs(ms: number): void {
+  window.localStorage.setItem(POLL_INTERVAL_STORAGE_KEY, String(ms));
+}
 
 export interface PollingResult<T> {
   data: T | null;
@@ -25,12 +50,18 @@ export function usePolling<T>(fetcher: () => Promise<T>, intervalMs: number = DE
   const [loading, setLoading] = useState(true);
   const generation = useRef(0);
 
-  const fetcherRef = useRef(fetcher);
-  fetcherRef.current = fetcher;
-
+  // `run` intentionally depends on `fetcher` itself (not a ref indirection)
+  // so that when a CALLER's fetcher identity changes -- e.g. `useRoadmap`'s
+  // `roadmapRunId` going from `null` (no run yet) to a real ID once the
+  // parent project finishes loading -- the effect below re-runs and
+  // refetches IMMEDIATELY, rather than silently reading the new fetcher
+  // only on the NEXT interval tick (up to `intervalMs` late). That staleness
+  // window was a real bug: a page that legitimately has fresh data to show
+  // right away would otherwise sit on `null`/loading for up to one full
+  // polling interval for no visible reason.
   const run = useCallback(() => {
     const thisGeneration = ++generation.current;
-    fetcherRef.current()
+    fetcher()
       .then((result) => {
         if (thisGeneration !== generation.current) return;
         setData(result);
@@ -42,7 +73,8 @@ export function usePolling<T>(fetcher: () => Promise<T>, intervalMs: number = DE
         setError(err instanceof ApiError ? err : new ApiError(0, "UnknownError", String(err)));
         setLoading(false);
       });
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fetcher]);
 
   useEffect(() => {
     setLoading(true);
@@ -58,11 +90,19 @@ export function usePolling<T>(fetcher: () => Promise<T>, intervalMs: number = DE
 }
 
 export function useProjects(): PollingResult<ProjectSummary[]> {
-  return usePolling(() => api.listProjects());
+  // `useCallback` with an empty dep array keeps this fetcher's identity
+  // stable across re-renders -- WITHOUT it, a fresh arrow function literal
+  // every render would (given `usePolling` now correctly refetches whenever
+  // its fetcher identity changes, see that hook's docstring) cause a
+  // refetch on every single render instead of once per poll interval.
+  return usePolling(
+    useCallback(() => api.listProjects(), []),
+    getPollIntervalMs()
+  );
 }
 
 export function useProject(projectId: string): PollingResult<ProjectDetail> {
-  return usePolling(useCallback(() => api.getProject(projectId), [projectId]));
+  return usePolling(useCallback(() => api.getProject(projectId), [projectId]), getPollIntervalMs());
 }
 
 // `roadmapRunId` may be `null` (a project with no roadmap run yet) -- in
@@ -75,6 +115,50 @@ export function useRoadmap(projectId: string, roadmapRunId: string | null): Poll
     useCallback(
       () => (roadmapRunId ? api.getRoadmap(projectId, roadmapRunId) : Promise.resolve(null)),
       [projectId, roadmapRunId]
-    )
+    ),
+    getPollIntervalMs()
+  );
+}
+
+export interface ActivityFilters {
+  projectId?: string;
+  eventType?: string;
+  limit?: number;
+}
+
+export function useActivity(filters: ActivityFilters): PollingResult<GlobalActivityEntry[]> {
+  return usePolling(
+    useCallback(
+      () => api.listActivity(filters),
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [filters.projectId, filters.eventType, filters.limit]
+    ),
+    getPollIntervalMs()
+  );
+}
+
+export function useProviders(): PollingResult<ProviderStatus[]> {
+  return usePolling(
+    useCallback(() => api.getProviders(), []),
+    getPollIntervalMs()
+  );
+}
+
+export function useSettingsStatus(): PollingResult<SettingsStatus> {
+  return usePolling(
+    useCallback(() => api.getSettingsStatus(), []),
+    getPollIntervalMs()
+  );
+}
+
+// A generous, infrequent poll -- this is only the local dashboard server's
+// own liveness, not project data; it will always succeed as long as the
+// page itself loaded, so there is no need to re-check every few seconds.
+const HEALTH_POLL_INTERVAL_MS = 15000;
+
+export function useHealth() {
+  return usePolling(
+    useCallback(() => api.health(), []),
+    HEALTH_POLL_INTERVAL_MS
   );
 }

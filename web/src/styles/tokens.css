@@ -3,7 +3,9 @@
   --color-bg: #0b0c0f;
   --color-surface: #16181d;
   --color-surface-raised: #1e2128;
+  --color-surface-hover: #23262e;
   --color-border: #2a2e37;
+  --color-border-subtle: #1e2128;
 
   /* Text */
   --color-text: #e6e8ec;
@@ -14,15 +16,26 @@
   --color-accent: #5b8cff;
   --color-accent-text: #ffffff;
 
-  /* Status */
+  /* Status -- one token per distinct dashboard state (see
+     `web/src/statusMeta.ts`'s `Tone`). Several tones share a base color
+     deliberately (e.g. every "waiting on something external" state reads
+     as the same amber) -- this is a presentation choice, not a limitation
+     of the palette: each has its own token so a future refinement can
+     split them without touching every component that references a tone. */
   --color-complete: #3ecf8e;
   --color-active: #5b8cff;
   --color-waiting: #e8b23d;
+  --color-human-required: #e8b23d;
+  --color-approval-required: #e8b23d;
+  --color-provider-wait: #c88fe8;
+  --color-capability-blocked: #ef5a5a;
+  --color-convergence-blocked: #ef5a5a;
   --color-blocked: #ef5a5a;
+  --color-failed: #ef5a5a;
   --color-unknown: #666c78;
 
-  /* Type scale */
-  --font-sans: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  /* Type scale -- a system font stack; nothing shipped, nothing to load. */
+  --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
   --font-size-xs: 0.75rem;
   --font-size-sm: 0.875rem;
@@ -40,6 +53,15 @@
 
   --radius-sm: 4px;
   --radius-md: 8px;
+  --radius-lg: 12px;
+
+  /* A restrained shadow scale -- subtle elevation for menus/modals, never
+     a glow or colored shadow. */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --shadow-md: 0 4px 16px rgba(0, 0, 0, 0.32);
+
+  --duration-fast: 120ms;
+  --duration-base: 180ms;
 }
 
 @media (prefers-color-scheme: light) {
@@ -47,10 +69,14 @@
     --color-bg: #f5f6f8;
     --color-surface: #ffffff;
     --color-surface-raised: #ffffff;
+    --color-surface-hover: #eef0f3;
     --color-border: #dde1e7;
+    --color-border-subtle: #eceef1;
     --color-text: #1a1c20;
     --color-text-muted: #565c68;
     --color-text-faint: #8a909c;
+    --shadow-sm: 0 1px 2px rgba(20, 24, 32, 0.08);
+    --shadow-md: 0 4px 16px rgba(20, 24, 32, 0.14);
   }
 }
 

@@ -88,7 +88,7 @@ from orch.providers.base import ProjectAnalyzer
 from orch.providers.manager_base import ManagerProvider
 from orch.recovery_claim import RecoveryClaim, RecoveryClaimOwnershipError, release_recovery_claim
 from orch.roadmap_evidence import build_roadmap_evidence_matrix
-from orch.roadmap_loader import load_roadmap_definition
+from orch.roadmap_loader import load_roadmap_definition, roadmap_yaml_path
 from orch.roadmap_model import RoadmapDefinition, roadmap_fingerprint
 from orch.roadmap_state import (
     DEFAULT_MAX_STAGE_ITERATIONS,
@@ -99,6 +99,7 @@ from orch.roadmap_state import (
     StageAttempt,
     StageRunRecord,
     StageStatus,
+    list_roadmap_runs,
     load_roadmap_run,
     new_roadmap_event,
     new_roadmap_run_id,
@@ -459,6 +460,24 @@ def _drive_roadmap(
 # ---------------------------------------------------------------------------
 # Public entry points.
 # ---------------------------------------------------------------------------
+
+
+def can_start_new_roadmap_run(project_root: Path | str, orch_dir: Path | str) -> bool:
+    """Whether a dashboard/CLI should currently offer "Start Roadmap" for
+    this project: `.orch/roadmap.yaml` exists AND no roadmap run exists
+    for it yet.
+
+    Deliberately stricter than "no NON-TERMINAL run exists" -- nothing in
+    `start_roadmap_run` itself objects to minting a second run alongside a
+    `PROJECT_COMPLETE` one (there is no run-history check, only the
+    project-operation claim, which guards concurrent in-flight processes,
+    not run history). But "run it again after completion" is a real UX
+    decision (what happens to the old run's artifacts? does a human expect
+    a fresh goal?) this milestone does not design, so a completed project
+    shows neither Start nor Resume rather than offering a half-designed
+    restart flow.
+    """
+    return roadmap_yaml_path(project_root).is_file() and len(list_roadmap_runs(orch_dir)) == 0
 
 
 def start_roadmap_run(

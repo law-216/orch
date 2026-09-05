@@ -1570,6 +1570,8 @@ def _cmd_ui(args: argparse.Namespace) -> int:
         return EXIT_UI_REFUSED
 
     app = ui_server.create_app()
+    app.state.orch_host = host
+    app.state.orch_port = port
     url = f"http://{host}:{port}"
 
     lines = ["Orch UI", "", f"Running at {url}"]

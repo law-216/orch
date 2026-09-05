@@ -2,10 +2,12 @@ import { useState } from "react";
 import { useParams } from "react-router-dom";
 import { api, ApiError } from "../api/client";
 import { useProject, useRoadmap } from "../api/hooks";
-import type { ActivityEntry, ProjectDetail, RoadmapRunDetail } from "../api/types";
+import type { PollingResult } from "../api/hooks";
+import type { ActivityEntry, ProjectDetail, RoadmapRunDetail, RoadmapRunSummary } from "../api/types";
 import { ActionRequiredPanel } from "../components/ActionRequiredPanel";
 import { ApprovalPanel } from "../components/ApprovalPanel";
 import { BlockerPanel } from "../components/BlockerPanel";
+import { CurrentWorkPipeline } from "../components/CurrentWorkPipeline";
 import { EmptyState } from "../components/EmptyState";
 import { ErrorState } from "../components/ErrorState";
 import { LoadingState } from "../components/LoadingState";
@@ -13,7 +15,10 @@ import { PageHeader } from "../components/PageHeader";
 import { ProgressBar } from "../components/ProgressBar";
 import { ResumeConfirmModal } from "../components/ResumeConfirmModal";
 import { RoadmapStage } from "../components/RoadmapStage";
+import { StartRoadmapConfirmModal } from "../components/StartRoadmapConfirmModal";
 import { StatusBadge } from "../components/StatusBadge";
+import { abbreviateRoot } from "../lib/format";
+import { deriveCurrentPhase } from "../lib/pipelinePhase";
 import { roadmapStatusMeta } from "../statusMeta";
 import styles from "./ProjectDetailPage.module.css";
 
@@ -37,8 +42,20 @@ function latestEventSummary(activity: ActivityEntry[], eventTypes: string[]): st
 export function ProjectDetailPage() {
   const { projectId } = useParams<{ projectId: string }>();
   const [tab, setTab] = useState<Tab>("overview");
+  const [resumeOpen, setResumeOpen] = useState(false);
+  const [resumeSubmitting, setResumeSubmitting] = useState(false);
+  const [resumeError, setResumeError] = useState<string | null>(null);
+  const [startOpen, setStartOpen] = useState(false);
+  const [startSubmitting, setStartSubmitting] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
 
   const project = useProject(projectId ?? "");
+  const latestRoadmapSummary: RoadmapRunSummary | null =
+    project.data && project.data.roadmaps.length > 0 ? project.data.roadmaps[project.data.roadmaps.length - 1] : null;
+  // Fetched ONCE here and passed down to every tab that needs it, instead
+  // of each tab independently polling the same resource (previously up to
+  // 3 concurrent 3s polls of the same roadmap run).
+  const roadmap = useRoadmap(projectId ?? "", latestRoadmapSummary?.roadmap_run_id ?? null);
 
   if (!projectId) {
     return <ErrorState code="MissingProjectId" message="No project id was given in the URL." />;
@@ -54,11 +71,70 @@ export function ProjectDetailPage() {
   }
 
   const detail = project.data;
-  const latestRoadmapSummary = detail.roadmaps.length > 0 ? detail.roadmaps[detail.roadmaps.length - 1] : null;
+  const view = roadmap.data;
+
+  async function confirmResume() {
+    if (!latestRoadmapSummary) return;
+    setResumeSubmitting(true);
+    setResumeError(null);
+    try {
+      await api.resumeRoadmap(projectId!, latestRoadmapSummary.roadmap_run_id, { confirm_auto_reload_off: true });
+      setResumeOpen(false);
+      roadmap.refetch();
+    } catch (err) {
+      setResumeError(err instanceof ApiError ? err.message : String(err));
+    } finally {
+      setResumeSubmitting(false);
+    }
+  }
+
+  async function confirmStart() {
+    setStartSubmitting(true);
+    setStartError(null);
+    try {
+      await api.startRoadmap(projectId!, { confirm_auto_reload_off: true });
+      setStartOpen(false);
+      project.refetch();
+      roadmap.refetch();
+    } catch (err) {
+      setStartError(err instanceof ApiError ? err.message : String(err));
+    } finally {
+      setStartSubmitting(false);
+    }
+  }
 
   return (
     <>
-      <PageHeader title={detail.name} subtitle={detail.root} />
+      <PageHeader
+        title={detail.name}
+        subtitle={`${detail.purpose || "No purpose recorded"} · ${abbreviateRoot(detail.root)}`}
+        actions={
+          <>
+            {detail.can_start_roadmap ? (
+              <button type="button" className={styles.primaryButton} onClick={() => setStartOpen(true)}>
+                Start Roadmap
+              </button>
+            ) : null}
+            {view?.is_resumable ? (
+              <button type="button" className={styles.primaryButton} onClick={() => setResumeOpen(true)}>
+                Resume
+              </button>
+            ) : null}
+          </>
+        }
+      />
+
+      {view ? (
+        <div className={styles.headerStatus}>
+          <StatusBadge {...roadmapStatusMeta(view.status)} />
+          <ProgressBar
+            complete={view.stages.filter((s) => s.status === "complete").length}
+            total={view.stages.length}
+          />
+          <span className={styles.headerStage}>{view.stages.find((s) => s.stage_id === view.current_stage_id)?.title}</span>
+        </div>
+      ) : null}
+
       <div role="tablist" aria-label="Project sections" className={styles.tabs}>
         {TABS.map((t) => (
           <button
@@ -74,22 +150,18 @@ export function ProjectDetailPage() {
       </div>
 
       {tab === "overview" ? (
-        <OverviewTab
-          detail={detail}
-          projectId={projectId}
-          roadmapRunId={latestRoadmapSummary?.roadmap_run_id ?? null}
-        />
+        <OverviewTab detail={detail} roadmap={roadmap} hasRoadmapRun={latestRoadmapSummary !== null} />
       ) : null}
       {tab === "roadmap" ? (
         latestRoadmapSummary ? (
-          <RoadmapTab projectId={projectId} roadmapRunId={latestRoadmapSummary.roadmap_run_id} />
+          <RoadmapTab projectId={projectId} roadmapRunId={latestRoadmapSummary.roadmap_run_id} roadmap={roadmap} />
         ) : (
           <EmptyState title="No roadmap run yet" detail="Start a roadmap run from the CLI to see it here." />
         )
       ) : null}
       {tab === "activity" ? (
         latestRoadmapSummary ? (
-          <ActivityTab projectId={projectId} roadmapRunId={latestRoadmapSummary.roadmap_run_id} />
+          <ActivityTab roadmap={roadmap} />
         ) : (
           <EmptyState title="No activity yet" />
         )
@@ -100,101 +172,153 @@ export function ProjectDetailPage() {
       {tab === "settings" ? (
         <EmptyState title="Not yet available" detail="Project settings are planned for a future milestone." />
       ) : null}
+
+      {resumeOpen && latestRoadmapSummary ? (
+        <ResumeConfirmModal
+          onConfirm={confirmResume}
+          onCancel={() => {
+            setResumeOpen(false);
+            setResumeError(null);
+          }}
+          submitting={resumeSubmitting}
+          submitError={resumeError}
+        />
+      ) : null}
+
+      {startOpen ? (
+        <StartRoadmapConfirmModal
+          onConfirm={confirmStart}
+          onCancel={() => {
+            setStartOpen(false);
+            setStartError(null);
+          }}
+          submitting={startSubmitting}
+          submitError={startError}
+        />
+      ) : null}
     </>
   );
 }
 
 function OverviewTab({
   detail,
-  projectId,
-  roadmapRunId,
+  roadmap,
+  hasRoadmapRun,
 }: {
   detail: ProjectDetail;
-  projectId: string;
-  roadmapRunId: string | null;
+  roadmap: PollingResult<RoadmapRunDetail | null>;
+  hasRoadmapRun: boolean;
 }) {
-  const roadmap = useRoadmap(projectId, roadmapRunId);
+  if (!hasRoadmapRun) {
+    return (
+      <div className={styles.overview}>
+        <ProfileSection detail={detail} />
+        <EmptyState title="No roadmap run yet" />
+      </div>
+    );
+  }
+  if (roadmap.error) {
+    return <ErrorState code={roadmap.error.code} message={roadmap.error.message} onRetry={roadmap.refetch} />;
+  }
+  if (roadmap.loading && !roadmap.data) {
+    return <LoadingState label="Loading overview…" />;
+  }
+  if (!roadmap.data) return null;
 
-  const currentStage = roadmap.data
-    ? roadmap.data.stages.find((s) => s.stage_id === roadmap.data!.current_stage_id) ?? null
-    : null;
-  const managerDecision = roadmap.data
-    ? latestEventSummary(roadmap.data.activity, ["manager_decision_received", "manager_evaluation_received"])
-    : null;
-  const workerTask = roadmap.data ? latestEventSummary(roadmap.data.activity, ["worker_task_created"]) : null;
-  const workerResult = roadmap.data ? latestEventSummary(roadmap.data.activity, ["worker_result_received"]) : null;
-  const testResult = currentStage && currentStage.tests_executed.length > 0 ? currentStage.tests_executed.join(", ") : null;
-  const meta = roadmap.data ? roadmapStatusMeta(roadmap.data.status) : null;
+  const view = roadmap.data;
+  const currentStage = view.stages.find((s) => s.stage_id === view.current_stage_id) ?? null;
+  const managerDecision = latestEventSummary(view.activity, ["manager_decision_received", "manager_evaluation_received"]);
+  const workerTask = latestEventSummary(view.activity, ["worker_task_created"]);
+  const testsSummary =
+    currentStage && currentStage.tests_executed.length > 0 ? currentStage.tests_executed.join(", ") : null;
+  const verifiedCount = view.stages.reduce((sum, s) => sum + s.acceptance_verified, 0);
+  const acceptanceTotal = view.stages.reduce(
+    (sum, s) => sum + s.acceptance_verified + s.acceptance_partial + s.acceptance_unverified,
+    0
+  );
+  const currentPhase = deriveCurrentPhase(view.activity);
+  const recentActivity = [...view.activity].reverse().slice(0, 8);
 
   return (
     <div className={styles.overview}>
+      <ProfileSection detail={detail} />
+
+      <BlockerPanel blockers={view.blockers} />
+
       <section>
-        <h2 className={styles.sectionHeading}>Profile</h2>
+        <h2 className={styles.sectionHeading}>Current work</h2>
+        <CurrentWorkPipeline currentPhase={currentPhase} />
         <dl className={styles.factList}>
-          <dt>Purpose</dt>
-          <dd>{detail.purpose || "Not recorded"}</dd>
-          <dt>Type</dt>
-          <dd>{detail.project_type || "Not recorded"}</dd>
-          <dt>Languages</dt>
-          <dd>{detail.languages.length > 0 ? detail.languages.join(", ") : "Not recorded"}</dd>
-          <dt>Frameworks</dt>
-          <dd>{detail.frameworks.length > 0 ? detail.frameworks.join(", ") : "Not recorded"}</dd>
+          <dt>Manager</dt>
+          <dd>OpenAI / ChatGPT — {managerDecision ?? "No decision recorded yet"}</dd>
+          <dt>Worker</dt>
+          <dd>Claude — {workerTask ?? "No task recorded yet"}</dd>
         </dl>
       </section>
 
-      {roadmapRunId === null ? (
-        <EmptyState title="No roadmap run yet" />
-      ) : roadmap.error ? (
-        <ErrorState code={roadmap.error.code} message={roadmap.error.message} onRetry={roadmap.refetch} />
-      ) : roadmap.loading && !roadmap.data ? (
-        <LoadingState label="Loading roadmap…" />
-      ) : roadmap.data && meta ? (
-        <>
-          <BlockerPanel blockers={roadmap.data.blockers} />
-          <section>
-            <h2 className={styles.sectionHeading}>Current status</h2>
-            <dl className={styles.factList}>
-              <dt>Roadmap status</dt>
-              <dd>
-                <StatusBadge label={meta.label} tone={meta.tone} icon={meta.icon} />
-              </dd>
-              <dt>Current stage</dt>
-              <dd>{currentStage?.title ?? "Not recorded"}</dd>
-              <dt>Progress</dt>
-              <dd>
-                <ProgressBar
-                  complete={roadmap.data.stages.filter((s) => s.status === "complete").length}
-                  total={roadmap.data.stages.length}
-                />
-              </dd>
-              <dt>Latest manager decision</dt>
-              <dd>{managerDecision ?? "Not recorded"}</dd>
-              <dt>Latest worker task</dt>
-              <dd>{workerTask ?? "Not recorded"}</dd>
-              <dt>Latest worker result</dt>
-              <dd>{workerResult ?? "Not recorded"}</dd>
-              <dt>Latest test result</dt>
-              <dd>{testResult ?? "Not recorded"}</dd>
-            </dl>
-            {roadmap.data.human_questions.length > 0 ? (
-              <p className={styles.pendingAction}>
-                Pending human action: {roadmap.data.human_questions.length} question(s) — see the Roadmap tab.
-              </p>
-            ) : null}
-          </section>
-        </>
-      ) : null}
+      <section>
+        <h2 className={styles.sectionHeading}>Verification</h2>
+        <dl className={styles.factList}>
+          <dt>Acceptance criteria</dt>
+          <dd>
+            {verifiedCount} / {acceptanceTotal} verified
+          </dd>
+          <dt>Latest tests</dt>
+          <dd>{testsSummary ?? "Not recorded"}</dd>
+          <dt>Rollback</dt>
+          <dd>{currentStage && !currentStage.rollback_complete ? currentStage.rollback_failure_reason || "Incomplete" : "Not needed"}</dd>
+        </dl>
+      </section>
+
+      <section>
+        <h2 className={styles.sectionHeading}>Recent activity</h2>
+        {recentActivity.length === 0 ? (
+          <p className={styles.muted}>No activity recorded yet.</p>
+        ) : (
+          <ul className={styles.compactTimeline}>
+            {recentActivity.map((entry, index) => (
+              <li key={index} className={styles.compactTimelineEntry}>
+                <span>{entry.summary}</span>
+                <span className={styles.muted}>{entry.at}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
     </div>
   );
 }
 
-function RoadmapTab({ projectId, roadmapRunId }: { projectId: string; roadmapRunId: string }) {
-  const roadmap = useRoadmap(projectId, roadmapRunId);
+function ProfileSection({ detail }: { detail: ProjectDetail }) {
+  return (
+    <section>
+      <h2 className={styles.sectionHeading}>Profile</h2>
+      <dl className={styles.factList}>
+        <dt>Purpose</dt>
+        <dd>{detail.purpose || "Not recorded"}</dd>
+        <dt>Type</dt>
+        <dd>{detail.project_type || "Not recorded"}</dd>
+        <dt>Languages</dt>
+        <dd>{detail.languages.length > 0 ? detail.languages.join(", ") : "Not recorded"}</dd>
+        <dt>Frameworks</dt>
+        <dd>{detail.frameworks.length > 0 ? detail.frameworks.join(", ") : "Not recorded"}</dd>
+      </dl>
+    </section>
+  );
+}
+
+function RoadmapTab({
+  projectId,
+  roadmapRunId,
+  roadmap,
+}: {
+  projectId: string;
+  roadmapRunId: string;
+  roadmap: PollingResult<RoadmapRunDetail | null>;
+}) {
   const [answerSubmitting, setAnswerSubmitting] = useState(false);
   const [answerError, setAnswerError] = useState<string | null>(null);
-  const [resumeOpen, setResumeOpen] = useState(false);
-  const [resumeSubmitting, setResumeSubmitting] = useState(false);
-  const [resumeError, setResumeError] = useState<string | null>(null);
+  const [answerRecorded, setAnswerRecorded] = useState(false);
   const [approvalSubmitting, setApprovalSubmitting] = useState(false);
   const [approvalError, setApprovalError] = useState<string | null>(null);
 
@@ -204,31 +328,20 @@ function RoadmapTab({ projectId, roadmapRunId }: { projectId: string; roadmapRun
 
   const view: RoadmapRunDetail = roadmap.data;
   const currentStage = view.stages.find((s) => s.stage_id === view.current_stage_id);
+  const verifiedCount = view.stages.reduce((sum, s) => sum + s.acceptance_verified, 0);
+  const completeCount = view.stages.filter((s) => s.status === "complete").length;
 
   async function submitAnswers(answers: string[]) {
     setAnswerSubmitting(true);
     setAnswerError(null);
     try {
       await api.answerRoadmap(projectId, roadmapRunId, { answers });
+      setAnswerRecorded(true);
       roadmap.refetch();
     } catch (err) {
       setAnswerError(err instanceof ApiError ? err.message : String(err));
     } finally {
       setAnswerSubmitting(false);
-    }
-  }
-
-  async function confirmResume() {
-    setResumeSubmitting(true);
-    setResumeError(null);
-    try {
-      await api.resumeRoadmap(projectId, roadmapRunId, { confirm_auto_reload_off: true });
-      setResumeOpen(false);
-      roadmap.refetch();
-    } catch (err) {
-      setResumeError(err instanceof ApiError ? err.message : String(err));
-    } finally {
-      setResumeSubmitting(false);
     }
   }
 
@@ -249,6 +362,14 @@ function RoadmapTab({ projectId, roadmapRunId }: { projectId: string; roadmapRun
 
   return (
     <div>
+      <div className={styles.roadmapProgressHeader}>
+        <span className={styles.roadmapProgressCount}>
+          {completeCount} / {view.stages.length} stages complete
+        </span>
+        <ProgressBar complete={completeCount} total={view.stages.length} />
+        <span className={styles.muted}>{verifiedCount} criteria verified</span>
+      </div>
+
       <BlockerPanel blockers={view.blockers} />
 
       {view.human_questions.length > 0 ? (
@@ -259,6 +380,15 @@ function RoadmapTab({ projectId, roadmapRunId }: { projectId: string; roadmapRun
           submitting={answerSubmitting}
           submitError={answerError}
         />
+      ) : answerRecorded ? (
+        <div className={styles.answerRecorded} role="status">
+          <span>Answer recorded.</span>
+          {view.is_resumable ? (
+            <button type="button" className={styles.linkButton} onClick={() => roadmap.refetch()}>
+              Refresh to resume
+            </button>
+          ) : null}
+        </div>
       ) : null}
 
       {view.pending_approval ? (
@@ -271,50 +401,22 @@ function RoadmapTab({ projectId, roadmapRunId }: { projectId: string; roadmapRun
         />
       ) : null}
 
-      <div className={styles.roadmapActions}>
-        <StatusBadge {...roadmapStatusMeta(view.status)} />
-        <ProgressBar complete={view.stages.filter((s) => s.status === "complete").length} total={view.stages.length} />
-        {view.is_resumable ? (
-          <button type="button" className={styles.resumeButton} onClick={() => setResumeOpen(true)}>
-            Resume
-          </button>
-        ) : null}
-      </div>
+      {view.status === "project_complete" ? (
+        <div className={styles.projectComplete} role="status">
+          Project Complete
+        </div>
+      ) : null}
 
       <div className={styles.stageList}>
         {view.stages.map((stage) => (
           <RoadmapStage key={stage.stage_id} stage={stage} />
         ))}
       </div>
-
-      {resumeOpen ? (
-        <ResumeConfirmModal
-          onConfirm={confirmResume}
-          onCancel={() => {
-            setResumeOpen(false);
-            setResumeError(null);
-          }}
-          submitting={resumeSubmitting}
-          submitError={resumeError}
-        />
-      ) : null}
     </div>
   );
 }
 
-const EVENT_ICON: Record<string, string> = {
-  manager_decision_received: "🧭",
-  manager_evaluation_received: "🧭",
-  worker_task_created: "🛠",
-  worker_result_received: "🛠",
-  run_succeeded: "✓",
-  run_failed: "×",
-  run_waiting_for_approval: "!",
-};
-
-function ActivityTab({ projectId, roadmapRunId }: { projectId: string; roadmapRunId: string }) {
-  const roadmap = useRoadmap(projectId, roadmapRunId);
-
+function ActivityTab({ roadmap }: { roadmap: PollingResult<RoadmapRunDetail | null> }) {
   if (roadmap.loading && !roadmap.data) return <LoadingState label="Loading activity…" />;
   if (roadmap.error) return <ErrorState code={roadmap.error.code} message={roadmap.error.message} onRetry={roadmap.refetch} />;
   if (!roadmap.data) return null;
@@ -327,9 +429,6 @@ function ActivityTab({ projectId, roadmapRunId }: { projectId: string; roadmapRu
     <ul className={styles.timeline}>
       {[...roadmap.data.activity].reverse().map((entry, index) => (
         <li key={index} className={styles.timelineEntry}>
-          <span className={styles.timelineIcon} aria-hidden="true">
-            {EVENT_ICON[entry.event_type] ?? "•"}
-          </span>
           <div>
             <p className={styles.timelineSummary}>{entry.summary}</p>
             <p className={styles.timelineMeta}>

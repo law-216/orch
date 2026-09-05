@@ -1,0 +1,39 @@
+.pipeline {
+  display: flex;
+  align-items: center;
+  list-style: none;
+  margin: 0;
+  padding: var(--space-2) 0;
+  font-size: var(--font-size-xs);
+}
+
+.phase {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-text-faint);
+}
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--color-border);
+  flex-shrink: 0;
+}
+
+.active {
+  color: var(--color-text);
+  font-weight: 600;
+}
+
+.active .dot {
+  background: var(--color-active);
+}
+
+.connector {
+  width: 28px;
+  height: 1px;
+  background: var(--color-border);
+  margin: 0 var(--space-2);
+}

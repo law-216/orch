@@ -4,12 +4,16 @@ import type {
   ApprovalActionRequest,
   ApprovalActionResponse,
   ErrorEnvelope,
+  GlobalActivityEntry,
   HealthResponse,
   ProjectDetail,
   ProjectSummary,
+  ProviderStatus,
   ResumeRequest,
   RoadmapRunDetail,
   RoadmapRunSummary,
+  SettingsStatus,
+  StartRoadmapRequest,
 } from "./types";
 
 const API_BASE = "/api/v1";
@@ -92,6 +96,11 @@ export const api = {
       `/projects/${encodeURIComponent(projectId)}/roadmaps/${encodeURIComponent(roadmapRunId)}/resume`,
       { method: "POST", body: JSON.stringify(body) }
     ),
+  startRoadmap: (projectId: string, body: StartRoadmapRequest) =>
+    request<RoadmapRunDetail>(`/projects/${encodeURIComponent(projectId)}/roadmaps/start`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 
   approveRun: (projectId: string, runId: string, body: ApprovalActionRequest) =>
     request<ApprovalActionResponse>(
@@ -103,4 +112,17 @@ export const api = {
       `/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/reject`,
       { method: "POST", body: JSON.stringify(body) }
     ),
+
+  listActivity: (params?: { projectId?: string; eventType?: string; limit?: number }) => {
+    const query = new URLSearchParams();
+    if (params?.projectId) query.set("project_id", params.projectId);
+    if (params?.eventType) query.set("event_type", params.eventType);
+    if (params?.limit) query.set("limit", String(params.limit));
+    const qs = query.toString();
+    return request<GlobalActivityEntry[]>(`/activity${qs ? `?${qs}` : ""}`);
+  },
+
+  getProviders: () => request<ProviderStatus[]>("/providers"),
+
+  getSettingsStatus: () => request<SettingsStatus>("/settings/status"),
 };

@@ -21,6 +21,30 @@ export function ApprovalPanel({ approval, onApprove, onReject, submitting, submi
     <div className={styles.panel} role="region" aria-label="Waiting for approval">
       <p className={styles.heading}>Waiting for approval</p>
       <dl className={styles.factList}>
+        {approval.action_type ? (
+          <>
+            <dt>Action</dt>
+            <dd>{approval.action_type.replace(/_/g, " ")}</dd>
+          </>
+        ) : null}
+        {approval.reason ? (
+          <>
+            <dt>Reason</dt>
+            <dd>{approval.reason}</dd>
+          </>
+        ) : null}
+        {approval.targets.length > 0 ? (
+          <>
+            <dt>Target{approval.targets.length > 1 ? "s" : ""}</dt>
+            <dd className="mono">{approval.targets.join(", ")}</dd>
+          </>
+        ) : null}
+        {approval.command_summary ? (
+          <>
+            <dt>Command</dt>
+            <dd className="mono">{approval.command_summary}</dd>
+          </>
+        ) : null}
         <dt>Run ID</dt>
         <dd className="mono">{approval.run_id}</dd>
         <dt>Approval ID</dt>

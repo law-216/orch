@@ -1,0 +1,77 @@
+.card {
+  padding: var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+}
+
+.header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  margin-bottom: var(--space-3);
+}
+
+.name {
+  margin: 0;
+  font-weight: 600;
+  font-size: var(--font-size-md);
+}
+
+.role {
+  margin: 2px 0 0;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-faint);
+}
+
+.status {
+  padding: 3px var(--space-2);
+  border-radius: 999px;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.toneAvailable {
+  background: color-mix(in srgb, var(--color-complete) 18%, var(--color-surface));
+  color: var(--color-complete);
+}
+
+.toneWaiting {
+  background: color-mix(in srgb, var(--color-waiting) 22%, var(--color-surface));
+  color: var(--color-waiting);
+}
+
+.toneUnavailable {
+  background: color-mix(in srgb, var(--color-unknown) 22%, var(--color-surface));
+  color: var(--color-text-muted);
+}
+
+.factList {
+  margin: 0;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: var(--space-1) var(--space-3);
+  font-size: var(--font-size-sm);
+}
+
+.factList dt {
+  color: var(--color-text-faint);
+}
+
+.factList dd {
+  margin: 0;
+}
+
+.message {
+  margin: var(--space-3) 0 0;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+.sharedNote {
+  margin: var(--space-2) 0 0;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-faint);
+  font-style: italic;
+}

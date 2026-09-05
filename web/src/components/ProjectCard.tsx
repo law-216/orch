@@ -1,29 +1,10 @@
 import { Link } from "react-router-dom";
 import type { ProjectSummary } from "../api/types";
+import { abbreviateRoot, relativeTime } from "../lib/format";
 import { blockerLabel, roadmapStatusMeta } from "../statusMeta";
 import { ProgressBar } from "./ProgressBar";
 import { StatusBadge } from "./StatusBadge";
 import styles from "./ProjectCard.module.css";
-
-function abbreviateRoot(root: string): string {
-  const parts = root.split(/[\\/]/).filter(Boolean);
-  if (parts.length <= 2) return root;
-  return `…\\${parts.slice(-2).join("\\")}`;
-}
-
-function relativeTime(iso: string | null): string {
-  if (!iso) return "Unavailable";
-  const then = new Date(iso).getTime();
-  if (Number.isNaN(then)) return "Unavailable";
-  const diffMs = Date.now() - then;
-  const minutes = Math.round(diffMs / 60000);
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.round(hours / 24);
-  return `${days}d ago`;
-}
 
 export function ProjectCard({ project }: { project: ProjectSummary }) {
   const meta = project.roadmap ? roadmapStatusMeta(project.roadmap.status) : null;

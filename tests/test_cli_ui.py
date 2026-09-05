@@ -13,8 +13,13 @@ def isolated_orch_home(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("ORCH_HOME", str(tmp_path / "orch-home"))
 
 
-class _FakeApp:
+class _FakeAppState:
     pass
+
+
+class _FakeApp:
+    def __init__(self) -> None:
+        self.state = _FakeAppState()
 
 
 def _patch_ui(monkeypatch, *, dist: Path | None = None):
@@ -59,9 +64,14 @@ def test_ui_default_host_and_port(monkeypatch, capsys):
 
     assert exit_code == EXIT_SUCCESS
     assert calls["create_app_called"] is True
-    _app, host, port = calls["run_server"]
+    app, host, port = calls["run_server"]
     assert host == "127.0.0.1"
     assert port == 8765
+    # The app carries the ACTUAL bound host/port -- see
+    # `orch.api.routes.settings.get_settings_status`, which reads exactly
+    # these two attributes.
+    assert app.state.orch_host == "127.0.0.1"
+    assert app.state.orch_port == 8765
     captured = capsys.readouterr()
     assert "http://127.0.0.1:8765" in captured.out
     assert "Press Ctrl+C to stop." in captured.out

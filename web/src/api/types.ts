@@ -23,6 +23,7 @@ export interface ProjectSummary {
   last_used_at: string | null;
   roadmap: RoadmapRunSummary | null;
   blockers: string[];
+  can_start_roadmap: boolean;
 }
 
 export interface ProjectDetail {
@@ -41,6 +42,7 @@ export interface ProjectDetail {
   build_commands: string[];
   run_commands: string[];
   roadmaps: RoadmapRunSummary[];
+  can_start_roadmap: boolean;
 }
 
 export interface AttemptSchema {
@@ -97,6 +99,10 @@ export interface ActivityEntry {
 export interface PendingApproval {
   run_id: string;
   approval_id: string;
+  action_type: string;
+  targets: string[];
+  command_summary: string;
+  reason: string;
 }
 
 export interface RoadmapRunDetail {
@@ -149,6 +155,48 @@ export interface ApprovalActionResponse {
   run_status: string | null;
   rolled_back_paths: string[];
   manual_attention_paths: string[];
+}
+
+export interface StartRoadmapRequest {
+  confirm_auto_reload_off: boolean;
+  max_stage_iterations?: number | null;
+  max_total_iterations?: number | null;
+}
+
+export interface GlobalActivityEntry {
+  event_id: string;
+  project_id: string;
+  project_name: string;
+  roadmap_run_id: string;
+  stage_id: string;
+  event_type: string;
+  at: string;
+  summary: string;
+  detail: Record<string, string>;
+  severity: "info" | "attention" | "needs_attention" | "success" | string;
+}
+
+export interface ProviderStatus {
+  provider_key: string;
+  display_name: string;
+  role: string;
+  status: string;
+  authenticated: boolean | null;
+  subscription_type: string | null;
+  detail_message: string;
+  shared_account_with: string | null;
+  subscription_only: boolean;
+  paid_fallback_allowed: boolean;
+}
+
+export interface SettingsStatus {
+  host: string;
+  port: number;
+  is_loopback: boolean;
+  subscription_only: boolean;
+  allow_paid_fallback: boolean;
+  on_usage_limit: string;
+  outside_project_access: string;
 }
 
 export interface HealthResponse {
