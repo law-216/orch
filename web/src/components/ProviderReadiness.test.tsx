@@ -1,6 +1,6 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ProviderStatus } from "../api/types";
+import type { ProviderConnectionStatus } from "../api/types";
 import { ProviderReadiness } from "./ProviderReadiness";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -11,16 +11,20 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function provider(overrides: Partial<ProviderStatus> = {}): ProviderStatus {
+function connection(overrides: Partial<ProviderConnectionStatus> = {}): ProviderConnectionStatus {
   return {
-    provider_key: "openai_manager",
-    display_name: "OpenAI / ChatGPT",
-    role: "Manager",
+    connection_id: "codex-cli",
+    vendor: "openai",
+    connection_type: "local_subscription_cli",
+    display_name: "ChatGPT / Codex",
+    roles: ["manager"],
+    runtime_supported: true,
+    implementation_status: "supported",
     status: "available",
+    billing_model: "included_plan",
     authenticated: true,
-    subscription_type: "subscription",
+    subscription_type: "plus",
     detail_message: "",
-    shared_account_with: null,
     subscription_only: true,
     paid_fallback_allowed: false,
     ...overrides,
@@ -28,8 +32,13 @@ function provider(overrides: Partial<ProviderStatus> = {}): ProviderStatus {
 }
 
 describe("ProviderReadiness", () => {
-  it("reports ready when every required provider is available", async () => {
-    vi.stubGlobal("fetch", vi.fn(() => jsonResponse([provider(), provider({ provider_key: "claude", role: "Primary Worker" })])));
+  it("reports ready when every active-role connection is available", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() =>
+        jsonResponse([connection(), connection({ connection_id: "claude-code-cli", roles: ["primary_worker"] })])
+      )
+    );
     const onReadinessChange = vi.fn();
 
     render(<ProviderReadiness onReadinessChange={onReadinessChange} />);
@@ -37,13 +46,13 @@ describe("ProviderReadiness", () => {
     await waitFor(() => expect(onReadinessChange).toHaveBeenCalledWith(true));
   });
 
-  it("blocks launch when a required provider is not ready", async () => {
+  it("blocks launch when a manager/primary-worker connection is not ready", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(() =>
         jsonResponse([
-          provider({ status: "auth_required" }),
-          provider({ provider_key: "claude", role: "Primary Worker" }),
+          connection({ status: "auth_required" }),
+          connection({ connection_id: "claude-code-cli", roles: ["primary_worker"] }),
         ])
       )
     );
@@ -55,14 +64,66 @@ describe("ProviderReadiness", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Provider not ready");
   });
 
-  it("an unavailable fallback provider never blocks readiness", async () => {
+  it("an unavailable fallback-only connection never blocks readiness", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(() =>
         jsonResponse([
-          provider(),
-          provider({ provider_key: "claude", role: "Primary Worker" }),
-          provider({ provider_key: "codex", role: "Fallback Worker", status: "unavailable" }),
+          connection(),
+          connection({ connection_id: "claude-code-cli", roles: ["primary_worker"] }),
+          connection({
+            connection_id: "some-other-fallback",
+            display_name: "Other Fallback",
+            roles: ["fallback_worker"],
+            status: "unavailable",
+            authenticated: null,
+          }),
+        ])
+      )
+    );
+    const onReadinessChange = vi.fn();
+
+    render(<ProviderReadiness onReadinessChange={onReadinessChange} />);
+
+    await waitFor(() => expect(onReadinessChange).toHaveBeenCalledWith(true));
+  });
+
+  it("a connection carrying BOTH manager and fallback_worker still gates on its manager role", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() =>
+        jsonResponse([
+          connection({ roles: ["manager", "fallback_worker"], status: "auth_required" }),
+          connection({ connection_id: "claude-code-cli", roles: ["primary_worker"] }),
+        ])
+      )
+    );
+    const onReadinessChange = vi.fn();
+
+    render(<ProviderReadiness onReadinessChange={onReadinessChange} />);
+
+    await waitFor(() => expect(onReadinessChange).toHaveBeenCalledWith(false));
+  });
+
+  it("an unassigned declared connection never blocks readiness", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() =>
+        jsonResponse([
+          connection(),
+          connection({ connection_id: "claude-code-cli", roles: ["primary_worker"] }),
+          connection({
+            connection_id: "openai-api",
+            connection_type: "api_key",
+            display_name: "OpenAI (API)",
+            roles: [],
+            runtime_supported: false,
+            implementation_status: "not_implemented",
+            status: null,
+            billing_model: "provider_metered",
+            authenticated: null,
+            subscription_type: null,
+          }),
         ])
       )
     );
@@ -74,7 +135,7 @@ describe("ProviderReadiness", () => {
   });
 
   it("never issues a call beyond the existing /providers endpoint", async () => {
-    const fetchMock = vi.fn((_input?: RequestInfo | URL) => jsonResponse([provider()]));
+    const fetchMock = vi.fn((_input?: RequestInfo | URL) => jsonResponse([connection()]));
     vi.stubGlobal("fetch", fetchMock);
 
     render(<ProviderReadiness onReadinessChange={vi.fn()} />);

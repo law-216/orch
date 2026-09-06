@@ -5,7 +5,7 @@ import type {
   InitSession,
   ProjectDetail,
   ProjectSummary,
-  ProviderStatus,
+  ProviderConnectionStatus,
   RoadmapRunDetail,
   SettingsStatus,
 } from "./types";
@@ -153,7 +153,7 @@ export function useActivity(filters: ActivityFilters): PollingResult<GlobalActiv
   );
 }
 
-export function useProviders(): PollingResult<ProviderStatus[]> {
+export function useProviders(): PollingResult<ProviderConnectionStatus[]> {
   return usePolling(
     useCallback(() => api.getProviders(), []),
     getPollIntervalMs()

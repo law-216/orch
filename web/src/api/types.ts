@@ -178,15 +178,27 @@ export interface GlobalActivityEntry {
   severity: "info" | "attention" | "needs_attention" | "success" | string;
 }
 
-export interface ProviderStatus {
-  provider_key: string;
+// CONNECTION-oriented (Phase 4A M3): a connection appears exactly once
+// regardless of how many roles it plays -- e.g. `codex-cli` carries
+// `roles: ["manager", "fallback_worker"]` on a SINGLE entry. Implementation
+// state (`runtime_supported`/`implementation_status`) is a separate
+// dimension from operational status (`status`): `status` is `null` exactly
+// when `runtime_supported` is `false` -- Orch never fabricates an
+// authentication/readiness result for a connection type it never actually
+// attempted to reach.
+export interface ProviderConnectionStatus {
+  connection_id: string;
+  vendor: string;
+  connection_type: string;
   display_name: string;
-  role: string;
-  status: string;
+  roles: string[];
+  runtime_supported: boolean;
+  implementation_status: string;
+  status: string | null;
+  billing_model: string;
   authenticated: boolean | null;
   subscription_type: string | null;
   detail_message: string;
-  shared_account_with: string | null;
   subscription_only: boolean;
   paid_fallback_allowed: boolean;
 }

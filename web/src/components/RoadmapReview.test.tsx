@@ -51,14 +51,18 @@ describe("RoadmapReview", () => {
       vi.fn(() =>
         jsonResponse([
           {
-            provider_key: "openai_manager",
-            display_name: "OpenAI",
-            role: "Manager",
+            connection_id: "codex-cli",
+            vendor: "openai",
+            connection_type: "local_subscription_cli",
+            display_name: "ChatGPT / Codex",
+            roles: ["manager", "fallback_worker"],
+            runtime_supported: true,
+            implementation_status: "supported",
             status: "auth_required",
+            billing_model: "included_plan",
             authenticated: false,
             subscription_type: null,
             detail_message: "",
-            shared_account_with: null,
             subscription_only: true,
             paid_fallback_allowed: false,
           },

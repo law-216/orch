@@ -15,7 +15,7 @@ import type {
   NewDirectoryResponse,
   ProjectDetail,
   ProjectSummary,
-  ProviderStatus,
+  ProviderConnectionStatus,
   ResumeRequest,
   RoadmapDraftStatus,
   RoadmapRunDetail,
@@ -133,7 +133,7 @@ export const api = {
     return request<GlobalActivityEntry[]>(`/activity${qs ? `?${qs}` : ""}`);
   },
 
-  getProviders: () => request<ProviderStatus[]>("/providers"),
+  getProviders: () => request<ProviderConnectionStatus[]>("/providers"),
 
   getSettingsStatus: () => request<SettingsStatus>("/settings/status"),
 

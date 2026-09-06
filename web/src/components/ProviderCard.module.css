@@ -12,13 +12,22 @@
   margin-bottom: var(--space-3);
 }
 
-.name {
+.vendor {
   margin: 0;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--color-text-faint);
+}
+
+.name {
+  margin: 2px 0 0;
   font-weight: 600;
   font-size: var(--font-size-md);
 }
 
-.role {
+.connectionType {
   margin: 2px 0 0;
   font-size: var(--font-size-xs);
   color: var(--color-text-faint);
@@ -47,31 +56,41 @@
   color: var(--color-text-muted);
 }
 
-.factList {
-  margin: 0;
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: var(--space-1) var(--space-3);
-  font-size: var(--font-size-sm);
+.section {
+  margin-top: var(--space-3);
 }
 
-.factList dt {
+.sectionLabel {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
   color: var(--color-text-faint);
 }
 
-.factList dd {
-  margin: 0;
+.sectionValue {
+  margin: 2px 0 0;
+  font-size: var(--font-size-sm);
+}
+
+.roleBadges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin-top: 4px;
+}
+
+.roleBadge {
+  padding: 2px var(--space-2);
+  border-radius: 999px;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  background: color-mix(in srgb, var(--color-text-faint) 16%, var(--color-surface));
+  color: var(--color-text-muted);
+  white-space: nowrap;
 }
 
 .message {
   margin: var(--space-3) 0 0;
   font-size: var(--font-size-xs);
   color: var(--color-text-muted);
-}
-
-.sharedNote {
-  margin: var(--space-2) 0 0;
-  font-size: var(--font-size-xs);
-  color: var(--color-text-faint);
-  font-style: italic;
 }

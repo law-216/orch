@@ -372,16 +372,26 @@ if ($doctorExitCode -ne 0) {
     }
 
     if ($doctorResult) {
-        foreach ($provider in $doctorResult.providers) {
-            $label = "$($provider.display_name) ($($provider.role))"
-            if ($provider.status -eq 'available') {
+        foreach ($connection in $doctorResult.connections) {
+            $roleText = if ($connection.roles.Count -gt 0) { $connection.roles -join ', ' } else { 'unassigned' }
+            $label = "$($connection.display_name) ($roleText)"
+
+            if (-not $connection.runtime_supported) {
+                # Declared for future use only -- Orch never attempted to
+                # reach it, so this is never a setup failure or a
+                # provider-auth problem. Informational only.
+                Write-Host "  [INFO] $label -- not supported by this Orch version yet."
+                continue
+            }
+
+            if ($connection.status -eq 'available') {
                 Write-Pass "$label -- ready."
-            } elseif ($provider.status -eq 'unavailable') {
-                Write-SetupWarning "$label -- CLI not found. $($provider.detail_message)"
-            } elseif ($provider.login_command) {
-                Write-SetupWarning "$label -- not authenticated yet. Run: $($provider.login_command)"
+            } elseif ($connection.status -eq 'unavailable') {
+                Write-SetupWarning "$label -- CLI not found. $($connection.detail_message)"
+            } elseif ($connection.login_command) {
+                Write-SetupWarning "$label -- not authenticated yet. Run: $($connection.login_command)"
             } else {
-                Write-SetupWarning "$label -- $($provider.detail_message)"
+                Write-SetupWarning "$label -- $($connection.detail_message)"
             }
         }
         Write-Host ""

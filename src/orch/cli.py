@@ -118,7 +118,7 @@ from orch.orchestrator import (
 from orch.project_loader import load_initialized_project
 from orch.project_planning import PlanningSession, finalize_plan, prepare_planning_session, run_planning_with_fallback
 from orch.project_registry import ProjectRegistry
-from orch.provider_status import ProviderStatusInfo, describe_provider_status
+from orch.provider_status import ProviderConnectionStatus, describe_provider_status
 from orch.providers.base import ProviderStatus
 from orch.providers.router import ProviderAttempt, RoutedAnalysisResult, RoutedPlanResult
 from orch.roadmap_loader import load_roadmap_definition
@@ -1590,73 +1590,112 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     return EXIT_SUCCESS
 
 
-# `orch doctor` -- see `_cmd_doctor` docstring. The ONLY provider-specific
-# knowledge this command adds on top of `describe_provider_status()`: which
-# literal login command resolves a given provider's `auth_required` status.
-# Both commands are already verified, real remediation text produced
-# elsewhere in this codebase (`orch.providers.claude._interpret_result`'s
-# "try `claude login`" and `orch.providers.codex_account`'s
+# `orch doctor` v2 (Phase 4A M3) -- see `_cmd_doctor` docstring.
+# CONNECTION-oriented, not role-oriented: `codex-cli` appears ONCE, carrying
+# every role it plays (see `orch.provider_status`'s module docstring).
+#
+# The ONLY provider-specific knowledge this command adds on top of
+# `describe_provider_status()`: which literal login command resolves a
+# given RUNTIME-SUPPORTED connection's `auth_required` status. Both
+# commands are already verified, real remediation text produced elsewhere
+# in this codebase (`orch.providers.claude._interpret_result`'s "try
+# `claude login`" and `orch.providers.codex_account`'s
 # `_AUTH_REQUIRED_MARKERS`/`_classify_subscription_safety`'s "Run `codex
-# login`" guidance) -- never guessed here. `openai_manager` shares Codex's
-# account (see `ProviderStatusInfo.shared_account_with`), so it shares
-# Codex's login command too. Deliberately NOT populated for any other
-# status: `unavailable` needs an install, not a login; `billing_uncertain`/
+# login`" guidance) -- never guessed here, and NEVER populated for a
+# declared-but-not-yet-implemented connection (`runtime_supported=False`):
+# there is no login command that would make an unimplemented connection
+# type runnable. Deliberately NOT populated for any other status either:
+# `unavailable` needs an install, not a login; `billing_uncertain`/
 # `usage_limited` each need their own `detail_message`-specific explanation
 # that `orch doctor` must not oversimplify into a single command.
-_DOCTOR_LOGIN_COMMAND_BY_PROVIDER_KEY: dict[str, str] = {
-    "claude": "claude login",
-    "codex": "codex login",
-    "openai_manager": "codex login",
+_DOCTOR_LOGIN_COMMAND_BY_VENDOR_AND_CONNECTION_TYPE: dict[tuple[str, str], str] = {
+    ("anthropic", "local_subscription_cli"): "claude login",
+    ("openai", "local_subscription_cli"): "codex login",
 }
 
 
-def _doctor_login_command(info: ProviderStatusInfo) -> str | None:
+def _doctor_login_command(info: ProviderConnectionStatus) -> str | None:
     if info.status != "auth_required":
         return None
-    return _DOCTOR_LOGIN_COMMAND_BY_PROVIDER_KEY.get(info.provider_key)
+    return _DOCTOR_LOGIN_COMMAND_BY_VENDOR_AND_CONNECTION_TYPE.get((info.vendor, info.connection_type))
 
 
-def _doctor_overall_status(providers: tuple[ProviderStatusInfo, ...]) -> str:
-    return "ready" if all(info.status == "available" for info in providers) else "attention_needed"
+def _doctor_overall_status(connections: tuple[ProviderConnectionStatus, ...]) -> str:
+    """"ready" iff every connection actually IN USE (assigned to at least
+    one role) is `"available"`. A declared-but-unassigned connection
+    (active role or not, implemented or not) never blocks readiness --
+    only what Orch would actually reach for right now matters here.
+    """
+    active = [info for info in connections if info.roles]
+    return "ready" if all(info.status == "available" for info in active) else "attention_needed"
 
 
-def _doctor_to_dict(providers: tuple[ProviderStatusInfo, ...], overall_status: str) -> dict[str, object]:
+def _doctor_to_dict(connections: tuple[ProviderConnectionStatus, ...], overall_status: str) -> dict[str, object]:
     """Deterministic, schema-versioned JSON shape for `orch doctor --json` --
     the ONE thing `setup-beta.ps1` (or any other tool) should ever parse.
-    Every field is a straight copy of `ProviderStatusInfo`/`_doctor_login_command`
-    -- never re-derived or reinterpreted, so this can never silently drift
-    from what `describe_provider_status()` (the same read-only check the GUI
-    already trusts) actually found.
+    Every field is a straight copy of `ProviderConnectionStatus`/
+    `_doctor_login_command` -- never re-derived or reinterpreted, so this
+    can never silently drift from what `describe_provider_status()` (the
+    same read-only check the GUI already trusts) actually found.
+
+    SCHEMA_VERSION 2 (bumped from 1): entries are now CONNECTIONS, not
+    roles -- the top-level array is `connections`, not `providers`, and
+    each entry carries a `roles` array plus `runtime_supported`/
+    `implementation_status` instead of a single `role` string. `status` is
+    `null` exactly when `runtime_supported` is `false` -- an unimplemented
+    connection type was never actually probed, so no operational status
+    exists to report (see `orch.provider_status`'s module docstring).
     """
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "overall_status": overall_status,
-        "providers": [
+        "connections": [
             {
-                "provider_key": info.provider_key,
+                "connection_id": info.connection_id,
+                "vendor": info.vendor,
+                "connection_type": info.connection_type,
                 "display_name": info.display_name,
-                "role": info.role,
+                "roles": list(info.roles),
+                "runtime_supported": info.runtime_supported,
+                "implementation_status": info.implementation_status,
                 "status": info.status,
+                "billing_model": info.billing_model,
                 "authenticated": info.authenticated,
                 "subscription_type": info.subscription_type,
                 "detail_message": info.detail_message,
-                "shared_account_with": info.shared_account_with,
                 "subscription_only": info.subscription_only,
                 "paid_fallback_allowed": info.paid_fallback_allowed,
                 "login_command": _doctor_login_command(info),
             }
-            for info in providers
+            for info in connections
         ],
     }
 
 
-def _render_doctor_text(providers: tuple[ProviderStatusInfo, ...], overall_status: str) -> str:
+_DOCTOR_ROLE_LABELS: dict[str, str] = {
+    "manager": "Manager",
+    "primary_worker": "Primary Worker",
+    "fallback_worker": "Fallback Worker",
+}
+
+
+def _render_doctor_text(connections: tuple[ProviderConnectionStatus, ...], overall_status: str) -> str:
     lines = ["Orch Doctor", "", "Read-only provider status -- no model calls were made.", ""]
-    for info in providers:
-        lines.append(f"{info.display_name} ({info.role})")
+    for info in connections:
+        role_text = ", ".join(_DOCTOR_ROLE_LABELS.get(role, role) for role in info.roles) or "unassigned"
+        lines.append(f"{info.display_name} ({info.vendor} / {info.connection_type}) -- {role_text}")
+
+        if not info.runtime_supported:
+            lines.append("  Implementation: Not supported by this Orch version yet.")
+            lines.append(f"  {info.detail_message}")
+            lines.append("")
+            continue
+
         lines.append(f"  Status: {info.status}")
         auth_text = "Unknown" if info.authenticated is None else ("Authenticated" if info.authenticated else "Not authenticated")
         lines.append(f"  Authentication: {auth_text}")
+        billing_text = "Included plan usage" if info.billing_model == "included_plan" else "Provider usage charges apply"
+        lines.append(f"  Billing: {billing_text}")
         lines.append(f"  Subscription: {info.subscription_type or 'Not reliably known'}")
         if info.detail_message:
             lines.append(f"  {info.detail_message}")
@@ -1669,7 +1708,7 @@ def _render_doctor_text(providers: tuple[ProviderStatusInfo, ...], overall_statu
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    """Read-only diagnostic of provider CLI availability/authentication.
+    """Read-only diagnostic of provider CONNECTION availability/authentication.
 
     A thin call-through to `orch.provider_status.describe_provider_status`
     -- the exact same read-only account/auth checks the web UI's
@@ -1678,26 +1717,26 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
     EXIT CODE SEMANTICS: this command's exit code reflects only whether the
     diagnostic itself could run -- `0` whenever it completed (REGARDLESS of
-    whether every provider turned out ready; see `--json`'s
+    whether every connection turned out ready; see `--json`'s
     `overall_status`), and `EXIT_GENERAL_ERROR` only for a genuine internal/
     configuration failure (e.g. `config/global.yaml` itself is invalid).
-    Missing/unauthenticated providers are a normal, expected first-run
+    Missing/unauthenticated connections are a normal, expected first-run
     result, reported as DATA (`overall_status: "attention_needed"`, each
-    provider's own `status`), never as a process failure a script/CI/
+    connection's own `status`), never as a process failure a script/CI/
     installer would misinterpret as "setup broke."
     """
     try:
-        providers = describe_provider_status()
+        connections = describe_provider_status()
     except OrchError as exc:
         print(f"Orch could not complete the provider diagnostic: {exc}", file=sys.stderr)
         return EXIT_GENERAL_ERROR
 
-    overall_status = _doctor_overall_status(providers)
+    overall_status = _doctor_overall_status(connections)
 
     if args.json:
-        print(json.dumps(_doctor_to_dict(providers, overall_status), indent=2))
+        print(json.dumps(_doctor_to_dict(connections, overall_status), indent=2))
     else:
-        print(_render_doctor_text(providers, overall_status))
+        print(_render_doctor_text(connections, overall_status))
 
     return EXIT_SUCCESS
 

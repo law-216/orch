@@ -1,15 +1,28 @@
 import { useEffect } from "react";
 import { useProviders } from "../api/hooks";
+import type { ProviderConnectionStatus } from "../api/types";
 import { ErrorState } from "./ErrorState";
 import { LoadingState } from "./LoadingState";
 import styles from "./ProviderReadiness.module.css";
 
-// A fallback provider being unavailable never blocks launch -- only a
-// required (Manager / Primary Worker) provider not being ready does. See
+// A connection whose ONLY role is Fallback Worker never blocks launch, and
+// neither does a connection with no active role at all (a declared future
+// connection, or one simply not assigned yet) -- only a connection playing
+// Manager or Primary Worker must be ready. See
 // `orch.provider_status.describe_provider_status`, the single, already
 // read-only (no model call) source of truth this reuses as-is -- this
 // component never issues its own provider check.
-const FALLBACK_ROLE = "Fallback Worker";
+const ACTIVE_ROLES = new Set(["manager", "primary_worker"]);
+
+const ROLE_LABEL: Record<string, string> = {
+  manager: "Manager",
+  primary_worker: "Primary Worker",
+  fallback_worker: "Fallback Worker",
+};
+
+function isRequired(connection: ProviderConnectionStatus): boolean {
+  return connection.roles.some((role) => ACTIVE_ROLES.has(role));
+}
 
 interface Props {
   onReadinessChange?: (ready: boolean) => void;
@@ -18,7 +31,7 @@ interface Props {
 export function ProviderReadiness({ onReadinessChange }: Props) {
   const { data, error, loading, refetch } = useProviders();
 
-  const ready = data ? data.every((p) => p.role === FALLBACK_ROLE || p.status === "available") : false;
+  const ready = data ? data.every((c) => !isRequired(c) || c.status === "available") : false;
 
   useEffect(() => {
     if (data) onReadinessChange?.(ready);
@@ -31,13 +44,16 @@ export function ProviderReadiness({ onReadinessChange }: Props) {
   return (
     <div className={styles.wrapper}>
       <ul className={styles.list}>
-        {data.map((provider) => {
-          const required = provider.role !== FALLBACK_ROLE;
-          const isReady = provider.status === "available";
+        {data.map((connection) => {
+          const required = isRequired(connection);
+          const isReady = connection.status === "available";
+          const roleText = connection.roles.length
+            ? connection.roles.map((role) => ROLE_LABEL[role] ?? role).join(", ")
+            : "Unassigned";
           return (
-            <li key={provider.provider_key} className={styles.row}>
+            <li key={connection.connection_id} className={styles.row}>
               <span>
-                {provider.display_name} <span className={styles.role}>({provider.role})</span>
+                {connection.display_name} <span className={styles.role}>({roleText})</span>
               </span>
               <span className={isReady ? styles.ready : required ? styles.blocked : styles.optional}>
                 {isReady ? "Ready" : required ? "Not ready" : "Unavailable (optional)"}
@@ -52,10 +68,10 @@ export function ProviderReadiness({ onReadinessChange }: Props) {
         </p>
       ) : (
         <p className={styles.success}>
-          {data.every((p) => p.subscription_only)
+          {data.every((c) => c.subscription_only)
             ? "Subscription-only. "
             : ""}
-          {data.some((p) => p.paid_fallback_allowed) ? "Paid fallback is enabled for at least one provider." : "Paid fallback disabled."}
+          {data.some((c) => c.paid_fallback_allowed) ? "Paid fallback is enabled for at least one provider." : "Paid fallback disabled."}
         </p>
       )}
     </div>

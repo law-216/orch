@@ -23,7 +23,7 @@ from orch.project_directory_service import DirectoryCreationResult
 from orch.project_init_session import InitSession
 from orch.project_profile import HumanAnswer, PermissionPolicySummary, ProjectProfile
 from orch.project_registry import RegisteredProject
-from orch.provider_status import ProviderStatusInfo
+from orch.provider_status import ProviderConnectionStatus
 from orch.roadmap_model import RoadmapDefinition, RoadmapStage, RoadmapValidationResult
 from orch.roadmap_orchestrator import RoadmapRunView, StageView
 from orch.roadmap_state import RoadmapRunState, RoadmapStatus, StageAttempt, StageRunRecord, classify_stage_failure_blocker
@@ -420,25 +420,31 @@ class StartRoadmapRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class ProviderStatusSchema(BaseModel):
-    provider_key: str
+class ProviderConnectionStatusSchema(BaseModel):
+    connection_id: str
+    vendor: str
+    connection_type: str
     display_name: str
-    role: str
-    status: str
+    roles: tuple[str, ...]
+    runtime_supported: bool
+    implementation_status: str
+    status: str | None
+    billing_model: str
     authenticated: bool | None
     subscription_type: str | None
     detail_message: str
-    shared_account_with: str | None
     subscription_only: bool
     paid_fallback_allowed: bool
 
 
-def provider_status_schema(info: ProviderStatusInfo) -> ProviderStatusSchema:
-    return ProviderStatusSchema(
-        provider_key=info.provider_key, display_name=info.display_name, role=info.role, status=info.status,
+def provider_connection_status_schema(info: ProviderConnectionStatus) -> ProviderConnectionStatusSchema:
+    return ProviderConnectionStatusSchema(
+        connection_id=info.connection_id, vendor=info.vendor, connection_type=info.connection_type,
+        display_name=info.display_name, roles=info.roles, runtime_supported=info.runtime_supported,
+        implementation_status=info.implementation_status, status=info.status, billing_model=info.billing_model,
         authenticated=info.authenticated, subscription_type=info.subscription_type,
-        detail_message=info.detail_message, shared_account_with=info.shared_account_with,
-        subscription_only=info.subscription_only, paid_fallback_allowed=info.paid_fallback_allowed,
+        detail_message=info.detail_message, subscription_only=info.subscription_only,
+        paid_fallback_allowed=info.paid_fallback_allowed,
     )
 
 

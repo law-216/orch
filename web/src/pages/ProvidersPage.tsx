@@ -15,8 +15,8 @@ export function ProvidersPage() {
       {error ? <ErrorState code={error.code} message={error.message} onRetry={refetch} /> : null}
       {!error && data ? (
         <div className={styles.grid}>
-          {data.map((provider) => (
-            <ProviderCard key={provider.provider_key} provider={provider} />
+          {data.map((connection) => (
+            <ProviderCard key={connection.connection_id} connection={connection} />
           ))}
         </div>
       ) : null}

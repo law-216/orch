@@ -8,7 +8,7 @@ import pytest
 import orch.cli as cli
 from orch.cli import EXIT_GENERAL_ERROR, EXIT_SUCCESS, main
 from orch.errors import ConfigError
-from orch.provider_status import ProviderStatusInfo
+from orch.provider_status import ProviderConnectionStatus
 
 
 @pytest.fixture(autouse=True)
@@ -16,61 +16,69 @@ def isolated_orch_home(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("ORCH_HOME", str(tmp_path / "orch-home"))
 
 
-def _info(
+def _connection(
     *,
-    provider_key: str,
+    connection_id: str,
+    vendor: str,
+    connection_type: str = "local_subscription_cli",
     display_name: str,
-    role: str,
-    status: str,
+    roles: tuple[str, ...],
+    runtime_supported: bool = True,
+    implementation_status: str = "supported",
+    status: str | None,
+    billing_model: str = "included_plan",
     authenticated: bool | None = None,
     subscription_type: str | None = None,
     detail_message: str = "",
-    shared_account_with: str | None = None,
-) -> ProviderStatusInfo:
-    return ProviderStatusInfo(
-        provider_key=provider_key,
+) -> ProviderConnectionStatus:
+    return ProviderConnectionStatus(
+        connection_id=connection_id,
+        vendor=vendor,
+        connection_type=connection_type,
         display_name=display_name,
-        role=role,
+        roles=roles,
+        runtime_supported=runtime_supported,
+        implementation_status=implementation_status,
         status=status,
+        billing_model=billing_model,
         authenticated=authenticated,
         subscription_type=subscription_type,
         detail_message=detail_message,
-        shared_account_with=shared_account_with,
         subscription_only=True,
         paid_fallback_allowed=False,
     )
 
 
 _ALL_AVAILABLE = (
-    _info(
-        provider_key="openai_manager", display_name="OpenAI / ChatGPT", role="Manager",
-        status="available", authenticated=True, subscription_type="plus", shared_account_with="codex",
+    _connection(
+        connection_id="claude-code-cli", vendor="anthropic", display_name="Claude Code",
+        roles=("primary_worker",), status="available", authenticated=True, subscription_type="pro",
     ),
-    _info(
-        provider_key="claude", display_name="Claude", role="Primary Worker",
-        status="available", authenticated=True, subscription_type="pro",
-    ),
-    _info(
-        provider_key="codex", display_name="Codex", role="Fallback Worker",
-        status="available", authenticated=True, subscription_type="plus", shared_account_with="openai_manager",
+    _connection(
+        connection_id="codex-cli", vendor="openai", display_name="ChatGPT / Codex",
+        roles=("manager", "fallback_worker"), status="available", authenticated=True, subscription_type="plus",
     ),
 )
 
 _NEEDS_ATTENTION = (
-    _info(
-        provider_key="openai_manager", display_name="OpenAI / ChatGPT", role="Manager",
-        status="auth_required", authenticated=False, shared_account_with="codex",
-        detail_message="Codex is not signed in with a ChatGPT subscription session.",
-    ),
-    _info(
-        provider_key="claude", display_name="Claude", role="Primary Worker",
-        status="unavailable", authenticated=None,
+    _connection(
+        connection_id="claude-code-cli", vendor="anthropic", display_name="Claude Code",
+        roles=("primary_worker",), status="unavailable", authenticated=None,
         detail_message="Claude Code CLI was not found on PATH.",
     ),
-    _info(
-        provider_key="codex", display_name="Codex", role="Fallback Worker",
-        status="auth_required", authenticated=False, shared_account_with="openai_manager",
+    _connection(
+        connection_id="codex-cli", vendor="openai", display_name="ChatGPT / Codex",
+        roles=("manager", "fallback_worker"), status="auth_required", authenticated=False,
         detail_message="Codex is not signed in with a ChatGPT subscription session.",
+    ),
+)
+
+_WITH_UNSUPPORTED_CONNECTION = _ALL_AVAILABLE + (
+    _connection(
+        connection_id="openai-api", vendor="openai", connection_type="api_key", display_name="OpenAI (API)",
+        roles=(), runtime_supported=False, implementation_status="not_implemented", status=None,
+        billing_model="provider_metered",
+        detail_message="'api_key' connections for openai have no runtime implementation in this Orch version yet.",
     ),
 )
 
@@ -83,7 +91,7 @@ def test_doctor_help_works(capsys):
     assert "--json" in captured.out
 
 
-def test_doctor_exits_zero_when_all_providers_available(monkeypatch):
+def test_doctor_exits_zero_when_all_connections_available(monkeypatch):
     monkeypatch.setattr(cli, "describe_provider_status", lambda: _ALL_AVAILABLE)
 
     exit_code = main(["doctor"])
@@ -91,7 +99,7 @@ def test_doctor_exits_zero_when_all_providers_available(monkeypatch):
     assert exit_code == EXIT_SUCCESS
 
 
-def test_doctor_exits_zero_even_when_providers_need_attention(monkeypatch):
+def test_doctor_exits_zero_even_when_connections_need_attention(monkeypatch):
     """The core requirement of this milestone: a healthy DIAGNOSTIC (the
     check itself ran successfully) must exit 0 regardless of what it found,
     so PowerShell/CI/installers never misread "not authenticated yet" as
@@ -134,10 +142,13 @@ def test_doctor_json_schema_when_ready(monkeypatch, capsys):
 
     assert exit_code == EXIT_SUCCESS
     payload = json.loads(capsys.readouterr().out)
-    assert payload["schema_version"] == 1
+    assert payload["schema_version"] == 2
     assert payload["overall_status"] == "ready"
-    assert len(payload["providers"]) == 3
-    for entry in payload["providers"]:
+    assert len(payload["connections"]) == 2
+    by_id = {c["connection_id"]: c for c in payload["connections"]}
+    assert by_id["claude-code-cli"]["roles"] == ["primary_worker"]
+    assert set(by_id["codex-cli"]["roles"]) == {"manager", "fallback_worker"}
+    for entry in payload["connections"]:
         assert entry["login_command"] is None
 
 
@@ -149,13 +160,12 @@ def test_doctor_json_schema_when_attention_needed(monkeypatch, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["overall_status"] == "attention_needed"
 
-    by_key = {entry["provider_key"]: entry for entry in payload["providers"]}
-    assert by_key["codex"]["login_command"] == "codex login"
-    assert by_key["openai_manager"]["login_command"] == "codex login"
+    by_id = {c["connection_id"]: c for c in payload["connections"]}
+    assert by_id["codex-cli"]["login_command"] == "codex login"
     # Claude is `unavailable` here (CLI missing) -- no login command, since
     # logging in cannot fix a missing executable.
-    assert by_key["claude"]["login_command"] is None
-    assert by_key["claude"]["status"] == "unavailable"
+    assert by_id["claude-code-cli"]["login_command"] is None
+    assert by_id["claude-code-cli"]["status"] == "unavailable"
 
 
 def test_doctor_json_output_is_the_only_thing_printed(monkeypatch, capsys):
@@ -194,3 +204,50 @@ def test_doctor_never_touches_real_subprocess_or_network(monkeypatch):
     main(["doctor"])
 
     assert calls == ["called"]
+
+
+# ---------------------------------------------------------------------------
+# Declared-but-unsupported connections: implementation state must never be
+# reported as an authentication/readiness failure.
+# ---------------------------------------------------------------------------
+
+
+def test_doctor_json_reports_unsupported_connection_truthfully(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "describe_provider_status", lambda: _WITH_UNSUPPORTED_CONNECTION)
+
+    main(["doctor", "--json"])
+
+    payload = json.loads(capsys.readouterr().out)
+    by_id = {c["connection_id"]: c for c in payload["connections"]}
+    unsupported = by_id["openai-api"]
+
+    assert unsupported["runtime_supported"] is False
+    assert unsupported["implementation_status"] == "not_implemented"
+    assert unsupported["status"] is None
+    assert unsupported["login_command"] is None
+    assert unsupported["roles"] == []
+
+
+def test_doctor_unsupported_connection_does_not_block_overall_ready(monkeypatch, capsys):
+    """A declared-but-unassigned, not-yet-implemented connection has no
+    active role, so it must never flip `overall_status` away from "ready".
+    """
+    monkeypatch.setattr(cli, "describe_provider_status", lambda: _WITH_UNSUPPORTED_CONNECTION)
+
+    main(["doctor", "--json"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["overall_status"] == "ready"
+
+
+def test_doctor_text_shows_implementation_state_not_auth_failure(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "describe_provider_status", lambda: _WITH_UNSUPPORTED_CONNECTION)
+
+    main(["doctor"])
+
+    captured = capsys.readouterr()
+    assert "Not supported by this Orch version yet." in captured.out
+    # Must never render as an operational status line for an
+    # unsupported connection.
+    assert "Status: unavailable" not in captured.out
+    assert "Status: auth_required" not in captured.out

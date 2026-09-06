@@ -1,6 +1,6 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ProviderStatus } from "../api/types";
+import type { ProviderConnectionStatus } from "../api/types";
 import { ProvidersPage } from "./ProvidersPage";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -11,80 +11,167 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const PROVIDERS: ProviderStatus[] = [
+const CONNECTIONS: ProviderConnectionStatus[] = [
   {
-    provider_key: "openai_manager",
-    display_name: "OpenAI / ChatGPT",
-    role: "Manager",
-    status: "available",
-    authenticated: true,
-    subscription_type: "plus",
-    detail_message: "Codex account and rate-limit state look healthy.",
-    shared_account_with: "codex",
-    subscription_only: true,
-    paid_fallback_allowed: false,
-  },
-  {
-    provider_key: "claude",
-    display_name: "Claude",
-    role: "Primary Worker",
+    connection_id: "claude-code-cli",
+    vendor: "anthropic",
+    connection_type: "local_subscription_cli",
+    display_name: "Claude Code",
+    roles: ["primary_worker"],
+    runtime_supported: true,
+    implementation_status: "supported",
     status: "auth_required",
+    billing_model: "included_plan",
     authenticated: false,
     subscription_type: null,
     detail_message: "Claude Code is not logged in.",
-    shared_account_with: null,
     subscription_only: true,
     paid_fallback_allowed: false,
   },
   {
-    provider_key: "codex",
-    display_name: "Codex",
-    role: "Fallback Worker",
+    connection_id: "codex-cli",
+    vendor: "openai",
+    connection_type: "local_subscription_cli",
+    display_name: "ChatGPT / Codex",
+    roles: ["manager", "fallback_worker"],
+    runtime_supported: true,
+    implementation_status: "supported",
     status: "available",
+    billing_model: "included_plan",
     authenticated: true,
     subscription_type: "plus",
     detail_message: "Codex account and rate-limit state look healthy.",
-    shared_account_with: "openai_manager",
+    subscription_only: true,
+    paid_fallback_allowed: false,
+  },
+];
+
+const WITH_UNSUPPORTED: ProviderConnectionStatus[] = [
+  ...CONNECTIONS,
+  {
+    connection_id: "openai-api",
+    vendor: "openai",
+    connection_type: "api_key",
+    display_name: "OpenAI (API)",
+    roles: [],
+    runtime_supported: false,
+    implementation_status: "not_implemented",
+    status: null,
+    billing_model: "provider_metered",
+    authenticated: null,
+    subscription_type: null,
+    detail_message: "'api_key' connections for openai have no runtime implementation in this Orch version yet.",
     subscription_only: true,
     paid_fallback_allowed: false,
   },
 ];
 
 describe("ProvidersPage", () => {
-  it("renders the real provider status schema for all three roles", async () => {
-    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(jsonResponse(PROVIDERS))));
+  // Q. Anthropic connection renders Claude Code / Included plan usage / Primary Worker.
+  it("renders the Anthropic connection with its product name, billing, and role", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(jsonResponse(CONNECTIONS))));
     render(<ProvidersPage />);
 
-    await waitFor(() => expect(screen.getByText("OpenAI / ChatGPT")).toBeInTheDocument());
-    expect(screen.getByText("Manager")).toBeInTheDocument();
-    expect(screen.getByText("Claude")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText("Claude Code")).toBeInTheDocument());
+    expect(screen.getByText("Anthropic")).toBeInTheDocument();
     expect(screen.getByText("Primary Worker")).toBeInTheDocument();
-    expect(screen.getByText("Codex")).toBeInTheDocument();
+    expect(screen.getAllByText("Included plan usage").length).toBeGreaterThan(0);
+  });
+
+  // R. OpenAI connection renders Manager + Fallback Worker, Included plan usage.
+  it("renders the OpenAI connection with both Manager and Fallback Worker role badges", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(jsonResponse(CONNECTIONS))));
+    render(<ProvidersPage />);
+
+    await waitFor(() => expect(screen.getByText("ChatGPT / Codex")).toBeInTheDocument());
+    expect(screen.getByText("Manager")).toBeInTheDocument();
     expect(screen.getByText("Fallback Worker")).toBeInTheDocument();
   });
 
-  it("never invents usage numbers -- always shows the fixed unavailable string", async () => {
-    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(jsonResponse(PROVIDERS))));
+  // S. codex-cli renders as ONE connection card, not duplicate accounts.
+  it("renders codex-cli as a single card, never a duplicate manager/fallback account", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(jsonResponse(CONNECTIONS))));
     render(<ProvidersPage />);
 
-    await waitFor(() => expect(screen.getAllByText("Usage metrics unavailable").length).toBe(3));
-    // No stray numeric-looking usage figure anywhere on the page.
+    await waitFor(() => expect(screen.getAllByText("ChatGPT / Codex").length).toBe(1));
+    expect(screen.queryByText(/Same account as/)).not.toBeInTheDocument();
+  });
+
+  // T. auth required renders distinctly.
+  it("shows auth-required status for Claude when not logged in", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(jsonResponse(CONNECTIONS))));
+    render(<ProvidersPage />);
+
+    await waitFor(() => expect(screen.getByText("Authentication required")).toBeInTheDocument());
+  });
+
+  // U. usage limited renders distinctly.
+  it("shows usage-limit status distinctly", async () => {
+    const usageLimited = CONNECTIONS.map((c) =>
+      c.connection_id === "codex-cli" ? { ...c, status: "usage_limited" } : c
+    );
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(jsonResponse(usageLimited))));
+    render(<ProvidersPage />);
+
+    await waitFor(() => expect(screen.getByText("Usage limit reached")).toBeInTheDocument());
+  });
+
+  // V. billing uncertain renders distinctly.
+  it("shows billing-uncertain status distinctly", async () => {
+    const billingUncertain = CONNECTIONS.map((c) =>
+      c.connection_id === "codex-cli" ? { ...c, status: "billing_uncertain" } : c
+    );
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(jsonResponse(billingUncertain))));
+    render(<ProvidersPage />);
+
+    await waitFor(() => expect(screen.getByText("Billing uncertain")).toBeInTheDocument());
+  });
+
+  // W. unsupported future connection renders truthfully.
+  it("renders a declared-but-unsupported connection with a distinct implementation-state message", async () => {
+    // Rendered alone (not alongside the two supported connections) so the
+    // "no Authentication section" assertion below is unambiguous.
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(jsonResponse([WITH_UNSUPPORTED[2]]))));
+    render(<ProvidersPage />);
+
+    await waitFor(() => expect(screen.getByText("Not yet implemented")).toBeInTheDocument());
+    expect(screen.getByText("Not supported by this Orch version yet.")).toBeInTheDocument();
+    expect(screen.getByText("Not assigned to a role")).toBeInTheDocument();
+    // Never rendered as an authentication section for an unsupported connection.
+    expect(screen.queryByText("Authentication")).not.toBeInTheDocument();
+  });
+
+  // X. Non-local connection types never receive "Included plan usage".
+  it("never shows Included plan usage for a non-local-subscription connection", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(jsonResponse(WITH_UNSUPPORTED))));
+    render(<ProvidersPage />);
+
+    await waitFor(() => expect(screen.getByText("Provider usage charges apply")).toBeInTheDocument());
+  });
+
+  it("never invents usage numbers", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(jsonResponse(CONNECTIONS))));
+    render(<ProvidersPage />);
+
+    await waitFor(() => expect(screen.getByText("Claude Code")).toBeInTheDocument());
     expect(screen.queryByText(/%\s*used/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/\$\d/)).not.toBeInTheDocument();
   });
 
-  it("shows the shared-account note between the Manager and Fallback Worker roles", async () => {
-    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(jsonResponse(PROVIDERS))));
-    render(<ProvidersPage />);
+  // Y. provider cards never render raw credential material.
+  it("never renders anything that looks like a credential", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(jsonResponse(WITH_UNSUPPORTED))));
+    const { container } = render(<ProvidersPage />);
 
-    await waitFor(() => expect(screen.getAllByText(/Same account as/).length).toBe(2));
-  });
-
-  it("shows auth-required status for Claude when not logged in", async () => {
-    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(jsonResponse(PROVIDERS))));
-    render(<ProvidersPage />);
-
-    await waitFor(() => expect(screen.getByText("Authentication required")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("Claude Code")).toBeInTheDocument());
+    // Note: "api_key" itself is a legitimate CONNECTION TYPE name (not a
+    // secret value) and is expected to appear in this card's own text --
+    // only patterns that would indicate an actual credential VALUE are
+    // checked here.
+    const text = container.textContent?.toLowerCase() ?? "";
+    for (const pattern of ["sk-", "password", "secret"]) {
+      expect(text).not.toContain(pattern);
+    }
   });
 
   it("renders an ErrorState on API failure", async () => {
