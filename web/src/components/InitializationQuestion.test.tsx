@@ -97,4 +97,87 @@ describe("InitializationQuestion", () => {
     await waitFor(() => expect(onCancelled).toHaveBeenCalledTimes(1));
     expect(cancelCall.mock.calls[0][0]).toContain("/cancel");
   });
+
+  it("accepts pasted text", async () => {
+    render(<InitializationQuestion session={session()} onSubmitted={vi.fn()} onCancelled={vi.fn()} />);
+    const textarea = screen.getByLabelText("Your answer");
+
+    await userEvent.click(textarea);
+    await userEvent.paste("pasted answer");
+
+    expect(textarea).toHaveValue("pasted answer");
+  });
+
+  it("does not wipe draft text when re-rendered with an unrelated new session object (e.g. from polling)", async () => {
+    const { rerender } = render(
+      <InitializationQuestion session={session()} onSubmitted={vi.fn()} onCancelled={vi.fn()} />
+    );
+    const textarea = screen.getByLabelText("Your answer");
+    await userEvent.type(textarea, "partial draft");
+
+    // A poll tick returns a brand-new session object for the same question --
+    // this must not be mistaken for the backend advancing to a new question.
+    rerender(<InitializationQuestion session={session()} onSubmitted={vi.fn()} onCancelled={vi.fn()} />);
+
+    expect(screen.getByLabelText("Your answer")).toHaveValue("partial draft");
+  });
+
+  it("clears the draft when the backend advances to a new question", async () => {
+    const { rerender } = render(
+      <InitializationQuestion session={session()} onSubmitted={vi.fn()} onCancelled={vi.fn()} />
+    );
+    await userEvent.type(screen.getByLabelText("Your answer"), "answer for question one");
+
+    rerender(
+      <InitializationQuestion
+        session={session({ current_question_index: 1 })}
+        onSubmitted={vi.fn()}
+        onCancelled={vi.fn()}
+      />
+    );
+
+    expect(screen.getByLabelText("Your answer")).toHaveValue("");
+    expect(screen.getByText("Question 2 of 2")).toBeInTheDocument();
+  });
+
+  it("re-enables the textarea for the next question after a successful submit, and lets Continue submit the new value (regression: submitting flag must not stick across question transitions)", async () => {
+    const answerCall = vi.fn((_input?: RequestInfo | URL, _init?: RequestInit) =>
+      jsonResponse(session({ current_question_index: 1 }))
+    );
+    vi.stubGlobal("fetch", answerCall);
+    const onSubmitted = vi.fn();
+
+    // Question 1: type an answer and submit successfully.
+    const { rerender } = render(
+      <InitializationQuestion session={session()} onSubmitted={onSubmitted} onCancelled={vi.fn()} />
+    );
+    await userEvent.type(screen.getByLabelText("Your answer"), "main.py");
+    await userEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(onSubmitted).toHaveBeenCalledTimes(1));
+
+    // The wizard re-renders the SAME component instance with Question 2's
+    // session data (no remount) -- exactly as NewProjectWizard does.
+    rerender(
+      <InitializationQuestion
+        session={session({ current_question_index: 1 })}
+        onSubmitted={onSubmitted}
+        onCancelled={vi.fn()}
+      />
+    );
+
+    const textarea = screen.getByLabelText("Your answer");
+    expect(textarea).toBeEnabled();
+    expect(textarea).toHaveValue("");
+
+    await userEvent.type(textarea, "second answer");
+    expect(textarea).toHaveValue("second answer");
+
+    const continueButton = screen.getByRole("button", { name: "Continue" });
+    expect(continueButton).toBeEnabled();
+    await userEvent.click(continueButton);
+
+    await waitFor(() => expect(onSubmitted).toHaveBeenCalledTimes(2));
+    const [, init] = answerCall.mock.calls[1];
+    expect(JSON.parse(init!.body as string)).toEqual({ answer: "second answer", skipped: false });
+  });
 });
