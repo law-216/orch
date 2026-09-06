@@ -72,6 +72,7 @@ in reverse order, before `orch start` returns.
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import webbrowser
 from pathlib import Path
@@ -117,6 +118,7 @@ from orch.orchestrator import (
 from orch.project_loader import load_initialized_project
 from orch.project_planning import PlanningSession, finalize_plan, prepare_planning_session, run_planning_with_fallback
 from orch.project_registry import ProjectRegistry
+from orch.provider_status import ProviderStatusInfo, describe_provider_status
 from orch.providers.base import ProviderStatus
 from orch.providers.router import ProviderAttempt, RoutedAnalysisResult, RoutedPlanResult
 from orch.roadmap_loader import load_roadmap_definition
@@ -1588,6 +1590,118 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     return EXIT_SUCCESS
 
 
+# `orch doctor` -- see `_cmd_doctor` docstring. The ONLY provider-specific
+# knowledge this command adds on top of `describe_provider_status()`: which
+# literal login command resolves a given provider's `auth_required` status.
+# Both commands are already verified, real remediation text produced
+# elsewhere in this codebase (`orch.providers.claude._interpret_result`'s
+# "try `claude login`" and `orch.providers.codex_account`'s
+# `_AUTH_REQUIRED_MARKERS`/`_classify_subscription_safety`'s "Run `codex
+# login`" guidance) -- never guessed here. `openai_manager` shares Codex's
+# account (see `ProviderStatusInfo.shared_account_with`), so it shares
+# Codex's login command too. Deliberately NOT populated for any other
+# status: `unavailable` needs an install, not a login; `billing_uncertain`/
+# `usage_limited` each need their own `detail_message`-specific explanation
+# that `orch doctor` must not oversimplify into a single command.
+_DOCTOR_LOGIN_COMMAND_BY_PROVIDER_KEY: dict[str, str] = {
+    "claude": "claude login",
+    "codex": "codex login",
+    "openai_manager": "codex login",
+}
+
+
+def _doctor_login_command(info: ProviderStatusInfo) -> str | None:
+    if info.status != "auth_required":
+        return None
+    return _DOCTOR_LOGIN_COMMAND_BY_PROVIDER_KEY.get(info.provider_key)
+
+
+def _doctor_overall_status(providers: tuple[ProviderStatusInfo, ...]) -> str:
+    return "ready" if all(info.status == "available" for info in providers) else "attention_needed"
+
+
+def _doctor_to_dict(providers: tuple[ProviderStatusInfo, ...], overall_status: str) -> dict[str, object]:
+    """Deterministic, schema-versioned JSON shape for `orch doctor --json` --
+    the ONE thing `setup-beta.ps1` (or any other tool) should ever parse.
+    Every field is a straight copy of `ProviderStatusInfo`/`_doctor_login_command`
+    -- never re-derived or reinterpreted, so this can never silently drift
+    from what `describe_provider_status()` (the same read-only check the GUI
+    already trusts) actually found.
+    """
+    return {
+        "schema_version": 1,
+        "overall_status": overall_status,
+        "providers": [
+            {
+                "provider_key": info.provider_key,
+                "display_name": info.display_name,
+                "role": info.role,
+                "status": info.status,
+                "authenticated": info.authenticated,
+                "subscription_type": info.subscription_type,
+                "detail_message": info.detail_message,
+                "shared_account_with": info.shared_account_with,
+                "subscription_only": info.subscription_only,
+                "paid_fallback_allowed": info.paid_fallback_allowed,
+                "login_command": _doctor_login_command(info),
+            }
+            for info in providers
+        ],
+    }
+
+
+def _render_doctor_text(providers: tuple[ProviderStatusInfo, ...], overall_status: str) -> str:
+    lines = ["Orch Doctor", "", "Read-only provider status -- no model calls were made.", ""]
+    for info in providers:
+        lines.append(f"{info.display_name} ({info.role})")
+        lines.append(f"  Status: {info.status}")
+        auth_text = "Unknown" if info.authenticated is None else ("Authenticated" if info.authenticated else "Not authenticated")
+        lines.append(f"  Authentication: {auth_text}")
+        lines.append(f"  Subscription: {info.subscription_type or 'Not reliably known'}")
+        if info.detail_message:
+            lines.append(f"  {info.detail_message}")
+        login_command = _doctor_login_command(info)
+        if login_command:
+            lines.append(f"  Next step: {login_command}")
+        lines.append("")
+    lines.append(f"Overall: {overall_status}")
+    return "\n".join(lines)
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    """Read-only diagnostic of provider CLI availability/authentication.
+
+    A thin call-through to `orch.provider_status.describe_provider_status`
+    -- the exact same read-only account/auth checks the web UI's
+    `/api/v1/providers` route already trusts (no model call, no login
+    initiation, no provider mutation, no billing change of any kind).
+
+    EXIT CODE SEMANTICS: this command's exit code reflects only whether the
+    diagnostic itself could run -- `0` whenever it completed (REGARDLESS of
+    whether every provider turned out ready; see `--json`'s
+    `overall_status`), and `EXIT_GENERAL_ERROR` only for a genuine internal/
+    configuration failure (e.g. `config/global.yaml` itself is invalid).
+    Missing/unauthenticated providers are a normal, expected first-run
+    result, reported as DATA (`overall_status: "attention_needed"`, each
+    provider's own `status`), never as a process failure a script/CI/
+    installer would misinterpret as "setup broke."
+    """
+    try:
+        providers = describe_provider_status()
+    except OrchError as exc:
+        print(f"Orch could not complete the provider diagnostic: {exc}", file=sys.stderr)
+        return EXIT_GENERAL_ERROR
+
+    overall_status = _doctor_overall_status(providers)
+
+    if args.json:
+        print(json.dumps(_doctor_to_dict(providers, overall_status), indent=2))
+    else:
+        print(_render_doctor_text(providers, overall_status))
+
+    return EXIT_SUCCESS
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="orch",
@@ -1855,6 +1969,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicitly allow binding --host to a non-loopback address. Exposes Orch on your network.",
     )
     ui_parser.set_defaults(func=_cmd_ui)
+
+    doctor_parser = subparsers.add_parser(
+        "doctor",
+        help="Read-only diagnostic of provider CLI availability/authentication status (no model calls).",
+    )
+    doctor_parser.add_argument(
+        "--json", action="store_true", default=False,
+        help="Print machine-readable JSON instead of human-readable text.",
+    )
+    doctor_parser.set_defaults(func=_cmd_doctor)
 
     return parser
 
