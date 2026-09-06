@@ -223,6 +223,7 @@ from orch.providers.codex_cli_compat import (
     CliCapabilityResult,
     check_codex_exec_capabilities,
 )
+from orch.providers.domain import ProviderConnectionType, ProviderIdentity, ProviderVendor
 from orch.providers.prompt import (
     build_analysis_prompt,
     build_change_generation_prompt,
@@ -284,6 +285,15 @@ class CodexAnalyzer(ProjectAnalyzer):
     """
 
     name = "codex"
+
+    # See `orch.providers.domain` module docstring -- vendor/connection-type
+    # identity, additive alongside `name` above. Never used for routing,
+    # auth, or billing decisions in this milestone.
+    identity = ProviderIdentity(
+        vendor=ProviderVendor.OPENAI,
+        connection_type=ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI,
+        display_name="Codex",
+    )
 
     def __init__(
         self,

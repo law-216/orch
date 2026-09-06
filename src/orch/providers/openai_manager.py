@@ -81,6 +81,7 @@ from orch.providers.codex_cli_compat import (
     CliCapabilityResult,
     check_codex_exec_capabilities,
 )
+from orch.providers.domain import ProviderConnectionType, ProviderIdentity, ProviderVendor
 from orch.providers.manager_base import (
     ManagerEvaluationRequest,
     ManagerGoalRequest,
@@ -125,6 +126,15 @@ class OpenAIManagerProvider(ManagerProvider):
     """
 
     name = "openai"
+
+    # See `orch.providers.domain` module docstring -- vendor/connection-type
+    # identity, additive alongside `name` above. Never used for routing,
+    # auth, or billing decisions in this milestone.
+    identity = ProviderIdentity(
+        vendor=ProviderVendor.OPENAI,
+        connection_type=ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI,
+        display_name="OpenAI / ChatGPT (Manager)",
+    )
 
     def __init__(
         self,

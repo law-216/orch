@@ -63,6 +63,7 @@ from orch.providers.base import (
     ReconciliationRequest,
 )
 from orch.providers.change_generation import ChangeGenerationRequest, ChangeGenerationResponse
+from orch.providers.domain import ProviderConnectionType, ProviderIdentity, ProviderVendor
 from orch.providers.prompt import (
     build_analysis_prompt,
     build_change_generation_prompt,
@@ -312,6 +313,15 @@ class ClaudeCodeAnalyzer(ProjectAnalyzer):
     """
 
     name = "claude"
+
+    # See `orch.providers.domain` module docstring -- vendor/connection-type
+    # identity, additive alongside `name` above. Never used for routing,
+    # auth, or billing decisions in this milestone.
+    identity = ProviderIdentity(
+        vendor=ProviderVendor.ANTHROPIC,
+        connection_type=ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI,
+        display_name="Claude Code",
+    )
 
     def __init__(
         self,
