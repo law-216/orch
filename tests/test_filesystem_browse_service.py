@@ -6,10 +6,12 @@ import pytest
 
 from orch.errors import BrowseLocationNotFoundError, BrowseOutOfBoundsError
 from orch.filesystem_browse_service import (
+    DOCUMENTS_LOCATION_ID,
     HOME_LOCATION_ID,
     PROJECTS_LOCATION_ID,
     browse,
     list_browse_locations,
+    resolve_location_path,
 )
 
 
@@ -23,15 +25,15 @@ def fake_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def test_home_location_always_present(fake_home: Path):
     locations = list_browse_locations()
-    assert any(loc.location_id == HOME_LOCATION_ID and loc.root == fake_home for loc in locations)
+    assert any(loc.id == HOME_LOCATION_ID and loc.root == fake_home for loc in locations)
 
 
 def test_projects_location_only_present_when_it_exists(fake_home: Path):
-    assert not any(loc.location_id == PROJECTS_LOCATION_ID for loc in list_browse_locations())
+    assert not any(loc.id == PROJECTS_LOCATION_ID for loc in list_browse_locations())
 
     (fake_home / "Projects").mkdir()
 
-    assert any(loc.location_id == PROJECTS_LOCATION_ID for loc in list_browse_locations())
+    assert any(loc.id == PROJECTS_LOCATION_ID for loc in list_browse_locations())
 
 
 def test_browse_returns_only_directories_no_files(fake_home: Path):
@@ -93,3 +95,24 @@ def test_browse_never_leaks_absolute_paths(fake_home: Path):
     for entry in result.entries:
         assert not entry.relative_path.startswith(str(fake_home))
         assert ":" not in entry.relative_path
+
+
+def test_documents_location_only_present_when_it_exists(fake_home: Path):
+    assert not any(loc.id == DOCUMENTS_LOCATION_ID for loc in list_browse_locations())
+
+    (fake_home / "Documents").mkdir()
+
+    assert any(loc.id == DOCUMENTS_LOCATION_ID for loc in list_browse_locations())
+
+
+def test_rejects_symlink_escaping_location_root(fake_home: Path, tmp_path: Path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    escape_link = fake_home / "escape"
+    try:
+        escape_link.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("Creating a symlink is not permitted in this environment.")
+
+    with pytest.raises(BrowseOutOfBoundsError):
+        resolve_location_path(HOME_LOCATION_ID, "escape")

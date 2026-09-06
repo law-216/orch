@@ -301,11 +301,11 @@ class ProjectDirectoryConflictError(OrchError):
 
 class BrowseLocationNotFoundError(OrchError):
     """A requested filesystem-browser `location_id` is not one of the
-    small, fixed set of approved local roots.
+    safe, logical roots currently on offer.
 
-    See `orch.filesystem_browse_service.list_browse_locations` -- the GUI's
+    See `orch.project_location_service.list_locations` -- the GUI's
     directory browser only ever exposes a few named locations (Home,
-    Projects, Desktop), never an arbitrary absolute path.
+    Projects, Desktop, Documents), never an arbitrary absolute path.
     """
 
 

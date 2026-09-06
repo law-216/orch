@@ -170,7 +170,24 @@ describe("NewProjectWizard with no session (fresh entry)", () => {
   it("renders the ProjectLocationPicker at /projects/new", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn(() => Promise.resolve(jsonResponse([{ location_id: "home", display_name: "Home" }])))
+      vi.fn((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/init/locations")) {
+          return Promise.resolve(
+            jsonResponse([
+              {
+                location_id: "home",
+                display_name: "Home",
+                display_path: "~",
+                exists: true,
+                writable: true,
+                is_default: true,
+              },
+            ])
+          );
+        }
+        return Promise.resolve(jsonResponse({ location_id: "home", relative_path: "", entries: [] }));
+      })
     );
 
     render(

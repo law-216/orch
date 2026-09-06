@@ -2,9 +2,11 @@
 
 A normal browser cannot safely expose a native filesystem picker to a local
 web dashboard without special desktop integration -- and Orch does not hack
-around that. Instead, this module exposes a small, FIXED set of approved
-local roots ("locations": Home, Projects, Desktop) and lets the GUI browse
-CHILD DIRECTORIES ONLY beneath them. It never returns file names, file
+around that. Instead, this module lets the GUI browse CHILD DIRECTORIES ONLY
+beneath the safe, logical roots `orch.project_location_service.list_locations`
+discovers (Home, Projects, Desktop, Documents -- see that module for how
+those roots and their metadata are determined; this module is not the
+source of truth for what roots exist). It never returns file names, file
 content, sizes, or timestamps, and it never accepts or returns an arbitrary
 absolute path -- only an opaque `location_id` plus a `/`-joined relative
 path underneath that location's root.
@@ -22,10 +24,26 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from orch.errors import BrowseLocationNotFoundError, BrowseOutOfBoundsError
+from orch.project_location_service import (
+    DESKTOP_LOCATION_ID,
+    DOCUMENTS_LOCATION_ID,
+    HOME_LOCATION_ID,
+    PROJECTS_LOCATION_ID,
+    ProjectLocation,
+    list_locations,
+)
 
-HOME_LOCATION_ID = "home"
-PROJECTS_LOCATION_ID = "projects"
-DESKTOP_LOCATION_ID = "desktop"
+__all__ = [
+    "HOME_LOCATION_ID",
+    "PROJECTS_LOCATION_ID",
+    "DESKTOP_LOCATION_ID",
+    "DOCUMENTS_LOCATION_ID",
+    "BrowseEntry",
+    "BrowseResult",
+    "list_browse_locations",
+    "resolve_location_path",
+    "browse",
+]
 
 # Noise a project-location picker has no reason to descend into. Not an
 # attempt to hide these directories for any security reason -- browsing
@@ -34,15 +52,6 @@ DESKTOP_LOCATION_ID = "desktop"
 _EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
     {"node_modules", "__pycache__", ".git", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
 )
-
-
-@dataclass(frozen=True)
-class BrowseLocation:
-    """One of the small, fixed set of approved local roots."""
-
-    location_id: str
-    display_name: str
-    root: Path
 
 
 @dataclass(frozen=True)
@@ -62,34 +71,20 @@ class BrowseResult:
     entries: tuple[BrowseEntry, ...]
 
 
-def list_browse_locations() -> tuple[BrowseLocation, ...]:
-    """Return the fixed set of locations the GUI is allowed to browse.
+def list_browse_locations() -> tuple[ProjectLocation, ...]:
+    """Return the safe, logical roots the GUI is allowed to browse.
 
-    Home is always present. Projects/Desktop are included only if they
-    already exist -- this never creates a directory, and it never exposes
-    a raw drive root or the filesystem's actual root.
+    A thin pass-through to `orch.project_location_service.list_locations` --
+    that module is the source of truth for what roots exist and which one
+    is the default; this module only adds safe child-directory traversal
+    beneath whichever root the caller names.
     """
-    home = Path.home()
-    locations = [BrowseLocation(location_id=HOME_LOCATION_ID, display_name="Home", root=home)]
-
-    projects_dir = home / "Projects"
-    if projects_dir.is_dir():
-        locations.append(
-            BrowseLocation(location_id=PROJECTS_LOCATION_ID, display_name="Projects", root=projects_dir)
-        )
-
-    desktop_dir = home / "Desktop"
-    if desktop_dir.is_dir():
-        locations.append(
-            BrowseLocation(location_id=DESKTOP_LOCATION_ID, display_name="Desktop", root=desktop_dir)
-        )
-
-    return tuple(locations)
+    return list_locations()
 
 
-def _location_by_id(location_id: str) -> BrowseLocation:
+def _location_by_id(location_id: str) -> ProjectLocation:
     for location in list_browse_locations():
-        if location.location_id == location_id:
+        if location.id == location_id:
             return location
     raise BrowseLocationNotFoundError(f"Unknown browse location: {location_id!r}")
 

@@ -26,9 +26,26 @@ function mockFetch(handlers: Record<string, Handler>) {
   });
 }
 
+const HOME_LOCATION = {
+  location_id: "home",
+  display_name: "Home",
+  display_path: "~",
+  exists: true,
+  writable: true,
+  is_default: true,
+};
+
+const PROJECTS_LOCATION = {
+  location_id: "projects",
+  display_name: "Projects",
+  display_path: "~/Projects",
+  exists: true,
+  writable: true,
+  is_default: false,
+};
+
 const BASE_HANDLERS: Record<string, Handler> = {
-  "/init/locations": () => jsonResponse([{ location_id: "home", display_name: "Home" }]),
-  "/init/default-location": () => jsonResponse({ location_id: "home", relative_path: "" }),
+  "/init/locations": () => jsonResponse([HOME_LOCATION]),
   "/init/browse": () => jsonResponse({ location_id: "home", relative_path: "", entries: [] }),
 };
 
@@ -63,12 +80,12 @@ describe("ProjectLocationPicker", () => {
     expect(createButton).toBeEnabled();
   });
 
-  it("shows a live path preview as the name is typed", async () => {
+  it("shows a live path preview as the name is typed, including the logical location", async () => {
     renderPicker({});
 
     await userEvent.type(await screen.findByLabelText("Project name"), "my-app");
 
-    expect(screen.getByText(/Folder: Home\/my-app/)).toBeInTheDocument();
+    expect(screen.getByText(/Folder: ~\/my-app/)).toBeInTheDocument();
   });
 
   it("never creates a directory while typing -- only on explicit Create Project click", async () => {
@@ -111,5 +128,53 @@ describe("ProjectLocationPicker", () => {
     await userEvent.click(screen.getByRole("button", { name: "Use This Folder" }));
 
     expect(await screen.findByText(/already initialized with Orch/i)).toBeInTheDocument();
+  });
+
+  it("populates the location dropdown from the backend", async () => {
+    renderPicker({ "/init/locations": () => jsonResponse([HOME_LOCATION, PROJECTS_LOCATION]) });
+
+    await screen.findByLabelText("Project name");
+
+    expect(screen.getByRole("option", { name: "Home" })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "Projects" })).toBeInTheDocument();
+  });
+
+  it("auto-selects the backend-marked default location", async () => {
+    renderPicker({
+      "/init/locations": () =>
+        jsonResponse([{ ...HOME_LOCATION, is_default: false }, { ...PROJECTS_LOCATION, is_default: true }]),
+    });
+
+    await screen.findByLabelText("Project name");
+
+    expect(screen.getByLabelText("Location")).toHaveValue("projects");
+    expect(screen.getByText(/Folder: ~\/Projects/)).toBeInTheDocument();
+  });
+
+  it("treats an empty location set as an error, not a blank dropdown", async () => {
+    renderPicker({ "/init/locations": () => jsonResponse([]) });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/no project locations/i);
+    expect(screen.queryByLabelText("Location")).not.toBeInTheDocument();
+  });
+
+  it("shows an error when the locations API call fails", async () => {
+    renderPicker({
+      "/init/locations": () => jsonResponse({ error: { code: "ServerError", message: "boom" } }, 500),
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("boom");
+    expect(screen.queryByLabelText("Location")).not.toBeInTheDocument();
+  });
+
+  it("updates the preview when the location changes", async () => {
+    renderPicker({ "/init/locations": () => jsonResponse([HOME_LOCATION, PROJECTS_LOCATION]) });
+
+    await userEvent.type(await screen.findByLabelText("Project name"), "my-app");
+    expect(screen.getByText(/Folder: ~\/my-app/)).toBeInTheDocument();
+
+    await userEvent.selectOptions(screen.getByLabelText("Location"), "projects");
+
+    expect(screen.getByText(/Folder: ~\/Projects\/my-app/)).toBeInTheDocument();
   });
 });

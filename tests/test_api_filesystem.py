@@ -32,17 +32,31 @@ def test_locations_endpoint_lists_home_and_projects(api_client: TestClient, fake
 def test_default_location_prefers_projects_when_it_exists(api_client: TestClient, fake_home: Path):
     (fake_home / "Projects").mkdir()
 
-    resp = api_client.get("/api/v1/init/default-location")
+    resp = api_client.get("/api/v1/init/locations")
 
     assert resp.status_code == 200
-    assert resp.json() == {"location_id": "projects", "relative_path": ""}
+    locations = {loc["location_id"]: loc for loc in resp.json()}
+    assert locations["projects"]["is_default"] is True
+    assert locations["home"]["is_default"] is False
 
 
 def test_default_location_falls_back_to_home(api_client: TestClient, fake_home: Path):
-    resp = api_client.get("/api/v1/init/default-location")
+    resp = api_client.get("/api/v1/init/locations")
 
     assert resp.status_code == 200
-    assert resp.json() == {"location_id": "home", "relative_path": ""}
+    locations = {loc["location_id"]: loc for loc in resp.json()}
+    assert locations["home"]["is_default"] is True
+
+
+def test_locations_endpoint_includes_full_metadata(api_client: TestClient, fake_home: Path):
+    resp = api_client.get("/api/v1/init/locations")
+
+    assert resp.status_code == 200
+    home = next(loc for loc in resp.json() if loc["location_id"] == "home")
+    assert home["display_path"] == "~"
+    assert home["exists"] is True
+    assert isinstance(home["writable"], bool)
+    assert str(fake_home) not in home["display_path"]
 
 
 def test_browse_endpoint_returns_child_directories(api_client: TestClient, fake_home: Path):

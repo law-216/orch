@@ -5,7 +5,6 @@ import type {
   ApprovalActionResponse,
   BrowseResult,
   BrowseLocation,
-  DefaultLocationResponse,
   ErrorEnvelope,
   GlobalActivityEntry,
   HealthResponse,
@@ -145,7 +144,6 @@ export const api = {
     if (relativePath) query.set("relative_path", relativePath);
     return request<BrowseResult>(`/init/browse?${query.toString()}`);
   },
-  getDefaultLocation: () => request<DefaultLocationResponse>("/init/default-location"),
   createProjectDirectory: (body: NewDirectoryRequest) =>
     request<NewDirectoryResponse>("/init/new-directory", { method: "POST", body: JSON.stringify(body) }),
 

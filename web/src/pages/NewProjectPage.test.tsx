@@ -13,7 +13,27 @@ afterEach(() => {
 
 describe("NewProjectPage", () => {
   it("starts a fresh wizard (Project step) when no session id is in the route", async () => {
-    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(jsonResponse([{ location_id: "home", display_name: "Home" }]))));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/init/locations")) {
+          return Promise.resolve(
+            jsonResponse([
+              {
+                location_id: "home",
+                display_name: "Home",
+                display_path: "~",
+                exists: true,
+                writable: true,
+                is_default: true,
+              },
+            ])
+          );
+        }
+        return Promise.resolve(jsonResponse({ location_id: "home", relative_path: "", entries: [] }));
+      })
+    );
 
     render(
       <MemoryRouter initialEntries={["/projects/new"]}>

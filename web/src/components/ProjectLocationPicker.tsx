@@ -25,9 +25,13 @@ interface Props {
 // invents an absolute filesystem path itself, only an opaque
 // `location_id` + location-relative `relative_path` pair the backend
 // resolves server-side.
+type LocationsState = "loading" | "loaded" | "error";
+
 export function ProjectLocationPicker({ onSessionCreated }: Props) {
   const [mode, setMode] = useState<Mode>("new_empty_project");
   const [locations, setLocations] = useState<BrowseLocation[]>([]);
+  const [locationsState, setLocationsState] = useState<LocationsState>("loading");
+  const [locationsError, setLocationsError] = useState<string | null>(null);
   const [locationId, setLocationId] = useState("");
   const [relativePath, setRelativePath] = useState("");
   const [entries, setEntries] = useState<BrowseEntry[]>([]);
@@ -37,20 +41,36 @@ export function ProjectLocationPicker({ onSessionCreated }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [alreadyInitialized, setAlreadyInitialized] = useState(false);
 
-  useEffect(() => {
+  function loadLocations() {
     let cancelled = false;
-    Promise.all([api.listBrowseLocations(), api.getDefaultLocation()])
-      .then(([locs, def]) => {
+    setLocationsState("loading");
+    setLocationsError(null);
+    api
+      .listBrowseLocations()
+      .then((locs) => {
         if (cancelled) return;
+        if (locs.length === 0) {
+          setLocationsState("error");
+          setLocationsError("No project locations are available.");
+          return;
+        }
         setLocations(locs);
-        setLocationId(def.location_id);
-        setRelativePath(def.relative_path);
+        const defaultLocation = locs.find((l) => l.is_default) ?? locs[0];
+        setLocationId(defaultLocation.location_id);
+        setRelativePath("");
+        setLocationsState("loaded");
       })
-      .catch(() => undefined);
+      .catch((err) => {
+        if (cancelled) return;
+        setLocationsState("error");
+        setLocationsError(err instanceof ApiError ? err.message : String(err));
+      });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }
+
+  useEffect(() => loadLocations(), []);
 
   useEffect(() => {
     if (!locationId) return;
@@ -78,12 +98,16 @@ export function ProjectLocationPicker({ onSessionCreated }: Props) {
     setRelativePath(parts.join("/"));
   }
 
-  const currentLocationLabel = locations.find((l) => l.location_id === locationId)?.display_name ?? "";
+  const currentLocation = locations.find((l) => l.location_id === locationId);
+  const currentLocationLabel = currentLocation?.display_name ?? "";
+  const currentLocationDisplayPath = currentLocation?.display_path ?? "";
   const trimmedName = name.trim();
   const nameValid = isValidName(name);
-  const previewParts = [currentLocationLabel, relativePath, mode === "new_empty_project" ? trimmedName : undefined].filter(
-    (part): part is string => Boolean(part)
-  );
+  const previewParts = [
+    currentLocationDisplayPath,
+    relativePath,
+    mode === "new_empty_project" ? trimmedName : undefined,
+  ].filter((part): part is string => Boolean(part));
   const previewPath = previewParts.join("/");
 
   async function handleUseExistingFolder() {
@@ -131,6 +155,29 @@ export function ProjectLocationPicker({ onSessionCreated }: Props) {
     }
   }
 
+  if (locationsState === "loading") {
+    return (
+      <div className={styles.picker}>
+        <p className={styles.muted} role="status">
+          Loading locations…
+        </p>
+      </div>
+    );
+  }
+
+  if (locationsState === "error") {
+    return (
+      <div className={styles.picker}>
+        <p role="alert" className={styles.error}>
+          {locationsError ?? "Could not load project locations."}
+        </p>
+        <button type="button" className={styles.primaryButton} onClick={loadLocations}>
+          Retry
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div className={styles.picker}>
       <div className={styles.modeToggle} role="radiogroup" aria-label="Project creation mode">
@@ -175,7 +222,7 @@ export function ProjectLocationPicker({ onSessionCreated }: Props) {
         </select>
         <div className={styles.pathRow}>
           <span className={styles.currentPath}>
-            {currentLocationLabel}
+            {currentLocationDisplayPath || currentLocationLabel}
             {relativePath ? `/${relativePath}` : ""}
           </span>
           {relativePath ? (

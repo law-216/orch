@@ -15,7 +15,8 @@ from pydantic import BaseModel
 
 from orch.activity import GlobalActivityEntry, stage_activity
 from orch.dashboard_settings import SettingsStatus
-from orch.filesystem_browse_service import BrowseEntry, BrowseLocation, BrowseResult
+from orch.filesystem_browse_service import BrowseEntry, BrowseResult
+from orch.project_location_service import ProjectLocation
 from orch.orchestration_session import OrchestrationSession
 from orch.project_analysis import ProjectAnalysis
 from orch.project_directory_service import DirectoryCreationResult
@@ -461,10 +462,21 @@ def settings_status_schema(status: SettingsStatus) -> SettingsStatusSchema:
 class BrowseLocationSchema(BaseModel):
     location_id: str
     display_name: str
+    display_path: str
+    exists: bool
+    writable: bool
+    is_default: bool
 
 
-def browse_location_schema(location: BrowseLocation) -> BrowseLocationSchema:
-    return BrowseLocationSchema(location_id=location.location_id, display_name=location.display_name)
+def browse_location_schema(location: ProjectLocation) -> BrowseLocationSchema:
+    return BrowseLocationSchema(
+        location_id=location.id,
+        display_name=location.label,
+        display_path=location.display_path,
+        exists=location.exists,
+        writable=location.writable,
+        is_default=location.is_default,
+    )
 
 
 class BrowseEntrySchema(BaseModel):
@@ -487,11 +499,6 @@ def browse_result_schema(result: BrowseResult) -> BrowseResultSchema:
         location_id=result.location_id, relative_path=result.relative_path,
         entries=tuple(browse_entry_schema(e) for e in result.entries),
     )
-
-
-class DefaultLocationResponse(BaseModel):
-    location_id: str
-    relative_path: str = ""
 
 
 # ---------------------------------------------------------------------------

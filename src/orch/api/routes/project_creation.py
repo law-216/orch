@@ -18,7 +18,6 @@ from orch.api.deps import get_registry
 from orch.api.schemas import (
     BrowseLocationSchema,
     BrowseResultSchema,
-    DefaultLocationResponse,
     InitAnswerRequest,
     InitProfileEditRequest,
     InitSessionSchema,
@@ -30,13 +29,7 @@ from orch.api.schemas import (
     init_session_schema,
     new_directory_response,
 )
-from orch.filesystem_browse_service import (
-    HOME_LOCATION_ID,
-    PROJECTS_LOCATION_ID,
-    browse,
-    list_browse_locations,
-    resolve_location_path,
-)
+from orch.filesystem_browse_service import browse, list_browse_locations, resolve_location_path
 from orch.project_directory_service import create_project_directory
 from orch.project_init_session_service import (
     begin_analysis,
@@ -54,25 +47,17 @@ router = APIRouter(prefix="/init", tags=["project-creation"])
 
 @router.get("/locations", response_model=list[BrowseLocationSchema])
 def get_locations() -> list[BrowseLocationSchema]:
+    """Every safe, logical root the GUI may offer, with exactly one marked
+    `is_default` (see `orch.project_location_service.list_locations`). The
+    GUI is expected to treat an empty list as an error state, not a blank
+    dropdown -- in practice this never happens, since Home is unconditional.
+    """
     return [browse_location_schema(loc) for loc in list_browse_locations()]
 
 
 @router.get("/browse", response_model=BrowseResultSchema)
 def get_browse(location_id: str, relative_path: str = "") -> BrowseResultSchema:
     return browse_result_schema(browse(location_id, relative_path))
-
-
-@router.get("/default-location", response_model=DefaultLocationResponse)
-def get_default_location() -> DefaultLocationResponse:
-    """Prefer the "Projects" location if it exists, else Home -- mirrors
-    `orch.default_projects_location.resolve_default_projects_root`'s exact
-    preference, expressed as a location/relative-path pair instead of an
-    absolute path (never sent to the client -- see module docstring).
-    """
-    locations = list_browse_locations()
-    if any(loc.location_id == PROJECTS_LOCATION_ID for loc in locations):
-        return DefaultLocationResponse(location_id=PROJECTS_LOCATION_ID, relative_path="")
-    return DefaultLocationResponse(location_id=HOME_LOCATION_ID, relative_path="")
 
 
 @router.post("/new-directory", response_model=NewDirectoryResponse)

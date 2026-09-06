@@ -71,3 +71,14 @@ permissions:
 # without rewriting project initialization.
 providers:
   default_analyzer: claude
+
+# Optional override for the "New Project" GUI's suggested default location
+# (see `orch.project_location_service.select_default`). Left unset by
+# default, in which case Orch prefers `~/Projects` (if it already exists
+# and is writable), else the user's home directory. `default_location_id`
+# must be one of the opaque logical location IDs the GUI itself uses (e.g.
+# "home", "projects", "desktop", "documents") -- never an absolute path or
+# username, since this file is portable/repo-tracked.
+# project_creation:
+#   default_location_id: projects
+#   default_relative_path: ""

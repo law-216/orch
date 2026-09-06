@@ -215,6 +215,10 @@ export interface HealthResponse {
 export interface BrowseLocation {
   location_id: string;
   display_name: string;
+  display_path: string;
+  exists: boolean;
+  writable: boolean;
+  is_default: boolean;
 }
 
 export interface BrowseEntry {
@@ -226,11 +230,6 @@ export interface BrowseResult {
   location_id: string;
   relative_path: string;
   entries: BrowseEntry[];
-}
-
-export interface DefaultLocationResponse {
-  location_id: string;
-  relative_path: string;
 }
 
 // ---------------------------------------------------------------------------

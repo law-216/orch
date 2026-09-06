@@ -54,11 +54,31 @@ class ProvidersConfig:
 
 
 @dataclass(frozen=True)
+class ProjectCreationConfig:
+    """An optional, user-configured override for the "New Project" GUI's
+    suggested default location (see `orch.project_location_service`).
+
+    `default_location_id`, when set, MUST be one of the opaque location IDs
+    `orch.project_location_service.list_locations` can produce (e.g.
+    `"projects"`, `"home"`) -- never an absolute path or username. This
+    config file is portable/repo-tracked (see `config/global.yaml`'s
+    module docstring), so it can only ever reference a *logical* root, the
+    same way the GUI itself does. `default_location_id=None` (the default)
+    means "no override" -- `orch.project_location_service.select_default`
+    falls through to its `~/Projects`-then-Home behavior instead.
+    """
+
+    default_location_id: str | None = None
+    default_relative_path: str = ""
+
+
+@dataclass(frozen=True)
 class OrchConfig:
     """Orch's runtime configuration, as loaded by `load_config`."""
 
     billing: BillingConfig = BillingConfig()
     providers: ProvidersConfig = ProvidersConfig()
+    project_creation: ProjectCreationConfig = ProjectCreationConfig()
 
 
 DEFAULT_CONFIG = OrchConfig()
@@ -135,6 +155,26 @@ def _providers_from_dict(
     )
 
 
+def _project_creation_from_dict(data: dict[str, object]) -> ProjectCreationConfig:
+    defaults = ProjectCreationConfig()
+    default_location_id = data.get("default_location_id", defaults.default_location_id)
+    default_relative_path = data.get("default_relative_path", defaults.default_relative_path)
+
+    if default_location_id is not None and (
+        not isinstance(default_location_id, str) or not default_location_id.strip()
+    ):
+        raise ConfigError(
+            "Configuration field 'project_creation.default_location_id' must be a non-empty string or null."
+        )
+    if not isinstance(default_relative_path, str):
+        raise ConfigError("Configuration field 'project_creation.default_relative_path' must be a string.")
+
+    return ProjectCreationConfig(
+        default_location_id=default_location_id,
+        default_relative_path=default_relative_path,
+    )
+
+
 def load_config(
     path: Path | str | None = None,
     *,
@@ -179,12 +219,16 @@ def load_config(
 
     billing_data = data.get("billing", {}) or {}
     providers_data = data.get("providers", {}) or {}
+    project_creation_data = data.get("project_creation", {}) or {}
     if not isinstance(billing_data, dict):
         raise ConfigError("Configuration section 'billing' must be a mapping.")
     if not isinstance(providers_data, dict):
         raise ConfigError("Configuration section 'providers' must be a mapping.")
+    if not isinstance(project_creation_data, dict):
+        raise ConfigError("Configuration section 'project_creation' must be a mapping.")
 
     return OrchConfig(
         billing=_billing_from_dict(billing_data),
         providers=_providers_from_dict(providers_data, known_providers=known_providers),
+        project_creation=_project_creation_from_dict(project_creation_data),
     )
