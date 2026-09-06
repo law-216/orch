@@ -24,12 +24,14 @@ never a raw KeyError/traceback -- validated against
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
 from orch.errors import ConfigError
+from orch.providers.domain import ProviderConnectionType, ProviderVendor
 
 _CONFIG_RELATIVE_PATH = Path("config") / "global.yaml"
 _PYPROJECT_FILENAME = "pyproject.toml"
@@ -45,12 +47,293 @@ class BillingConfig:
     on_usage_limit: str = "wait_and_resume"
 
 
+# ---------------------------------------------------------------------------
+# Provider CONNECTION + ROLE configuration (Phase 4A M2).
+#
+# `ProviderConnectionConfig`/`ProviderRoleAssignments` model provider
+# CONNECTIONS (a vendor + how Orch talks to it, identified by a stable,
+# user-chosen id -- see `orch.providers.domain.ProviderVendor`/
+# `ProviderConnectionType`) and provider ROLE ASSIGNMENTS (which connection
+# id plays MANAGER/PRIMARY_WORKER/FALLBACK_WORKER -- see
+# `orch.providers.domain.ProviderRole`) as configuration data, independent
+# of `default_analyzer`/`fallback_analyzers` -- Orch's existing, UNCHANGED
+# runtime contract (see `orch.project_init.build_provider_chain`).
+#
+# Connection identity, role assignment, and RUNTIME EXECUTABILITY are kept
+# strictly separate: a connection may be declared (e.g. a future
+# `api_key`-backed one) without being assignable to any role yet -- see
+# `_RUNTIME_MANAGER_CAPABLE_CONNECTIONS`/`_WORKER_RUNTIME_NAME_BY_VENDOR_TYPE`
+# below, which enumerate EXACTLY the (vendor, connection_type) pairs that
+# actually have a runnable provider implementation today
+# (`orch.providers.openai_manager.OpenAIManagerProvider`,
+# `orch.providers.claude.ClaudeCodeAnalyzer`,
+# `orch.providers.codex.CodexAnalyzer`). Assigning an unsupported
+# combination to a role is rejected at config-parse time with a
+# `ConfigError` -- never silently ignored, and never silently substituted
+# for today's hardcoded manager/worker behavior.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ProviderConnectionConfig:
+    """One configured provider connection: a stable id, a vendor, and HOW
+    Orch is connected to it. Deliberately carries no secret/credential
+    material and no executable path -- see `orch.providers.domain`'s module
+    docstring for why vendor/connection-type/role/transport/billing are
+    kept as separate concepts, never conflated into one field.
+    """
+
+    id: str
+    vendor: ProviderVendor
+    connection_type: ProviderConnectionType
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "id": self.id,
+            "vendor": self.vendor.value,
+            "connection_type": self.connection_type.value,
+        }
+
+
+@dataclass(frozen=True)
+class ProviderRoleAssignments:
+    """Which connection id plays each provider role (see
+    `orch.providers.domain.ProviderRole`). Role values are always
+    connection ids -- plain strings resolved against
+    `ProvidersConfig.connections` -- never a provider class, executable
+    path, or `ProviderIdentity` embedded directly. A single connection id
+    may legally appear in more than one role (e.g. `codex-cli` as both
+    `manager` and a `fallback_worker`) -- this class does not (and must
+    not) enforce role exclusivity.
+    """
+
+    manager: str
+    primary_worker: str
+    fallback_workers: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "manager": self.manager,
+            "primary_worker": self.primary_worker,
+            "fallback_workers": list(self.fallback_workers),
+        }
+
+
+# Connection ids are deterministic, user/config-facing identifiers -- never
+# a display name, and never filesystem-path-shaped. Conservative kebab-case
+# only: lowercase ASCII letters/digits, single hyphens between segments.
+_CONNECTION_ID_PATTERN = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+
+# The two connections today's legacy `default_analyzer`/`fallback_analyzers`
+# names always resolve to -- see `_LEGACY_WORKER_CONNECTION_BY_NAME` and
+# `_derive_connections_and_roles_from_legacy` below. These are also Orch's
+# canonical DEFAULT connections/roles (see `_DEFAULT_CONNECTIONS`/
+# `_DEFAULT_ROLES` further down) -- defined once here rather than
+# duplicated as separate literals.
+_CLAUDE_CODE_CLI_CONNECTION = ProviderConnectionConfig(
+    id="claude-code-cli", vendor=ProviderVendor.ANTHROPIC, connection_type=ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI
+)
+_CODEX_CLI_CONNECTION = ProviderConnectionConfig(
+    id="codex-cli", vendor=ProviderVendor.OPENAI, connection_type=ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI
+)
+
+# Maps a legacy `orch.providers.KNOWN_PROVIDER_NAMES` value to the ONE
+# connection it corresponds to. Every legacy name known today maps here;
+# see `_derive_connections_and_roles_from_legacy` for what happens if a
+# (validation-bypassed) name does not.
+_LEGACY_WORKER_CONNECTION_BY_NAME: dict[str, ProviderConnectionConfig] = {
+    "claude": _CLAUDE_CODE_CLI_CONNECTION,
+    "codex": _CODEX_CLI_CONNECTION,
+}
+
+# The manager role is UNCONDITIONALLY backed by the Codex CLI connection
+# today -- `orch.orchestrator`'s manager defaults to
+# `OpenAIManagerProvider()` regardless of `providers.default_analyzer`/
+# `fallback_analyzers` (those only ever affected the WORKER chain). This
+# milestone represents that as configuration data; it does not change
+# `orch.orchestrator`'s manager construction itself.
+_MANAGER_CONNECTION = _CODEX_CLI_CONNECTION
+
+# EXACTLY the (vendor, connection_type) pairs with a real, runnable
+# `orch.providers.manager_base.ManagerProvider` implementation today.
+# `local_subscription_cli` for anthropic has no manager implementation, and
+# `api_key`/`business`/`enterprise` have none for any vendor -- assigning
+# any of those to `providers.roles.manager` is a config-time `ConfigError`
+# (see `_require_manager_capable`), never a silent fallback to
+# `OpenAIManagerProvider()`.
+_RUNTIME_MANAGER_CAPABLE_CONNECTIONS: frozenset[tuple[ProviderVendor, ProviderConnectionType]] = frozenset(
+    {(ProviderVendor.OPENAI, ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI)}
+)
+
+# EXACTLY the (vendor, connection_type) pairs with a real, runnable
+# `orch.providers.base.ProjectAnalyzer` implementation today, mapped to the
+# legacy runtime name `orch.providers.create_analyzer` accepts. Used both to
+# validate `primary_worker`/`fallback_workers` role assignments (see
+# `_require_worker_capable`) and to derive `default_analyzer`/
+# `fallback_analyzers` from a new-style `roles` configuration (see
+# `_derive_legacy_from_roles`).
+_WORKER_RUNTIME_NAME_BY_VENDOR_TYPE: dict[tuple[ProviderVendor, ProviderConnectionType], str] = {
+    (ProviderVendor.ANTHROPIC, ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI): "claude",
+    (ProviderVendor.OPENAI, ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI): "codex",
+}
+
+
+def _describe_capable_connections(capable) -> str:
+    return ", ".join(
+        f"{vendor.value}+{connection_type.value}"
+        for vendor, connection_type in sorted(capable, key=lambda pair: (pair[0].value, pair[1].value))
+    )
+
+
+def _require_manager_capable(connection: ProviderConnectionConfig, *, field_name: str) -> None:
+    if (connection.vendor, connection.connection_type) in _RUNTIME_MANAGER_CAPABLE_CONNECTIONS:
+        return
+    raise ConfigError(
+        f"Configuration field '{field_name}' references connection '{connection.id}' "
+        f"(vendor={connection.vendor.value}, connection_type={connection.connection_type.value}), which has no "
+        "runnable MANAGER implementation yet. Currently supported manager connections: "
+        f"{_describe_capable_connections(_RUNTIME_MANAGER_CAPABLE_CONNECTIONS)}."
+    )
+
+
+def _require_worker_capable(connection: ProviderConnectionConfig, *, field_name: str) -> None:
+    if (connection.vendor, connection.connection_type) in _WORKER_RUNTIME_NAME_BY_VENDOR_TYPE:
+        return
+    raise ConfigError(
+        f"Configuration field '{field_name}' references connection '{connection.id}' "
+        f"(vendor={connection.vendor.value}, connection_type={connection.connection_type.value}), which has no "
+        "runnable WORKER implementation yet. Currently supported worker connections: "
+        f"{_describe_capable_connections(_WORKER_RUNTIME_NAME_BY_VENDOR_TYPE)}."
+    )
+
+
+def _derive_connections_and_roles_from_legacy(
+    default_analyzer: str, fallback_analyzers: tuple[str, ...]
+) -> tuple[tuple[ProviderConnectionConfig, ...] | None, "ProviderRoleAssignments | None"]:
+    """Derive the M2 connection/role model from legacy `default_analyzer`/
+    `fallback_analyzers` values -- the canonical LEGACY DEFAULT RESOLUTION
+    when `providers.connections`/`providers.roles` are absent from
+    configuration.
+
+    Returns `(None, None)` -- rich resolution UNAVAILABLE, never a
+    fabricated guess -- if `default_analyzer` or any `fallback_analyzers`
+    entry is not a name `_LEGACY_WORKER_CONNECTION_BY_NAME` recognizes.
+    This is reachable ONLY via `load_config(..., validate_providers=False)`
+    (an explicit test-only escape hatch that skips the normal
+    `KNOWN_PROVIDER_NAMES` check) -- in every other case, an unrecognized
+    name has already raised `ConfigError` before this function is called.
+    It would be actively WRONG to fall back to the canonical
+    claude/codex connections here: `config.providers.default_analyzer`
+    would then read a bogus value while `config.providers.connections`/
+    `.roles` silently claimed a DIFFERENT, unrelated provider identity --
+    two parts of the same config object contradicting each other. Leaving
+    resolution unavailable keeps the object truthful instead.
+    """
+    primary_connection = _LEGACY_WORKER_CONNECTION_BY_NAME.get(default_analyzer)
+    fallback_connections = [_LEGACY_WORKER_CONNECTION_BY_NAME.get(name) for name in fallback_analyzers]
+    if primary_connection is None or any(connection is None for connection in fallback_connections):
+        return None, None
+
+    connections_by_id: dict[str, ProviderConnectionConfig] = {primary_connection.id: primary_connection}
+    fallback_ids: list[str] = []
+    for connection in fallback_connections:
+        assert connection is not None  # narrowed by the guard above
+        connections_by_id[connection.id] = connection
+        if connection.id not in fallback_ids:
+            fallback_ids.append(connection.id)
+    connections_by_id[_MANAGER_CONNECTION.id] = _MANAGER_CONNECTION
+
+    roles = ProviderRoleAssignments(
+        manager=_MANAGER_CONNECTION.id,
+        primary_worker=primary_connection.id,
+        fallback_workers=tuple(fallback_ids),
+    )
+    return tuple(connections_by_id.values()), roles
+
+
+# Orch's canonical default connections/roles -- derived from, not duplicated
+# alongside, the same claude/codex connections `_LEGACY_WORKER_CONNECTION_BY_NAME`
+# already defines. Always resolvable (both legacy names are known), so this
+# is never `(None, None)`.
+_DEFAULT_CONNECTIONS, _DEFAULT_ROLES = _derive_connections_and_roles_from_legacy("claude", ("codex",))
+
+
 @dataclass(frozen=True)
 class ProvidersConfig:
-    """Which analyzer provider Orch tries first, and in what fallback order."""
+    """Which analyzer provider Orch tries first, and in what fallback order.
+
+    `default_analyzer`/`fallback_analyzers` remain Orch's single, UNCHANGED
+    runtime contract -- see `orch.project_init.build_provider_chain`, which
+    still reads only these two fields. `connections`/`roles` are the
+    richer M2 provider-connection/role model (see module section above):
+    additive, config-shaped data that either DERIVES FROM
+    `default_analyzer`/`fallback_analyzers` (legacy configuration) or
+    PRODUCES them (new-style `connections`/`roles` configuration) -- see
+    `orch.config._providers_from_dict`.
+
+    `connections`/`roles` are `None` in exactly one narrow, deliberate
+    case: legacy configuration whose `default_analyzer`/`fallback_analyzers`
+    could not be mapped to a known connection, reachable only via
+    `load_config(..., validate_providers=False)` (see
+    `_derive_connections_and_roles_from_legacy`). Callers that need the
+    richer model (`connection_by_id`/`manager_connection`/
+    `primary_worker_connection`/`fallback_worker_connections`) get a clear
+    `ConfigError` in that case rather than a fabricated resolution.
+    """
 
     default_analyzer: str = "claude"
     fallback_analyzers: tuple[str, ...] = ("codex",)
+    connections: tuple[ProviderConnectionConfig, ...] | None = _DEFAULT_CONNECTIONS
+    roles: ProviderRoleAssignments | None = _DEFAULT_ROLES
+
+    def connection_by_id(self, connection_id: str) -> ProviderConnectionConfig | None:
+        if self.connections is None:
+            return None
+        for connection in self.connections:
+            if connection.id == connection_id:
+                return connection
+        return None
+
+    def _require_roles(self) -> ProviderRoleAssignments:
+        if self.roles is None:
+            raise ConfigError(
+                "Provider connection/role resolution is unavailable for this configuration "
+                "(a legacy provider name could not be mapped to a connection while provider "
+                "validation was explicitly disabled)."
+            )
+        return self.roles
+
+    @property
+    def manager_connection(self) -> ProviderConnectionConfig:
+        roles = self._require_roles()
+        connection = self.connection_by_id(roles.manager)
+        assert connection is not None  # `roles` is only ever built alongside a matching `connections`.
+        return connection
+
+    @property
+    def primary_worker_connection(self) -> ProviderConnectionConfig:
+        roles = self._require_roles()
+        connection = self.connection_by_id(roles.primary_worker)
+        assert connection is not None
+        return connection
+
+    @property
+    def fallback_worker_connections(self) -> tuple[ProviderConnectionConfig, ...]:
+        roles = self._require_roles()
+        resolved: list[ProviderConnectionConfig] = []
+        for connection_id in roles.fallback_workers:
+            connection = self.connection_by_id(connection_id)
+            assert connection is not None
+            resolved.append(connection)
+        return tuple(resolved)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "default_analyzer": self.default_analyzer,
+            "fallback_analyzers": list(self.fallback_analyzers),
+            "connections": [c.to_dict() for c in self.connections] if self.connections is not None else None,
+            "roles": self.roles.to_dict() if self.roles is not None else None,
+        }
 
 
 @dataclass(frozen=True)
@@ -127,9 +410,179 @@ def _billing_from_dict(data: dict[str, object]) -> BillingConfig:
     )
 
 
+def _parse_connection_id(raw_id: object, *, index: int) -> str:
+    if not isinstance(raw_id, str) or not raw_id:
+        raise ConfigError(
+            f"Provider connection at index {index} in 'providers.connections' is missing a valid "
+            "'id' (must be a non-empty string)."
+        )
+    if not _CONNECTION_ID_PATTERN.match(raw_id):
+        raise ConfigError(
+            f"Provider connection id '{raw_id}' is invalid; ids must be lowercase, kebab-case "
+            "identifiers (e.g. 'claude-code-cli'), matching ^[a-z0-9]+(-[a-z0-9]+)*$ -- never a "
+            "display name or filesystem path."
+        )
+    return raw_id
+
+
+def _parse_connections(raw: object) -> tuple[ProviderConnectionConfig, ...]:
+    if not isinstance(raw, list):
+        raise ConfigError("Configuration field 'providers.connections' must be a list.")
+    if not raw:
+        raise ConfigError("Configuration field 'providers.connections' must not be empty when provided.")
+
+    connections: list[ProviderConnectionConfig] = []
+    seen_ids: set[str] = set()
+    for index, entry in enumerate(raw):
+        if not isinstance(entry, dict):
+            raise ConfigError(f"Configuration field 'providers.connections[{index}]' must be a mapping.")
+
+        connection_id = _parse_connection_id(entry.get("id"), index=index)
+        if connection_id in seen_ids:
+            raise ConfigError(f"Duplicate provider connection id '{connection_id}' in 'providers.connections'.")
+        seen_ids.add(connection_id)
+
+        vendor_raw = entry.get("vendor")
+        try:
+            vendor = ProviderVendor(vendor_raw)
+        except ValueError:
+            raise ConfigError(
+                f"Provider connection '{connection_id}' has unknown vendor {vendor_raw!r}. "
+                f"Known vendors: {', '.join(sorted(v.value for v in ProviderVendor))}."
+            ) from None
+
+        connection_type_raw = entry.get("connection_type")
+        try:
+            connection_type = ProviderConnectionType(connection_type_raw)
+        except ValueError:
+            raise ConfigError(
+                f"Provider connection '{connection_id}' has unknown connection_type {connection_type_raw!r}. "
+                f"Known connection types: {', '.join(sorted(t.value for t in ProviderConnectionType))}."
+            ) from None
+
+        connections.append(ProviderConnectionConfig(id=connection_id, vendor=vendor, connection_type=connection_type))
+
+    return tuple(connections)
+
+
+def _parse_roles(raw: object, *, connections: tuple[ProviderConnectionConfig, ...]) -> ProviderRoleAssignments:
+    if not isinstance(raw, dict):
+        raise ConfigError("Configuration field 'providers.roles' must be a mapping.")
+
+    connections_by_id = {connection.id: connection for connection in connections}
+
+    manager = raw.get("manager")
+    if not isinstance(manager, str) or not manager:
+        raise ConfigError("Configuration field 'providers.roles.manager' must be a non-empty string.")
+    manager_connection = connections_by_id.get(manager)
+    if manager_connection is None:
+        raise ConfigError(f"Configuration field 'providers.roles.manager' references unknown connection id '{manager}'.")
+    _require_manager_capable(manager_connection, field_name="providers.roles.manager")
+
+    primary_worker = raw.get("primary_worker")
+    if not isinstance(primary_worker, str) or not primary_worker:
+        raise ConfigError("Configuration field 'providers.roles.primary_worker' must be a non-empty string.")
+    primary_worker_connection = connections_by_id.get(primary_worker)
+    if primary_worker_connection is None:
+        raise ConfigError(
+            f"Configuration field 'providers.roles.primary_worker' references unknown connection id '{primary_worker}'."
+        )
+    _require_worker_capable(primary_worker_connection, field_name="providers.roles.primary_worker")
+
+    fallback_workers_raw = raw.get("fallback_workers", [])
+    if not isinstance(fallback_workers_raw, list) or not all(
+        isinstance(item, str) for item in fallback_workers_raw
+    ):
+        raise ConfigError("Configuration field 'providers.roles.fallback_workers' must be a list of strings.")
+
+    fallback_workers: list[str] = []
+    seen_fallback_ids: set[str] = set()
+    for fallback_id in fallback_workers_raw:
+        fallback_connection = connections_by_id.get(fallback_id)
+        if fallback_connection is None:
+            raise ConfigError(
+                f"Configuration field 'providers.roles.fallback_workers' references unknown connection id "
+                f"'{fallback_id}'."
+            )
+        if fallback_id in seen_fallback_ids:
+            raise ConfigError(
+                f"Configuration field 'providers.roles.fallback_workers' contains duplicate connection id "
+                f"'{fallback_id}'."
+            )
+        seen_fallback_ids.add(fallback_id)
+        _require_worker_capable(fallback_connection, field_name="providers.roles.fallback_workers")
+        fallback_workers.append(fallback_id)
+
+    return ProviderRoleAssignments(manager=manager, primary_worker=primary_worker, fallback_workers=tuple(fallback_workers))
+
+
+def _derive_legacy_from_roles(
+    connections: tuple[ProviderConnectionConfig, ...], roles: ProviderRoleAssignments
+) -> tuple[str, tuple[str, ...]]:
+    """Derive `default_analyzer`/`fallback_analyzers` from new-style
+    `connections`/`roles` configuration, so `orch.project_init
+    .build_provider_chain` (and every other consumer of those two fields)
+    needs zero changes. Safe to index `_WORKER_RUNTIME_NAME_BY_VENDOR_TYPE`
+    directly (no re-validation): `_parse_roles` already rejected any
+    `primary_worker`/`fallback_workers` reference whose connection is not
+    worker-capable before this function is ever called.
+    """
+    connections_by_id = {connection.id: connection for connection in connections}
+
+    primary_connection = connections_by_id[roles.primary_worker]
+    default_analyzer = _WORKER_RUNTIME_NAME_BY_VENDOR_TYPE[(primary_connection.vendor, primary_connection.connection_type)]
+
+    fallback_analyzers: list[str] = []
+    for connection_id in roles.fallback_workers:
+        connection = connections_by_id[connection_id]
+        name = _WORKER_RUNTIME_NAME_BY_VENDOR_TYPE[(connection.vendor, connection.connection_type)]
+        if name not in fallback_analyzers:
+            fallback_analyzers.append(name)
+
+    return default_analyzer, tuple(fallback_analyzers)
+
+
 def _providers_from_dict(
     data: dict[str, object], *, known_providers: frozenset[str] | None
 ) -> ProvidersConfig:
+    """Parse `config/global.yaml`'s `providers` section.
+
+    Supports exactly two, mutually exclusive styles (see module section
+    "Provider CONNECTION + ROLE configuration"):
+
+      - LEGACY (`default_analyzer`/`fallback_analyzers`, or nothing at all):
+        parsed exactly as before this milestone -- same fields, same
+        validation, same `ConfigError` messages -- with `connections`/
+        `roles` additionally DERIVED from the result (the canonical LEGACY
+        DEFAULT RESOLUTION when nothing is configured at all).
+      - NEW (`connections`/`roles`): parsed and validated as authored, with
+        `default_analyzer`/`fallback_analyzers` DERIVED from `roles` so
+        every existing runtime consumer of those two fields is unaffected.
+
+    Configuring BOTH styles at once raises `ConfigError` outright -- see
+    that branch below for why this deliberately has no precedence rule.
+    """
+    has_legacy_keys = "default_analyzer" in data or "fallback_analyzers" in data
+    has_new_keys = "connections" in data or "roles" in data
+
+    if has_legacy_keys and has_new_keys:
+        raise ConfigError(
+            "Configuration section 'providers' mixes legacy keys ('default_analyzer'/'fallback_analyzers') "
+            "with new keys ('connections'/'roles'). Configure providers using exactly one style, not both -- "
+            "see config/global.yaml's 'providers' section documentation."
+        )
+
+    if has_new_keys:
+        connections = _parse_connections(data.get("connections", []))
+        roles = _parse_roles(data.get("roles", {}), connections=connections)
+        default_analyzer, fallback_analyzers = _derive_legacy_from_roles(connections, roles)
+        return ProvidersConfig(
+            default_analyzer=default_analyzer,
+            fallback_analyzers=fallback_analyzers,
+            connections=connections,
+            roles=roles,
+        )
+
     defaults = ProvidersConfig()
     default_analyzer = data.get("default_analyzer", defaults.default_analyzer)
     fallback_analyzers = data.get("fallback_analyzers", list(defaults.fallback_analyzers))
@@ -149,9 +602,13 @@ def _providers_from_dict(
                     f"Known providers: {', '.join(sorted(known_providers))}."
                 )
 
+    connections, roles = _derive_connections_and_roles_from_legacy(default_analyzer, tuple(fallback_analyzers))
+
     return ProvidersConfig(
         default_analyzer=default_analyzer,
         fallback_analyzers=tuple(fallback_analyzers),
+        connections=connections,
+        roles=roles,
     )
 
 
