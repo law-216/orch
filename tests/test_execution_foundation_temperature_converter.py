@@ -26,8 +26,9 @@ THREE fixtures are exercised:
        foundation machinery itself is sound; only command-bearing v1
        steps are blocked.
     3. A CURRENT (v2) plan with a `run_tests` step carrying a structured
-       `CommandSpec(argv=["pytest"], cwd=".")` -- the scenario ProjectPlan
-       v2 exists to make execution-ready. This one clears EVERY
+       `CommandSpec(argv=[trusted_python, "-m", "pytest"], cwd=".")` -- the
+       scenario ProjectPlan v2 exists to make execution-ready. This one
+       clears EVERY
        foundation-level check, including command-schema readiness, and
        produces a genuine READY `RunRecord` whose step carries the
        already-validated `CommandSpec` verbatim.
@@ -40,6 +41,7 @@ inert state construction, exactly as this milestone requires.
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -226,7 +228,9 @@ def _v2_plan_data() -> dict:
                 "description": "Run the test suite.",
                 "proposed_action_type": "run_tests",
                 "target_paths": ["tests/test_converter.py"],
-                "command_spec": {"argv": ["pytest"], "cwd": ".", "purpose": "Run the project's pytest suite."},
+                "command_spec": {
+                    "argv": [sys.executable, "-m", "pytest"], "cwd": ".", "purpose": "Run the project's pytest suite."
+                },
                 "rationale": "",
                 "depends_on": ["s3"],
             },
@@ -238,11 +242,14 @@ def _v2_plan_data() -> dict:
 def test_v1_command_bearing_plan_is_not_execution_eligible(
     project_root: Path, registry: ProjectRegistry, monkeypatch
 ):
-    """Planning, plan loading, the fingerprint, and permission
-    classification are all still valid for this plan -- but its
-    `run_tests` step carries a v1 `proposed_command = "pytest"`, which has
-    no execution-safe contract. `ExecutionPreflight` must report the plan
-    ineligible, with a structured code, and `create_run_from_plan` must
+    """Planning/plan-loading/fingerprint are all valid for this plan, but
+    its `run_tests` step carries a v1 `proposed_command = "pytest"`, which
+    has no execution-safe contract -- v1 never carries a structured
+    `command_spec` at all, so `run_tests`'s own validation-before-policy
+    check (see `orch.plan_permissions._classify_run_tests_step`) ALSO
+    denies it outright, independent of (and in addition to) the
+    schema-safety check below. `ExecutionPreflight` must report the plan
+    ineligible, with structured codes, and `create_run_from_plan` must
     refuse it, rather than a READY `RunRecord` being fabricated that a
     future GUI could offer to "Start."
     """
@@ -269,8 +276,12 @@ def test_v1_command_bearing_plan_is_not_execution_eligible(
     routed = run_planning_with_fallback(session, analyzers=[analyzer])
     decisions, persisted = finalize_plan(session, routed)
 
-    # Planning state: valid.
-    assert all(d.outcome == PermissionOutcome.AUTOMATIC for d in decisions)
+    # Planning state: valid, EXCEPT the v1 run_tests step (s3), which is
+    # always denied -- it has no structured command_spec (v1 cannot carry
+    # one), and run_tests's own validation fails closed for that.
+    by_step_id = {d.step_id: d for d in decisions}
+    assert by_step_id["s3"].outcome == PermissionOutcome.DENIED
+    assert all(d.outcome == PermissionOutcome.AUTOMATIC for d in decisions if d.step_id != "s3")
     assert persisted.project_rules == ()
 
     # Plan loading: valid.
@@ -283,18 +294,23 @@ def test_v1_command_bearing_plan_is_not_execution_eligible(
     # --- execution preflight --------------------------------------------
     preflight = compute_execution_preflight(reloaded_plan, project_root)
 
-    # Fingerprint: MATCH. Permissions: all automatic.
+    # Fingerprint: MATCH. Permissions: automatic except the v1 run_tests step.
     assert preflight.fingerprint_comparison == FingerprintComparison.MATCH
     assert preflight.project_identity_matches is True
     assert preflight.project_rules_block_execution is False
-    assert all(p.outcome == PermissionOutcome.AUTOMATIC for p in preflight.current_permissions)
+    by_permission_step = {p.step_id: p for p in preflight.current_permissions}
+    assert by_permission_step["s3"].outcome == PermissionOutcome.DENIED
+    assert all(p.outcome == PermissionOutcome.AUTOMATIC for p in preflight.current_permissions if p.step_id != "s3")
 
-    # BUT: not eligible, specifically because of the v1 command step --
-    # with a structured code a GUI can switch on, not just English text.
+    # BUT: not eligible -- blocked by TWO independent, structured codes:
+    # the v1 command-schema-safety check, AND run_tests's own permission
+    # denial (no structured command_spec is even possible under v1).
     assert preflight.eligible is False
     assert preflight.command_schema_blocks_execution is True
     assert preflight.command_replan_step_ids == ("s3",)
-    assert preflight.blockers[0].code == PreflightBlockerCode.REPLAN_REQUIRED_COMMAND_SCHEMA
+    blocker_codes = {b.code for b in preflight.blockers}
+    assert PreflightBlockerCode.REPLAN_REQUIRED_COMMAND_SCHEMA in blocker_codes
+    assert PreflightBlockerCode.STEP_DENIED in blocker_codes
     assert any(
         "schema v1" in reason and "re-plan" in reason.lower() for reason in preflight.blocking_reasons
     )
@@ -387,11 +403,14 @@ def test_v2_temperature_converter_plan_with_command_spec_is_execution_eligible(
     project_root: Path, registry: ProjectRegistry, monkeypatch
 ):
     """The CURRENT (v2) scenario: a `run_tests` step carrying a structured,
-    validated `CommandSpec(argv=["pytest"], cwd=".")`. This is what
-    ProjectPlan v2 exists to make possible -- every foundation-level check,
-    INCLUDING command-schema readiness, clears, and a genuine READY
-    `RunRecord` is produced whose step carries the already-validated
-    `CommandSpec` verbatim. `pytest` is still never actually run.
+    validated `CommandSpec(argv=[trusted_python, "-m", "pytest"], cwd=".")`
+    -- run_tests requires the trusted interpreter form, never a bare
+    `"pytest"` (see `orch.project_command.validate_test_command_spec`).
+    This is what ProjectPlan v2 exists to make possible -- every
+    foundation-level check, INCLUDING command-schema readiness, clears,
+    and a genuine READY `RunRecord` is produced whose step carries the
+    already-validated `CommandSpec` verbatim. `pytest` is still never
+    actually run.
     """
 
     def _boom(*args, **kwargs):
@@ -448,7 +467,7 @@ def test_v2_temperature_converter_plan_with_command_spec_is_execution_eligible(
 
     s4 = next(s for s in run.steps if s.step_id == "s4")
     assert s4.command_spec is not None
-    assert s4.command_spec.argv == ("pytest",)
+    assert s4.command_spec.argv == (sys.executable, "-m", "pytest")
     assert s4.command_spec.cwd == "."
     assert s4.command_requires_replan is False
 
@@ -462,7 +481,7 @@ def test_v2_temperature_converter_plan_with_command_spec_is_execution_eligible(
     assert saved_path.is_relative_to(orch_dir / "state" / "runs")
     reloaded_run = load_run(orch_dir, run.run_id)
     assert reloaded_run == run
-    assert reloaded_run.steps[3].command_spec.argv == ("pytest",)
+    assert reloaded_run.steps[3].command_spec.argv == (sys.executable, "-m", "pytest")
 
     # --- pytest was never executed, and nothing in src/ or tests/ changed -
     project_files_after = {

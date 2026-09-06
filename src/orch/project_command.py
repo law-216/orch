@@ -79,6 +79,16 @@ def _same_executable(argv0: str, python_executable: str) -> bool:
         return False
 
 
+def is_trusted_python_executable(argv0: str, python_executable: str) -> bool:
+    """Public wrapper around `_same_executable` -- the SAME trusted-
+    interpreter identity rule `run_project_command`/`run_tests` validation
+    already uses, exposed for `orch.verification_requirement`'s required-
+    command matching so that module never re-implements or drifts from
+    this identity check.
+    """
+    return _same_executable(argv0, python_executable)
+
+
 def _module_resolves_in_project(module: str, project_root: Path) -> bool:
     """Fail-closed structural check: does `module` (a dotted path, e.g.
     `"taskflow"` or `"taskflow.cli"`) resolve to a real, non-symlinked
@@ -187,4 +197,64 @@ def validate_project_command_spec(
         return ProjectCommandValidation(False, "Script path must not be a symlink.", dangerous=True)
     if not candidate.is_file():
         return ProjectCommandValidation(False, f"Script '{script}' does not exist in the project.", dangerous=False)
+    return ProjectCommandValidation(True)
+
+
+# Installed Python test-runner modules `run_tests` may launch -- deliberately
+# a small, generic (never project-specific) allowlist, NOT resolved against
+# the project's own source tree (unlike `_module_resolves_in_project`,
+# which `run_project_command` uses): `pytest`/`unittest` are legitimately
+# installed dependencies, not project source.
+_TEST_RUNNER_MODULE_ALLOWLIST: frozenset[str] = frozenset({"pytest", "unittest"})
+
+
+def validate_test_command_spec(
+    spec: CommandSpec, project_root: Path | str, python_executable: str
+) -> ProjectCommandValidation:
+    """Fail-closed validation for the `run_tests` executor action.
+
+    Narrower in purpose than `validate_project_command_spec` but SAME
+    trusted-interpreter identity and project-relative-`cwd` requirements
+    (see module docstring): `run_tests` exists specifically to launch the
+    CURRENT trusted Python interpreter's `pytest`/`unittest` module --
+    installed test runners, never a project-source module -- so, unlike
+    `run_project_command`, this never requires the module to resolve
+    inside the project's own source tree, and never accepts a bare
+    standalone test-runner executable (e.g. a literal `"pytest"` found on
+    `PATH`) as `argv[0]` -- see this milestone's "RUN_TESTS COMMAND
+    FIDELITY": Orch must never depend on a standalone `pytest`
+    installation existing on `PATH` outside the trusted interpreter's own
+    environment.
+    """
+    project_root = Path(project_root).resolve()
+    argv = spec.argv
+    if not argv:
+        return ProjectCommandValidation(False, "Command has no arguments.", dangerous=True)
+
+    try:
+        resolved_cwd = (project_root / spec.cwd).resolve() if spec.cwd != "." else project_root
+    except OSError:
+        return ProjectCommandValidation(False, "Command working directory could not be resolved.", dangerous=True)
+    if not is_path_within_root(project_root, resolved_cwd):
+        return ProjectCommandValidation(False, "Command working directory escapes the project root.", dangerous=True)
+
+    executable = argv[0]
+    if _basename(executable) in _DISALLOWED_EXECUTABLE_BASENAMES:
+        return ProjectCommandValidation(
+            False, f"Executable '{executable}' is not an approved test-runner executable.", dangerous=True
+        )
+    if not _same_executable(executable, python_executable):
+        return ProjectCommandValidation(
+            False,
+            f"Executable '{executable}' is not the trusted Python interpreter Orch is using -- run_tests must "
+            "never depend on a standalone test-runner executable found on PATH.",
+            dangerous=False,
+        )
+
+    rest = argv[1:]
+    if len(rest) < 2 or rest[0] != "-m" or rest[1] not in _TEST_RUNNER_MODULE_ALLOWLIST:
+        allowed = ", ".join(sorted(_TEST_RUNNER_MODULE_ALLOWLIST))
+        return ProjectCommandValidation(
+            False, f"run_tests requires '-m MODULE' where MODULE is one of: {allowed}.", dangerous=False,
+        )
     return ProjectCommandValidation(True)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,9 @@ from orch.project_profile import build_project_profile
 from orch.project_registry import ProjectRegistry
 from orch.providers.base import AnalysisRequest, AnalysisResponse, PlanRequest, PlanResponse, ProjectAnalyzer, ProviderAvailability, ProviderStatus, ReconciliationRequest
 from orch.snapshot_fingerprint import FingerprintComparison
+
+
+PYTHON = sys.executable
 
 
 @pytest.fixture
@@ -421,7 +425,7 @@ def test_merge_with_no_historical_counterpart_keeps_current():
 # ---------------------------------------------------------------------------
 
 
-def _v1_plan_with_command_step(goal: str, command: str) -> dict:
+def _v1_plan_with_command_step(goal: str, command: str, *, action_type: str = "run_tests") -> dict:
     return {
         "summary": "Run the tests.",
         "steps": [
@@ -439,7 +443,7 @@ def _v1_plan_with_command_step(goal: str, command: str) -> dict:
                 "step_id": "s2",
                 "title": "Run pytest",
                 "description": "Run the test suite.",
-                "proposed_action_type": "run_tests",
+                "proposed_action_type": action_type,
                 "target_paths": [],
                 "proposed_command": command,
                 "rationale": "",
@@ -449,10 +453,12 @@ def _v1_plan_with_command_step(goal: str, command: str) -> dict:
     }
 
 
-def _build_persisted_plan_with_v1_command(project_root: Path, registry: ProjectRegistry, *, command: str):
+def _build_persisted_plan_with_v1_command(
+    project_root: Path, registry: ProjectRegistry, *, command: str, action_type: str = "run_tests"
+):
     _initialize(project_root, registry)
     session = prepare_planning_session(project_root, "Run the test suite.")
-    plan = parse_project_plan_v1(_v1_plan_with_command_step(session.goal, command), goal=session.goal)
+    plan = parse_project_plan_v1(_v1_plan_with_command_step(session.goal, command, action_type=action_type), goal=session.goal)
     analyzer = _ScriptedPlanAnalyzer(
         "claude", [PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")]
     )
@@ -476,7 +482,14 @@ def test_simple_looking_v1_command_still_blocks_eligibility(
     assert preflight.eligible is False
     assert preflight.command_schema_blocks_execution is True
     assert preflight.command_replan_step_ids == ("s2",)
-    assert preflight.blockers[0].code == PreflightBlockerCode.REPLAN_REQUIRED_COMMAND_SCHEMA
+    # A v1 `run_tests` step is ALSO always permission-DENIED (V1 never
+    # carries a structured `command_spec` at all -- see
+    # `orch.plan_permissions._classify_run_tests_step`'s fail-closed
+    # branch), so this is blocked by TWO independent, legitimate checks;
+    # assert membership, not a specific order.
+    blocker_codes = {b.code for b in preflight.blockers}
+    assert PreflightBlockerCode.REPLAN_REQUIRED_COMMAND_SCHEMA in blocker_codes
+    assert PreflightBlockerCode.STEP_DENIED in blocker_codes
 
 
 def test_shell_metacharacter_v1_command_is_treated_identically_to_simple_one(
@@ -529,12 +542,21 @@ def test_permissions_can_still_be_all_automatic_while_command_blocks_eligibility
 ):
     """Permission classification and command-schema safety are independent
     checks -- a plan can pass permissions cleanly and still be ineligible.
+
+    Uses `run_build` (never `run_tests`/`run_project_command`) -- those two
+    get their own validation-before-policy pre-check (see
+    `orch.plan_permissions`), so a v1 step of either NEVER classifies
+    automatic (no structured `command_spec` is even possible under v1).
+    `run_build` has no such special-casing, so it stays automatic purely
+    from its action-type baseline while the v1 command-schema-safety check
+    still (separately) blocks eligibility.
     """
-    persisted = _build_persisted_plan_with_v1_command(project_root, registry, command="pytest")
+    persisted = _build_persisted_plan_with_v1_command(project_root, registry, command="pytest", action_type="run_build")
 
     preflight = compute_execution_preflight(persisted, project_root)
 
     assert all(p.outcome == PermissionOutcome.AUTOMATIC for p in preflight.current_permissions)
+    assert preflight.command_schema_blocks_execution is True
     assert preflight.fingerprint_comparison == FingerprintComparison.MATCH
     assert preflight.project_identity_matches is True
     assert preflight.project_rules_block_execution is False
@@ -580,7 +602,7 @@ def _v2_plan_with_command_step(goal: str, *, cwd: str = ".") -> dict:
                 "description": "Run the test suite.",
                 "proposed_action_type": "run_tests",
                 "target_paths": [],
-                "command_spec": {"argv": ["pytest"], "cwd": cwd, "purpose": "Run the test suite."},
+                "command_spec": {"argv": [PYTHON, "-m", "pytest"], "cwd": cwd, "purpose": "Run the test suite."},
                 "rationale": "",
                 "depends_on": ["s1"],
             },
@@ -611,7 +633,7 @@ def test_v2_command_bearing_step_with_safe_cwd_is_eligible(project_root: Path, r
     assert preflight.eligible is True
     s2 = next(s for s in persisted.plan.steps if s.step_id == "s2")
     assert s2.command_spec is not None
-    assert s2.command_spec.argv == ("pytest",)
+    assert s2.command_spec.argv == (PYTHON, "-m", "pytest")
 
 
 def test_v2_command_bearing_step_with_subdirectory_cwd_is_eligible(
@@ -649,7 +671,14 @@ def test_v2_command_cwd_escaping_via_junction_is_blocked(project_root: Path, reg
     assert preflight.command_cwd_blocks_execution is True
     assert preflight.command_cwd_escape_step_ids == ("s2",)
     assert preflight.eligible is False
-    assert preflight.blockers[0].code == PreflightBlockerCode.COMMAND_CWD_ESCAPES_PROJECT
+    # The escaping cwd is ALSO caught directly by `run_tests`'s own
+    # validation (`orch.project_command.validate_test_command_spec`,
+    # mirroring `run_project_command`'s identical cwd check) -- so this is
+    # blocked by two independent, legitimate mechanisms; assert
+    # membership, not a specific order.
+    blocker_codes = {b.code for b in preflight.blockers}
+    assert PreflightBlockerCode.COMMAND_CWD_ESCAPES_PROJECT in blocker_codes
+    assert PreflightBlockerCode.STEP_DENIED in blocker_codes
 
 
 def test_v2_plan_permissions_all_automatic_and_command_ready_together(

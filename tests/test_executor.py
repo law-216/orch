@@ -209,7 +209,7 @@ def _persist_additional_plan(project_root: Path, plan_dict: dict, *, use_v1: boo
 
 def test_success_full_run_applies_change_and_runs_command(project_root: Path, registry: ProjectRegistry):
     persisted = _persist_plan(
-        project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "import sys; sys.exit(0)"))
+        project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version"))
     )
     change_set = ChangeSet(
         step_id="s2",
@@ -243,7 +243,7 @@ def test_success_full_run_applies_change_and_runs_command(project_root: Path, re
     command_step = next(s for s in run.steps if s.step_id == "s3")
     assert command_step.command_result is not None
     assert command_step.command_result.return_code == 0
-    assert list(command_step.command_result.argv) == [PYTHON, "-c", "import sys; sys.exit(0)"]
+    assert list(command_step.command_result.argv) == [PYTHON, "-m", "pytest", "--version"]
 
     # The RunRecord was actually persisted, not just returned in memory.
     from orch.project_loader import load_initialized_project
@@ -261,7 +261,7 @@ def test_success_full_run_applies_change_and_runs_command(project_root: Path, re
 def test_failure_rolls_back_edit_when_command_fails(project_root: Path, registry: ProjectRegistry):
     original_test_content = (project_root / "tests" / "test_converter.py").read_text()
     persisted = _persist_plan(
-        project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "import sys; sys.exit(1)"))
+        project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--not-a-real-flag-xyz"))
     )
     change_set = ChangeSet(
         step_id="s2",
@@ -281,7 +281,10 @@ def test_failure_rolls_back_edit_when_command_fails(project_root: Path, registry
     command_step = next(s for s in run.steps if s.step_id == "s3")
     assert command_step.status == StepStatus.RUNNING or command_step.status == StepStatus.FAILED
     assert command_step.command_result is not None
-    assert command_step.command_result.return_code == 1
+    # An unrecognized pytest CLI flag is a usage error (pytest's own exit
+    # code 4), not a test failure (1) -- either way, non-zero is what
+    # triggers this test's rollback-on-command-failure behavior.
+    assert command_step.command_result.return_code != 0
 
     # Unrelated file untouched.
     assert (project_root / "src" / "converter.py").read_text() == "def fahrenheit_to_celsius(v):\n    return (v - 32) * 5 / 9\n"
@@ -295,7 +298,7 @@ def test_failure_rolls_back_edit_when_command_fails(project_root: Path, registry
 def test_invalid_change_set_rejected_before_mutation(project_root: Path, registry: ProjectRegistry):
     original_src = (project_root / "src" / "converter.py").read_text()
     original_test = (project_root / "tests" / "test_converter.py").read_text()
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
 
     # Provider proposes editing src/converter.py, but the PlanStep only allows tests/test_converter.py.
     bad_change_set = ChangeSet(
@@ -325,7 +328,7 @@ def test_invalid_change_set_rejected_before_mutation(project_root: Path, registr
 def test_external_change_between_steps_stops_execution_without_applying_provider_output(
     project_root: Path, registry: ProjectRegistry, monkeypatch: pytest.MonkeyPatch
 ):
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
 
     original_read_step = executor_mod._execute_read_step
     external_file = project_root / "external_change.txt"
@@ -374,7 +377,7 @@ def test_project_change_during_provider_call_discards_the_returned_change_set(
     POST-provider drift and never apply that ChangeSet, regardless of how
     valid it looks.
     """
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     original_test_content = (project_root / "tests" / "test_converter.py").read_text()
     external_file = project_root / "external_change_during_call.txt"
 
@@ -426,7 +429,7 @@ def test_backup_and_run_record_are_durably_saved_before_the_file_write(
     from orch.project_loader import load_initialized_project
     from orch.run_loader import list_runs
 
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     original_test_content = (project_root / "tests" / "test_converter.py").read_text()
 
     change_set = ChangeSet(
@@ -470,7 +473,7 @@ def test_partial_application_status_is_accurately_represented_end_to_end(
     project_root: Path, registry: ProjectRegistry
 ):
     (project_root / "tests" / "other_dir").mkdir()
-    plan_dict = _plan_dict(command_argv=(PYTHON, "-c", "pass"))
+    plan_dict = _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version"))
     plan_dict["steps"][1]["target_paths"] = ["tests/test_converter.py", "tests/other_dir"]
     persisted = _persist_plan(project_root, registry, plan_dict)
 
@@ -504,7 +507,7 @@ def test_partial_application_status_is_accurately_represented_end_to_end(
 
 def test_partial_apply_failure_rolls_back_only_the_applied_file(project_root: Path, registry: ProjectRegistry):
     (project_root / "tests" / "other_dir").mkdir()  # will collide with a proposed "edit" of the same path
-    plan_dict = _plan_dict(command_argv=(PYTHON, "-c", "pass"))
+    plan_dict = _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version"))
     plan_dict["steps"][1]["target_paths"] = ["tests/test_converter.py", "tests/other_dir"]
     persisted = _persist_plan(project_root, registry, plan_dict)
 
@@ -535,7 +538,7 @@ def test_partial_apply_failure_rolls_back_only_the_applied_file(project_root: Pa
 def test_keyboard_interrupt_during_command_step_rolls_back_and_cancels(
     project_root: Path, registry: ProjectRegistry, monkeypatch: pytest.MonkeyPatch
 ):
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     original_test_content = (project_root / "tests" / "test_converter.py").read_text()
 
     def _raise_keyboard_interrupt(*args, **kwargs):
@@ -755,7 +758,7 @@ def test_v1_plan_cannot_start(project_root: Path, registry: ProjectRegistry):
 
 
 def test_run_command_action_type_cannot_start(project_root: Path, registry: ProjectRegistry):
-    plan_dict = _plan_dict(command_argv=(PYTHON, "-c", "pass"))
+    plan_dict = _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version"))
     plan_dict["steps"][2]["proposed_action_type"] = "run_command"
     persisted = _persist_plan(project_root, registry, plan_dict)
 
@@ -798,7 +801,7 @@ def test_approval_required_step_pauses_run_instead_of_refusing_start(project_roo
     from orch.approval_model import ApprovalStatus
     from orch.run_model import StepStatus
 
-    plan_dict = _plan_dict(command_argv=(PYTHON, "-c", "pass"))
+    plan_dict = _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version"))
     plan_dict["steps"][1]["target_paths"] = ["../outside.txt"]
     persisted = _persist_plan(project_root, registry, plan_dict)
     generator = _ScriptedChangeGenerator([])  # would raise if ever called -- s2 never executes
@@ -835,7 +838,7 @@ def test_approval_required_step_pauses_run_instead_of_refusing_start(project_roo
 
 
 def test_denied_step_cannot_start(project_root: Path, registry: ProjectRegistry):
-    plan_dict = _plan_dict(command_argv=(PYTHON, "-c", "pass"))
+    plan_dict = _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version"))
     persisted = _persist_plan(project_root, registry, plan_dict)
     engine = PermissionEngine(project_root, always_deny=frozenset({ActionType.EDIT_FILE}))
 
@@ -851,7 +854,7 @@ def test_unresolved_plan_questions_cannot_start(project_root: Path, registry: Pr
     persisted = _persist_plan(
         project_root,
         registry,
-        _plan_dict(command_argv=(PYTHON, "-c", "pass"), questions=["Should this handle negative temperatures?"]),
+        _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version"), questions=["Should this handle negative temperatures?"]),
     )
     generator = _ScriptedChangeGenerator([])  # would raise AssertionError if ever called
 
@@ -875,7 +878,7 @@ def test_unresolved_plan_questions_cannot_start(project_root: Path, registry: Pr
 
 
 def test_self_repository_mutation_cannot_start(project_root: Path, registry: ProjectRegistry, monkeypatch: pytest.MonkeyPatch):
-    plan_dict = _plan_dict(command_argv=(PYTHON, "-c", "pass"))
+    plan_dict = _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version"))
     persisted = _persist_plan(project_root, registry, plan_dict)
     monkeypatch.setattr(executor_mod, "is_orch_source_repository", lambda root: True)
 
@@ -928,7 +931,7 @@ def test_lock_acquired_and_released_on_successful_run(project_root: Path, regist
     from orch.execution_lock import read_execution_lock
     from orch.project_loader import load_initialized_project
 
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     change_set = ChangeSet(
         step_id="s2",
         changes=(FileChange(operation=FileChangeOperation.EDIT, relative_path="tests/test_converter.py", new_content=_real_test_content()),),
@@ -947,7 +950,7 @@ def test_lock_released_after_failed_and_rolled_back_run(project_root: Path, regi
     from orch.project_loader import load_initialized_project
 
     persisted = _persist_plan(
-        project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "import sys; sys.exit(1)"))
+        project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--not-a-real-flag-xyz"))
     )
     change_set = ChangeSet(
         step_id="s2",
@@ -966,7 +969,7 @@ def test_lock_released_after_cancellation(project_root: Path, registry: ProjectR
     from orch.execution_lock import read_execution_lock
     from orch.project_loader import load_initialized_project
 
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
 
     def _raise_keyboard_interrupt(*args, **kwargs):
         raise KeyboardInterrupt
@@ -998,7 +1001,7 @@ def test_second_start_refused_while_first_holds_the_lock(project_root: Path, reg
     from orch.project_loader import load_initialized_project
     from orch.run_loader import list_runs
 
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
 
     monkeypatch.setattr(executor_mod, "release_execution_lock", lambda *a, **k: None)
 
@@ -1018,7 +1021,7 @@ def test_second_start_refused_while_first_holds_the_lock(project_root: Path, reg
     # (so it is otherwise fully execution-eligible -- fingerprint matches
     # what is on disk right now) -- isolating the refusal under test to the
     # execution lock itself, not an unrelated stale-fingerprint refusal.
-    second_persisted = _persist_additional_plan(project_root, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    second_persisted = _persist_additional_plan(project_root, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
 
     second_generator = _ScriptedChangeGenerator([])  # would raise if ever called
     second_outcome = start_run(project_root, second_persisted.plan_id, change_generators=[second_generator])
@@ -1044,7 +1047,7 @@ def test_run_record_and_lock_both_exist_before_any_mutation(project_root: Path, 
     from orch.project_loader import load_initialized_project
     from orch.run_loader import list_runs
 
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     checked: dict[str, bool] = {"done": False}
 
     real_apply = executor_mod.apply_prepared_change_set
@@ -1088,7 +1091,7 @@ def test_incomplete_rollback_keeps_execution_lock_held_and_blocks_new_start(
     from orch.run_loader import list_runs
 
     persisted = _persist_plan(
-        project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "import sys; sys.exit(1)"))
+        project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--not-a-real-flag-xyz"))
     )
     change_set = ChangeSet(
         step_id="s2",
@@ -1120,7 +1123,7 @@ def test_incomplete_rollback_keeps_execution_lock_held_and_blocks_new_start(
     assert held_lock.run_id == run.run_id
 
     # A subsequent `orch start` must refuse BEFORE any provider call or mutation.
-    second_persisted = _persist_additional_plan(project_root, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    second_persisted = _persist_additional_plan(project_root, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     second_generator = _ScriptedChangeGenerator([])  # would raise if ever called
     second_outcome = start_run(project_root, second_persisted.plan_id, change_generators=[second_generator])
 
@@ -1136,7 +1139,7 @@ def test_incomplete_rollback_after_cancellation_also_keeps_lock_held(
     from orch.execution_lock import read_execution_lock
     from orch.project_loader import load_initialized_project
 
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
 
     def _raise_keyboard_interrupt(*args, **kwargs):
         raise KeyboardInterrupt
@@ -1182,7 +1185,7 @@ def test_run_record_persistence_failure_before_execution_releases_the_lock(
     from orch.project_loader import load_initialized_project
     from orch.run_loader import list_runs
 
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
 
     call_count = {"n": 0}
 
@@ -1230,7 +1233,7 @@ def test_run_record_persistence_failure_on_running_transition_also_releases_the_
     from orch.project_loader import load_initialized_project
     from orch.run_loader import list_runs
 
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
 
     real_save_run = executor_mod.save_run
     call_count = {"n": 0}
@@ -1265,7 +1268,7 @@ def test_start_run_without_run_id_still_generates_its_own(project_root: Path, re
     """Plain `orch start` (no `run_id` kwarg) is unchanged: it still
     generates its own fresh ID and runs to completion normally.
     """
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     generator = _ScriptedChangeGenerator([_success(_edit_change_set_for_persisted())])
 
     outcome = start_run(project_root, persisted.plan_id, change_generators=[generator])
@@ -1275,7 +1278,7 @@ def test_start_run_without_run_id_still_generates_its_own(project_root: Path, re
 
 
 def test_start_run_honors_caller_supplied_run_id(project_root: Path, registry: ProjectRegistry):
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     generator = _ScriptedChangeGenerator([_success(_edit_change_set_for_persisted())])
 
     outcome = start_run(project_root, persisted.plan_id, run_id="caller-reserved-run-id", change_generators=[generator])
@@ -1294,7 +1297,7 @@ def test_start_run_refuses_to_overwrite_an_existing_run_id(project_root: Path, r
     replace whatever might already exist under that exact ID -- see
     `StartRefusalCode.RUN_ID_ALREADY_EXISTS`.
     """
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     generator = _ScriptedChangeGenerator([_success(_edit_change_set_for_persisted())])
 
     first = start_run(project_root, persisted.plan_id, run_id="reused-run-id", change_generators=[generator])
@@ -1307,7 +1310,7 @@ def test_start_run_refuses_to_overwrite_an_existing_run_id(project_root: Path, r
     original = load_run(loaded.orch_dir, "reused-run-id")
 
     # Plan a second time so there is something new to (refuse to) execute.
-    second_persisted = _persist_additional_plan(project_root, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    second_persisted = _persist_additional_plan(project_root, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     second_generator = _ScriptedChangeGenerator([])  # would raise if ever called -- refused before any generation
 
     second = start_run(project_root, second_persisted.plan_id, run_id="reused-run-id", change_generators=[second_generator])
@@ -1321,7 +1324,7 @@ def test_start_run_refuses_to_overwrite_an_existing_run_id(project_root: Path, r
 
 
 def test_start_run_rejects_an_unsafe_caller_supplied_run_id(project_root: Path, registry: ProjectRegistry):
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     generator = _ScriptedChangeGenerator([])  # would raise if ever called -- refused before any generation
 
     outcome = start_run(project_root, persisted.plan_id, run_id="../escape", change_generators=[generator])

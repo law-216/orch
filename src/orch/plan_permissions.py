@@ -46,7 +46,7 @@ from orch.command_spec import CommandSpec
 from orch.errors import PlanStateCorruptionError
 from orch.permissions import ActionContext, ActionType, PermissionEngine, PermissionOutcome
 from orch.plan_model import PlanStep, ProjectPlan
-from orch.project_command import validate_project_command_spec
+from orch.project_command import validate_project_command_spec, validate_test_command_spec
 
 _OUTCOME_SEVERITY: dict[PermissionOutcome, int] = {
     PermissionOutcome.AUTOMATIC: 0,
@@ -256,6 +256,42 @@ def _classify_run_project_command_step(step: PlanStep, engine: PermissionEngine)
     )
 
 
+def _classify_run_tests_step(step: PlanStep, engine: PermissionEngine) -> PlanStepPermission:
+    """`run_tests` gets the SAME validation-before-policy treatment as
+    `run_project_command` (see `_classify_run_project_command_step`'s
+    docstring) -- previously `run_tests` had NO argv validation at all and
+    fell straight through to `DEFAULT_ACTION_POLICY`'s blanket `AUTOMATIC`
+    regardless of what command the worker proposed (see this milestone's
+    "RUN_TESTS COMMAND FIDELITY", the root cause of a live Final
+    Verification stage never being able to reliably run the project's
+    pytest suite). A proposal that fails validation is NEVER `AUTOMATIC`,
+    no matter what the default policy says.
+    """
+    if step.command_spec is None:
+        # Unreachable via any current schema version (see
+        # `_classify_run_project_command_step`'s identical note) -- fail
+        # closed rather than assume.
+        return PlanStepPermission(
+            step_id=step.step_id, action_type=step.proposed_action_type.value, outcome=PermissionOutcome.DENIED,
+            reason="A run_tests step has no command_spec.", target_path=None, target_permissions=(),
+        )
+
+    validation = validate_test_command_spec(step.command_spec, engine.project_root, sys.executable)
+    if not validation.ok:
+        outcome = PermissionOutcome.DENIED if validation.dangerous else PermissionOutcome.HUMAN_APPROVAL_REQUIRED
+        return PlanStepPermission(
+            step_id=step.step_id, action_type=step.proposed_action_type.value, outcome=outcome,
+            reason=f"run_tests failed validation: {validation.reason}", target_path=None, target_permissions=(),
+        )
+
+    context = ActionContext(action_type=step.proposed_action_type, description=step.title)
+    decision = engine.evaluate(context)
+    return PlanStepPermission(
+        step_id=step.step_id, action_type=step.proposed_action_type.value, outcome=decision.outcome,
+        reason=decision.reason, target_path=None, target_permissions=(),
+    )
+
+
 def classify_plan_step(step: PlanStep, engine: PermissionEngine) -> PlanStepPermission:
     """Classify a single `PlanStep` using Orch's `PermissionEngine`.
 
@@ -281,6 +317,9 @@ def classify_plan_step(step: PlanStep, engine: PermissionEngine) -> PlanStepPerm
     """
     if step.proposed_action_type == ActionType.RUN_PROJECT_COMMAND:
         return _classify_run_project_command_step(step, engine)
+
+    if step.proposed_action_type == ActionType.RUN_TESTS:
+        return _classify_run_tests_step(step, engine)
 
     if not step.target_paths:
         context = ActionContext(action_type=step.proposed_action_type, description=step.title)

@@ -22,6 +22,13 @@ from orch.run_model import CommandResult
 _COUNT_RE = re.compile(r"(?P<count>\d+)\s+(?P<label>passed|failed|skipped|error(?:s)?|xfailed|xpassed)\b")
 _NO_TESTS_RE = re.compile(r"\bno tests ran\b", re.IGNORECASE)
 _COLLECTION_ERROR_RE = re.compile(r"\berror(?:s)? during collection\b|\bcollected 0 items? / \d+ error", re.IGNORECASE)
+# `pytest-subtests` reports its own separate "N subtests passed"/"N subtests
+# failed" clause alongside the ordinary pytest summary (e.g. "9 passed, 48
+# subtests passed in 0.65s") -- NOT counted by `_COUNT_RE` (that pattern
+# requires the label immediately after the count; "subtests" sits between
+# them here), so it needs its own bounded pattern. Best-effort, like the
+# rest of this module: absent when not present, never required.
+_SUBTESTS_RE = re.compile(r"(?P<count>\d+)\s+subtests?\s+(?P<label>passed|failed)\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -38,10 +45,17 @@ class TestResultSummary:
     errors: int = 0
     collection_error: bool = False
     raw_summary_line: str = ""
+    # `pytest-subtests` counts, when present in the SAME summary line --
+    # see `_SUBTESTS_RE`. Zero (not None) when absent, like every other
+    # count field here; never affects `all_passed` on its own (a subtest
+    # failure already surfaces as an ordinary `failed` count on the
+    # containing test).
+    subtests_passed: int = 0
+    subtests_failed: int = 0
 
     @property
     def all_passed(self) -> bool:
-        return self.failed == 0 and self.errors == 0 and not self.collection_error
+        return self.failed == 0 and self.errors == 0 and self.subtests_failed == 0 and not self.collection_error
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -51,6 +65,8 @@ class TestResultSummary:
             "errors": self.errors,
             "collection_error": self.collection_error,
             "raw_summary_line": self.raw_summary_line,
+            "subtests_passed": self.subtests_passed,
+            "subtests_failed": self.subtests_failed,
         }
 
 
@@ -91,9 +107,16 @@ def extract_test_summary(result: CommandResult) -> "TestResultSummary | None":
                 counts["errors"] += count
             # xfailed/xpassed are intentionally not counted -- neither a
             # plain pass nor fail signal on their own.
+        subtests_passed = 0
+        subtests_failed = 0
+        for sm in _SUBTESTS_RE.finditer(line):
+            if sm.group("label").lower() == "passed":
+                subtests_passed += int(sm.group("count"))
+            else:
+                subtests_failed += int(sm.group("count"))
         return TestResultSummary(
             passed=counts["passed"], failed=counts["failed"], skipped=counts["skipped"], errors=counts["errors"],
-            raw_summary_line=line.strip(),
+            raw_summary_line=line.strip(), subtests_passed=subtests_passed, subtests_failed=subtests_failed,
         )
 
     return None

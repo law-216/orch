@@ -104,20 +104,80 @@ class RoadmapStatus(str, Enum):
         """A single-word, GUI-renderable reason this status isn't
         automatically progressing -- `None` for `RUNNING`/`PROJECT_COMPLETE`/
         `TOTAL_ITERATION_LIMIT_REACHED` (resumable with a raised budget, not
-        really "blocked"). The ONE source of truth for this mapping --
-        `orch.roadmap_orchestrator.RoadmapRunView.blockers` (needs a full
-        `describe_roadmap_run` view) and a bare `RoadmapRunState.status`
-        (cheap, e.g. for a project list page) both read this property
-        rather than each defining their own copy of the mapping.
+        really "blocked"). The ONE source of truth for every status EXCEPT
+        `STAGE_FAILED`, which this enum alone cannot sub-classify -- see
+        `classify_stage_failure_blocker` below, which BOTH a bare
+        `RoadmapRunState.status` caller (cheap, e.g. a project list page --
+        see `orch.api.schemas.roadmap_run_summary_from_state`) and a full
+        `describe_roadmap_run` view (`orch.roadmap_orchestrator.RoadmapRunView.blockers`)
+        use for that one status. Deliberately returns `None` (not a guessed
+        default) for `STAGE_FAILED` here -- see this milestone's "BLOCKER
+        CLASSIFICATION": `STAGE_FAILED` collapses several genuinely distinct
+        `OrchestrationStatus` causes (a real provider outage, an execution
+        failure, an incomplete rollback, a manager `cannot_proceed` verdict),
+        and this enum alone has no access to which one actually happened --
+        guessing "provider" here (the pre-existing behavior) mislabeled a
+        real live `cannot_proceed`/missing-verification-evidence case as a
+        provider issue.
         """
         return {
             RoadmapStatus.STAGE_BLOCKED: "capability",
             RoadmapStatus.STAGE_BLOCKED_CONVERGENCE: "convergence",
-            RoadmapStatus.STAGE_FAILED: "provider",
             RoadmapStatus.WAITING_FOR_APPROVAL: "approval",
             RoadmapStatus.WAITING_FOR_PROVIDER: "provider",
             RoadmapStatus.AWAITING_HUMAN_INPUT: "human",
         }.get(self)
+
+
+# Sub-classification of a `STAGE_FAILED` `RoadmapStatus` from the real
+# `orch.orchestration_session.OrchestrationStatus` value that ended the
+# stage's active attempt (`StageAttempt.ended_status`) -- NEVER inferred
+# from the coarse `STAGE_FAILED` bucket alone, and never from the
+# manager's own free-text `reason`. See `classify_stage_failure_blocker`.
+_ENDED_STATUS_BLOCKER: dict[str, str] = {
+    "manager_provider_failed": "provider",
+    "worker_provider_failed": "provider",
+    "execution_failed": "execution",
+    "rollback_incomplete": "rollback",
+}
+
+# The GUI-renderable blocker value for a `cannot_proceed`/`manager_decision_invalid`/
+# `duplicate_task_detected` ended attempt with no structured evidence of a
+# MORE specific cause (see `classify_stage_failure_blocker`'s `verification_gap`
+# parameter) -- deliberately NOT "provider": a generic manager `cannot_proceed`
+# is not a provider failure and must never be presented as one.
+MANAGER_CANNOT_PROCEED_BLOCKER = "manager_cannot_proceed"
+
+# The GUI-renderable blocker value for a `cannot_proceed` ended attempt where
+# Orch itself has STRUCTURED evidence (never a guess from the status string
+# or the manager's free-text reason) that the stage had an unmet
+# `orch.worker_task.WorkerTask.required_commands` entry -- see
+# `classify_stage_failure_blocker`.
+VERIFICATION_BLOCKER = "verification"
+
+
+def classify_stage_failure_blocker(ended_status: str, *, verification_gap: bool = False) -> str:
+    """Structured, GUI-renderable sub-classification of a `STAGE_FAILED`
+    `RoadmapStatus`, from the real `OrchestrationStatus` value that ended
+    the stage's active attempt.
+
+    `verification_gap`, when `True`, must come from a caller that actually
+    checked Orch's OWN observed evidence against the stage's delegated
+    `WorkerTask.required_commands` (see
+    `orch.roadmap_orchestrator.RoadmapRunView.blockers`) -- NEVER inferred
+    merely from `ended_status == "cannot_proceed"` and NEVER from the
+    manager's own free-text reason. A caller with only the bare
+    `RoadmapRunState` (no per-stage evidence loaded -- e.g. a project list
+    page) always passes the default `False`, so it never falsely claims
+    "verification" without supporting evidence; a generic `cannot_proceed`
+    (or `manager_decision_invalid`/`duplicate_task_detected`, which have no
+    more specific bucket of their own) then classifies as
+    `MANAGER_CANNOT_PROCEED_BLOCKER` -- a clean, provider-independent label,
+    never "provider".
+    """
+    if ended_status == "cannot_proceed" and verification_gap:
+        return VERIFICATION_BLOCKER
+    return _ENDED_STATUS_BLOCKER.get(ended_status, MANAGER_CANNOT_PROCEED_BLOCKER)
 
 
 class StageStatus(str, Enum):
@@ -235,15 +295,20 @@ _STAGE_RUN_RECORD_ALLOWED_KEYS: frozenset[str] = frozenset(
 class StageRunRecord:
     """Durable runtime record for ONE roadmap stage. See module docstring.
 
-    `evidence_summary` is `None` until this stage reaches `COMPLETE` (set
-    exactly once, by `orch.roadmap_orchestrator._advance_stage`, from that
-    stage's final attempt's `orch.orchestration_evidence.OrchestrationEvidence`
-    snapshot -- see `orch.stage_evidence.StageEvidenceSummary`). Purely
-    additive: a stage run record persisted before this milestone simply has
-    no `"evidence_summary"` key on disk, which parses as `None` here --
-    no schema-version bump needed for this field (mirrors
-    `orch.run_model.FileChangeRecord.content_changed`'s identical
-    backward-compatible pattern).
+    `evidence_summary` is `None` until this stage's CURRENT attempt ends --
+    set exactly once per ended attempt, by
+    `orch.roadmap_orchestrator._advance_stage`, from that attempt's
+    `orch.orchestration_evidence.OrchestrationEvidence` snapshot (see
+    `orch.stage_evidence.StageEvidenceSummary`). Set on EVERY terminal
+    outcome (`COMPLETE`, `BLOCKED`/`BLOCKED_CONVERGENCE`, `FAILED`
+    including `cannot_proceed`), not only `COMPLETE` -- see this
+    milestone's "VERIFICATION EVIDENCE": a `cannot_proceed` stage still had
+    Orch observe real evidence, which must remain inspectable regardless
+    of the manager's decision. Purely additive: a stage run record
+    persisted before this milestone simply has no `"evidence_summary"` key
+    on disk, which parses as `None` here -- no schema-version bump needed
+    for this field (mirrors `orch.run_model.FileChangeRecord.content_changed`'s
+    identical backward-compatible pattern).
     """
 
     stage_id: str

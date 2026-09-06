@@ -26,7 +26,7 @@ from orch.project_registry import RegisteredProject
 from orch.provider_status import ProviderStatusInfo
 from orch.roadmap_model import RoadmapDefinition, RoadmapStage, RoadmapValidationResult
 from orch.roadmap_orchestrator import RoadmapRunView, StageView
-from orch.roadmap_state import RoadmapRunState, StageAttempt, StageRunRecord
+from orch.roadmap_state import RoadmapRunState, RoadmapStatus, StageAttempt, StageRunRecord, classify_stage_failure_blocker
 from orch.run_model import RunRecord
 
 # ---------------------------------------------------------------------------
@@ -56,6 +56,19 @@ def roadmap_run_summary_from_state(state: RoadmapRunState) -> RoadmapRunSummary:
     current = state.current_stage
     complete, total = _stage_progress(state)
     blocker = state.status.blocker
+    if state.status == RoadmapStatus.STAGE_FAILED:
+        # `RoadmapStatus.blocker` alone cannot sub-classify `STAGE_FAILED`
+        # (see that property's docstring) -- `ended_status` is a plain
+        # field already on the bare `RoadmapRunState` (no per-stage
+        # session/evidence loading needed), so this shallow, cheap path can
+        # still distinguish provider/execution/rollback/generic causes.
+        # `verification_gap` is never computed here (that requires loading
+        # the stage's evidence -- see `orch.roadmap_orchestrator.RoadmapRunView.blockers`
+        # for the rich path that does), so a generic `cannot_proceed` here
+        # always classifies as the provider-independent
+        # `MANAGER_CANNOT_PROCEED_BLOCKER`, never falsely "verification".
+        ended_status = current.attempts[-1].ended_status if current.attempts else ""
+        blocker = classify_stage_failure_blocker(ended_status)
     return RoadmapRunSummary(
         roadmap_run_id=state.roadmap_run_id,
         roadmap_name=state.roadmap_name,

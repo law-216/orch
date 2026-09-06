@@ -397,10 +397,15 @@ COMMAND_SPEC RULES (applies whenever "command_spec" is non-null):
   by you or by Orch, regardless of what "command_spec" contains.
 - It must be a JSON object with EXACTLY these fields:
     "argv" (array of strings, required, non-empty): the command as a plain
-      ARGUMENT VECTOR -- e.g. ["pytest", "-q"] or ["python", "-m", "pytest",
-      "-q"]. This is NOT shell text. Each array entry is one literal
-      argument passed directly to the program; nothing in any entry is
-      ever interpreted by a shell.
+      ARGUMENT VECTOR -- e.g. ["python", "-m", "pytest", "-q"]. This is NOT
+      shell text. Each array entry is one literal argument passed directly
+      to the program; nothing in any entry is ever interpreted by a shell.
+      For "run_tests"/"run_project_command", argv[0] MUST be the trusted
+      current Python interpreter (a bare "python"/"python3" that resolves
+      to it is accepted; a standalone executable name like "pytest" or
+      "npm" is NEVER accepted, even if one happens to be installed) --
+      run a test suite as ["python", "-m", "pytest", ...] or
+      ["python", "-m", "unittest", ...], never a bare ["pytest", ...].
     "cwd" (string, optional, default "."): the working directory to run
       the command from, as a project-relative path (use "." for the
       project root). Never an absolute path, and never a path containing
@@ -419,6 +424,10 @@ COMMAND_SPEC RULES (applies whenever "command_spec" is non-null):
   propose argv like ["powershell", "-Command", ...], ["cmd", "/c", ...],
   or ["bash", "-c", ...]. If the actual task requires shell features, say
   so in "rationale"/"uncertainties" instead of working around this rule.
+- Do NOT propose ["python", "-c", ...] (or any other inline-code-execution
+  form) -- this is never automatic, regardless of how simple the inline
+  code looks; it always requires separate human approval and is not a
+  substitute for "run_tests"/"run_project_command".
 - "command_spec" never carries a permission, approval, or execution-mode
   claim of any kind (e.g. no "shell"/"shell_true"/"execute_now"/
   "permission"/"approved" field) -- Orch alone decides whether a step may

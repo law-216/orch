@@ -597,7 +597,7 @@ class _FailingCommandPlanAnalyzer(_ScriptedPlanAnalyzer):
         from orch.plan_model import parse_project_plan
 
         self.received_requests.append(request)
-        plan_dict = _plan_dict(command_argv=(PYTHON, "-c", "import sys; sys.exit(1)"))
+        plan_dict = _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--not-a-real-flag-xyz"))
         plan = parse_project_plan(plan_dict, goal=request.goal)
         return PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")
 
@@ -609,7 +609,7 @@ def _read_test_only_plan_dict() -> dict:
             {"step_id": "s1", "title": "Read", "description": "d", "proposed_action_type": "read_file",
              "target_paths": ["src/converter.py"], "command_spec": None, "rationale": "", "depends_on": []},
             {"step_id": "s2", "title": "Run pytest", "description": "d", "proposed_action_type": "run_tests",
-             "target_paths": [], "command_spec": {"argv": [PYTHON, "-c", "pass"], "cwd": ".", "purpose": "Verify."},
+             "target_paths": [], "command_spec": {"argv": [PYTHON, "-m", "pytest", "--version"], "cwd": ".", "purpose": "Verify."},
              "rationale": "", "depends_on": ["s1"]},
         ],
     }

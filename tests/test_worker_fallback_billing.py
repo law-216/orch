@@ -88,7 +88,7 @@ class _CountingCodexAnalyzer(_ScriptedPlanAnalyzer):
 
 def _plan_response(status: ProviderStatus = ProviderStatus.SUCCESS, **overrides) -> PlanResponse:
     if status == ProviderStatus.SUCCESS:
-        plan = parse_project_plan(_plan_dict(command_argv=(PYTHON, "-c", "pass")), goal="goal")
+        plan = parse_project_plan(_plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")), goal="goal")
         return PlanResponse(status=status, provider_name="claude", plan=plan, message="ok")
     return PlanResponse(status=status, provider_name="claude", message="simulated failure", **overrides)
 
@@ -220,7 +220,7 @@ def _real_codex_worker(
     `runner`/`popen_factory` -- exercises the actual no-paid-fallback
     billing gate, not just router-level fallback.
     """
-    plan_dict = _plan_dict(command_argv=(PYTHON, "-c", "pass"))
+    plan_dict = _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version"))
     exec_result = subprocess.CompletedProcess([], 0, stdout="", stderr="") if exec_success else subprocess.CompletedProcess([], 1, stdout="", stderr="boom")
     runner = _CodexRunner(doctor_report=doctor_report, exec_result=exec_result, final_message=json.dumps(plan_dict) if exec_success else None)
     popen_factory = _app_server_popen(app_server_lines) if app_server_lines is not None else (lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("no app-server mocked")))
@@ -351,7 +351,7 @@ def test_e_claude_valid_plan_execution_failure_never_triggers_codex_fallback(pro
 
     # A change generator whose command step will FAIL at execution time --
     # the router already finished (Claude succeeded) long before this.
-    failing_plan_dict = _plan_dict(command_argv=(PYTHON, "-c", "import sys; sys.exit(1)"))
+    failing_plan_dict = _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--not-a-real-flag-xyz"))
 
     class _FailingClaudeAnalyzer(_CountingClaudeAnalyzer):
         def plan(self, request: PlanRequest) -> PlanResponse:

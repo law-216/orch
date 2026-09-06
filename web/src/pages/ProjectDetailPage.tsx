@@ -243,7 +243,7 @@ function OverviewTab({
     <div className={styles.overview}>
       <ProfileSection detail={detail} />
 
-      <BlockerPanel blockers={view.blockers} />
+      <BlockerPanel blockers={view.blockers} errorMessage={view.error_message} />
 
       <section>
         <h2 className={styles.sectionHeading}>Current work</h2>
@@ -370,7 +370,7 @@ function RoadmapTab({
         <span className={styles.muted}>{verifiedCount} criteria verified</span>
       </div>
 
-      <BlockerPanel blockers={view.blockers} />
+      <BlockerPanel blockers={view.blockers} errorMessage={view.error_message} />
 
       {view.human_questions.length > 0 ? (
         <ActionRequiredPanel

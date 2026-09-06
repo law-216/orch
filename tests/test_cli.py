@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 
 import pytest
@@ -615,7 +616,7 @@ def _fake_plan(goal: str = "Replace the placeholder tests with real converter te
                 "description": "Run the test suite.",
                 "proposed_action_type": "run_tests",
                 "target_paths": [],
-                "command_spec": {"argv": ["pytest"], "cwd": ".", "purpose": "Run the test suite."},
+                "command_spec": {"argv": [sys.executable, "-m", "pytest"], "cwd": ".", "purpose": "Run the test suite."},
                 "rationale": "",
                 "depends_on": ["s2"],
             },

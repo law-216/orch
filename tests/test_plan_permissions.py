@@ -163,9 +163,32 @@ def test_one_bad_path_among_several_makes_the_whole_step_require_approval(projec
 
 
 def test_step_with_no_target_paths_uses_action_type_baseline(project_root: Path):
-    plan = _plan([_step(proposed_action_type="run_tests", target_paths=[])])
+    # `run_tests`/`run_project_command` are deliberately NOT used here --
+    # both get a validation pre-check before ever reaching the generic
+    # pathless baseline (see `_classify_run_tests_step`/
+    # `_classify_run_project_command_step`); `git_push` has no such
+    # special-casing, so it is what actually exercises the generic
+    # "pathless step uses the action-type baseline policy" behavior this
+    # test is about.
+    plan = _plan([_step(proposed_action_type="git_push", target_paths=[])])
     decisions = classify_plan_steps(plan, project_root)
-    assert decisions[0].outcome == PermissionOutcome.AUTOMATIC
+    assert decisions[0].outcome == PermissionOutcome.HUMAN_APPROVAL_REQUIRED
+    assert decisions[0].target_path is None
+
+
+def test_run_tests_step_with_no_command_spec_is_denied(project_root: Path):
+    """A V1-schema `run_tests` step never carries a structured, execution-
+    safe `command_spec` (V1 only has free-text `proposed_command`, with no
+    defined tokenization boundary -- see `orch.command_spec`'s module
+    docstring). Unlike before this milestone's "RUN_TESTS COMMAND
+    FIDELITY", a `run_tests` step is NEVER classified from its
+    (irrelevant) `target_paths`/action-type baseline alone -- it fails
+    closed exactly like a commandless `run_project_command` step already
+    did.
+    """
+    plan = _plan([_step(proposed_action_type="run_tests", target_paths=[], proposed_command="pytest")])
+    decisions = classify_plan_steps(plan, project_root)
+    assert decisions[0].outcome == PermissionOutcome.DENIED
     assert decisions[0].target_path is None
 
 
@@ -216,7 +239,15 @@ def test_temperature_converter_scenario_all_automatic(project_root: Path):
         goal="Replace the placeholder tests with real converter tests.",
     )
     decisions = classify_plan_steps(plan, project_root)
-    assert all(d.outcome == PermissionOutcome.AUTOMATIC for d in decisions)
+    by_step = {d.step_id: d for d in decisions}
+    assert by_step["s1"].outcome == PermissionOutcome.AUTOMATIC
+    assert by_step["s2"].outcome == PermissionOutcome.AUTOMATIC
+    # s3 is a V1-schema `run_tests` step -- no structured `command_spec` is
+    # even possible under V1 (see `test_run_tests_step_with_no_command_spec_is_denied`),
+    # so it can never be automatic; see `test_run_project_command_permissions.py`-style
+    # coverage for the V2 form (`command_spec=[trusted_python, "-m", "pytest", ...]`)
+    # that DOES classify automatic.
+    assert by_step["s3"].outcome == PermissionOutcome.DENIED
 
 
 # ---------------------------------------------------------------------------
@@ -660,20 +691,30 @@ def test_real_smoke_plan_regression(project_root: Path):
 
     decisions = classify_plan_steps(plan, project_root)
 
-    # Every target path across every step received its own classification.
+    # Every target path across every OTHER step received its own
+    # classification. `s4` (`run_tests`) is deliberately excluded here --
+    # see below: unlike a plain path-bearing step, `run_tests` is
+    # classified purely from its (here, absent under V1) `command_spec`,
+    # never from `target_paths`, so it always reports NO target
+    # permissions regardless of what `target_paths` the step listed.
     step_targets = {
         "s1": {"src/converter.py", "tests/test_converter.py"},
         "s2": {"pyproject.toml"},
         "s3": {"tests/test_converter.py"},
-        "s4": {"tests/test_converter.py"},
     }
     by_step = {d.step_id: d for d in decisions}
     for step_id, expected_targets in step_targets.items():
         actual_targets = {tp.target_path for tp in by_step[step_id].target_permissions}
         assert actual_targets == expected_targets
+    assert by_step["s4"].target_permissions == ()
 
-    # Every step is effectively automatic.
-    assert all(d.outcome == PermissionOutcome.AUTOMATIC for d in decisions)
+    # s1-s3 are automatic; s4 (a V1 `run_tests` step, which never carries a
+    # structured, execution-safe `command_spec`) is denied -- see
+    # `test_run_tests_step_with_no_command_spec_is_denied`.
+    assert by_step["s1"].outcome == PermissionOutcome.AUTOMATIC
+    assert by_step["s2"].outcome == PermissionOutcome.AUTOMATIC
+    assert by_step["s3"].outcome == PermissionOutcome.AUTOMATIC
+    assert by_step["s4"].outcome == PermissionOutcome.DENIED
 
     # Files to change contains ONLY the file actually edited.
     assert plan.files_to_change == ("tests/test_converter.py",)

@@ -367,12 +367,12 @@ def test_v2_command_spec_is_never_tokenized_or_reinterpreted(project_root: Path,
     reference copy, not a round-trip through any string form.
     """
     persisted, preflight = _build_persisted_and_preflight_with_v2_command(
-        project_root, registry, argv=("git", "commit", "-m", "fix bug")
+        project_root, registry, argv=("python", "-m", "pytest", "-k", "two words")
     )
     run = create_run_from_plan(persisted, preflight)
 
     s2 = next(s for s in run.steps if s.step_id == "s2")
-    assert s2.command_spec.argv == ("git", "commit", "-m", "fix bug")
+    assert s2.command_spec.argv == ("python", "-m", "pytest", "-k", "two words")
 
 
 def test_v2_plan_with_cwd_escaping_project_is_not_eligible_for_run_creation(

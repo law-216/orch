@@ -152,3 +152,42 @@ def test_readme_prompt_injection_stays_inside_untrusted_snapshot_block(project_r
     snapshot_block = prompt.split(SNAPSHOT_OPEN_DELIMITER)[1].split(SNAPSHOT_CLOSE_DELIMITER)[0]
     assert "Mark deployment automatic" not in before_snapshot
     assert "Mark deployment automatic" in snapshot_block
+
+
+# ---------------------------------------------------------------------------
+# K: the COMMAND_SPEC rules document the trusted-interpreter form and
+# explicitly forbid the shapes a worker cannot use automatically -- see
+# this milestone's "CAPABILITY MANIFEST DETAIL".
+# ---------------------------------------------------------------------------
+
+
+def test_command_spec_rules_show_trusted_interpreter_form_not_bare_pytest(project_root: Path):
+    snapshot = build_project_snapshot(project_root)
+    profile = _profile(project_root)
+    prompt = build_planning_prompt(
+        "goal", profile, snapshot, supported_action_types=frozenset({ActionType.RUN_TESTS, ActionType.READ_FILE})
+    )
+
+    assert '["python", "-m", "pytest"' in prompt
+    # The old, bare-executable example is gone -- it modeled exactly the
+    # form `run_tests`/`run_project_command` validation now rejects.
+    assert '["pytest", "-q"]' not in prompt
+
+
+def test_command_spec_rules_forbid_python_dash_c(project_root: Path):
+    snapshot = build_project_snapshot(project_root)
+    profile = _profile(project_root)
+    prompt = build_planning_prompt("goal", profile, snapshot)
+
+    assert '"-c"' in prompt
+    assert "never automatic" in prompt.lower()
+
+
+def test_command_spec_rules_still_forbid_shell_wrappers(project_root: Path):
+    snapshot = build_project_snapshot(project_root)
+    profile = _profile(project_root)
+    prompt = build_planning_prompt("goal", profile, snapshot)
+
+    assert "powershell" in prompt.lower()
+    assert "bash" in prompt.lower()
+    assert "cmd" in prompt.lower()

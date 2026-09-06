@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import sys
 from pathlib import Path
 
 import pytest
@@ -105,7 +106,7 @@ def _valid_plan_data() -> dict:
                 "description": "Run the test suite.",
                 "proposed_action_type": "run_tests",
                 "target_paths": [],
-                "command_spec": {"argv": ["pytest"], "cwd": ".", "purpose": "Run the test suite."},
+                "command_spec": {"argv": [sys.executable, "-m", "pytest"], "cwd": ".", "purpose": "Run the test suite."},
                 "rationale": "",
                 "depends_on": ["s2"],
             },

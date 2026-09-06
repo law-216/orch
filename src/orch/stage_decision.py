@@ -36,7 +36,8 @@ from dataclasses import dataclass
 from enum import Enum
 
 from orch.decision_kind import DecisionKind
-from orch.errors import InvalidStageManagerDecisionError
+from orch.errors import InvalidStageManagerDecisionError, OrchestrationStateCorruptionError
+from orch.verification_requirement import RequiredVerificationCommand
 
 _ALLOWED_KEYS: frozenset[str] = frozenset(
     {
@@ -51,10 +52,13 @@ _ALLOWED_KEYS: frozenset[str] = frozenset(
         "questions",
         "reason",
         "acceptance_criteria_evidence",
+        "required_commands",
+        "mutation_allowed",
     }
 )
 
 _MAX_ACCEPTANCE_CRITERIA_CLAIMS = 20
+_MAX_REQUIRED_COMMANDS = 10
 
 
 class StageManagerDecisionType(str, Enum):
@@ -159,6 +163,21 @@ class StageManagerDecision:
     # cross-check, and the actual VERIFIED/PARTIALLY_VERIFIED/UNVERIFIED
     # determination, happens in `orch.stage_evidence`, not here).
     acceptance_criteria_evidence: tuple[AcceptanceCriterionClaim, ...] = ()
+    # Only meaningful when `decision_type == DELEGATE_STAGE_TASK` -- see
+    # `orch.verification_requirement`'s module docstring. Copied verbatim
+    # onto the resulting `orch.worker_task.WorkerTask` (never Orch- or
+    # AI-authored beyond what the manager proposed here) and deterministically
+    # enforced against the worker's plan by `orch.orchestrator._advance_worker_completed`
+    # BEFORE execution -- never executed as a result of this decision alone.
+    required_commands: tuple[RequiredVerificationCommand, ...] = ()
+    # Only meaningful when `decision_type == DELEGATE_STAGE_TASK`. `True`
+    # (default) preserves today's behavior exactly. `False` marks this a
+    # read-only verification task: the worker's plan may only contain
+    # read/test/project-verification actions -- any create/edit/delete/
+    # directory-mutation step is deterministically stripped before
+    # execution (see `orch.orchestrator._advance_worker_completed`), never
+    # merely discouraged by prose.
+    mutation_allowed: bool = True
 
     @property
     def kind(self) -> DecisionKind:
@@ -177,6 +196,8 @@ class StageManagerDecision:
             "questions": list(self.questions),
             "reason": self.reason,
             "acceptance_criteria_evidence": [c.to_dict() for c in self.acceptance_criteria_evidence],
+            "required_commands": [c.to_dict() for c in self.required_commands],
+            "mutation_allowed": self.mutation_allowed,
         }
 
 
@@ -266,6 +287,23 @@ def parse_stage_manager_decision(data: object) -> StageManagerDecision:
         )
     acceptance_criteria_evidence = tuple(AcceptanceCriterionClaim.from_dict(c) for c in raw_claims)
 
+    raw_required_commands = data.get("required_commands", [])
+    if not isinstance(raw_required_commands, list):
+        raise InvalidStageManagerDecisionError("Stage manager decision field 'required_commands' must be a list.")
+    if len(raw_required_commands) > _MAX_REQUIRED_COMMANDS:
+        raise InvalidStageManagerDecisionError(
+            f"Stage manager decision has {len(raw_required_commands)} required_commands entries, exceeding the "
+            f"maximum of {_MAX_REQUIRED_COMMANDS}."
+        )
+    try:
+        required_commands = tuple(RequiredVerificationCommand.from_dict(c) for c in raw_required_commands)
+    except OrchestrationStateCorruptionError as exc:
+        raise InvalidStageManagerDecisionError(str(exc)) from exc
+
+    mutation_allowed = data.get("mutation_allowed", True)
+    if not isinstance(mutation_allowed, bool):
+        raise InvalidStageManagerDecisionError("Stage manager decision field 'mutation_allowed' must be a boolean.")
+
     if decision_type == StageManagerDecisionType.DELEGATE_STAGE_TASK:
         if not task_id:
             raise InvalidStageManagerDecisionError("A DELEGATE_STAGE_TASK decision is missing a non-empty 'task_id'.")
@@ -294,4 +332,6 @@ def parse_stage_manager_decision(data: object) -> StageManagerDecision:
         questions=questions,
         reason=reason,
         acceptance_criteria_evidence=acceptance_criteria_evidence,
+        required_commands=required_commands,
+        mutation_allowed=mutation_allowed,
     )

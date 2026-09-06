@@ -216,6 +216,35 @@ describe("ProjectDetailPage", () => {
     await waitFor(() => expect(screen.getByText("Answer recorded.")).toBeInTheDocument());
   });
 
+  it("renders a verification blocker distinctly from a provider issue, with the manager's reason", async () => {
+    // Backend regression: a `cannot_proceed` stage with a genuine
+    // verification-evidence gap must render "Could not complete
+    // verification" -- never the pre-fix "Provider issue" mislabel -- and
+    // the manager's own bounded reason must be visible alongside it.
+    const reason =
+      "The acceptance criterion requiring the complete pytest suite to pass still lacks observed evidence.";
+    const failedRoadmap: RoadmapRunDetail = {
+      ...BASE_ROADMAP,
+      status: "stage_failed",
+      is_resumable: false,
+      blockers: ["verification"],
+      error_message: reason,
+      stages: [{ ...BASE_ROADMAP.stages[0], status: "failed" }],
+    };
+    const failedDetail: ProjectDetail = {
+      ...BASE_DETAIL,
+      roadmaps: [{ ...BASE_DETAIL.roadmaps[0], status: "stage_failed", blockers: ["verification"] }],
+    };
+    stubFetch(failedDetail, failedRoadmap);
+    renderPage();
+
+    await waitFor(() => expect(screen.getByText("Stage failed")).toBeInTheDocument());
+
+    expect(screen.getByText("Could not complete verification")).toBeInTheDocument();
+    expect(screen.queryByText("Provider issue")).not.toBeInTheDocument();
+    expect(screen.getByText(reason)).toBeInTheDocument();
+  });
+
   it("renders an ErrorState when the project fetch fails", async () => {
     vi.stubGlobal(
       "fetch",

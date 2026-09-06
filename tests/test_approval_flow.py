@@ -59,7 +59,7 @@ def _approval_engine(project_root: Path, *action_types: ActionType) -> Permissio
 
 
 def test_basic_pause_scenario(project_root: Path, registry: ProjectRegistry):
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     engine = _approval_engine(project_root, ActionType.EDIT_FILE)
     generator = _ScriptedChangeGenerator([])  # would raise if ever called -- s2 must not execute
 
@@ -98,7 +98,7 @@ def test_basic_pause_scenario(project_root: Path, registry: ProjectRegistry):
 
 
 def test_approve_then_resume_completes_run(project_root: Path, registry: ProjectRegistry):
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     engine = _approval_engine(project_root, ActionType.EDIT_FILE)
     change_set = ChangeSet(
         step_id="s2",
@@ -140,7 +140,7 @@ def test_approve_then_resume_completes_run(project_root: Path, registry: Project
 
 
 def test_resume_without_approval_refused(project_root: Path, registry: ProjectRegistry):
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     engine = _approval_engine(project_root, ActionType.EDIT_FILE)
     generator = _ScriptedChangeGenerator([])  # would raise if ever called
 
@@ -249,7 +249,7 @@ def test_rejection_with_incomplete_rollback_keeps_lock(
 
 
 def test_user_edit_while_waiting_blocks_resume(project_root: Path, registry: ProjectRegistry):
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     engine = _approval_engine(project_root, ActionType.EDIT_FILE)
     change_set = ChangeSet(
         step_id="s2",
@@ -287,7 +287,7 @@ def test_user_edit_while_waiting_blocks_resume(project_root: Path, registry: Pro
 def test_concurrent_resume_second_attempt_refused(project_root: Path, registry: ProjectRegistry):
     from orch.process_liveness import ProcessLiveness
 
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     engine = _approval_engine(project_root, ActionType.EDIT_FILE)
     change_set = ChangeSet(
         step_id="s2",
@@ -390,7 +390,7 @@ def test_multiple_approvals_each_gets_its_own_gate(project_root: Path, registry:
 
 
 def test_repeated_approve_is_idempotent(project_root: Path, registry: ProjectRegistry):
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     engine = _approval_engine(project_root, ActionType.EDIT_FILE)
     start_outcome = start_run(project_root, persisted.plan_id, change_generators=[_ScriptedChangeGenerator([])], engine=engine)
     run_id = start_outcome.run.run_id
@@ -416,7 +416,7 @@ def test_approve_after_reject_is_refused(project_root: Path, registry: ProjectRe
     `test_reject_after_approve_is_refused` for the case where the run is
     STILL waiting, which exercises `DECISION_ALREADY_FINAL` directly).
     """
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     engine = _approval_engine(project_root, ActionType.EDIT_FILE)
     start_outcome = start_run(project_root, persisted.plan_id, change_generators=[_ScriptedChangeGenerator([])], engine=engine)
     run_id = start_outcome.run.run_id
@@ -430,7 +430,7 @@ def test_approve_after_reject_is_refused(project_root: Path, registry: ProjectRe
 
 
 def test_reject_after_approve_is_refused(project_root: Path, registry: ProjectRegistry):
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     engine = _approval_engine(project_root, ActionType.EDIT_FILE)
     start_outcome = start_run(project_root, persisted.plan_id, change_generators=[_ScriptedChangeGenerator([])], engine=engine)
     run_id = start_outcome.run.run_id
@@ -444,7 +444,7 @@ def test_reject_after_approve_is_refused(project_root: Path, registry: ProjectRe
 
 
 def test_approve_non_waiting_run_refused(project_root: Path, registry: ProjectRegistry):
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     change_set = ChangeSet(
         step_id="s2",
         changes=(FileChange(operation=FileChangeOperation.EDIT, relative_path="tests/test_converter.py", new_content=_real_test_content()),),
@@ -459,7 +459,7 @@ def test_approve_non_waiting_run_refused(project_root: Path, registry: ProjectRe
 
 
 def test_resume_non_waiting_run_refused(project_root: Path, registry: ProjectRegistry):
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     change_set = ChangeSet(
         step_id="s2",
         changes=(FileChange(operation=FileChangeOperation.EDIT, relative_path="tests/test_converter.py", new_content=_real_test_content()),),
@@ -483,7 +483,7 @@ def _paused_run_with_tampered_approval(project_root: Path, registry: ProjectRegi
     copy of its approval -- simulating a corrupted/tampered `RunRecord` on
     disk -- and return the run_id. `resume_run` must never trust it.
     """
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     engine = _approval_engine(project_root, ActionType.EDIT_FILE)
     generator = _ScriptedChangeGenerator([])  # would raise if ever called
     start_outcome = start_run(project_root, persisted.plan_id, change_generators=[generator], engine=engine)
@@ -546,7 +546,7 @@ def test_resume_refuses_when_approval_command_spec_tampered(project_root: Path, 
 
 
 def test_resume_refuses_with_malformed_missing_approval(project_root: Path, registry: ProjectRegistry):
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     engine = _approval_engine(project_root, ActionType.EDIT_FILE)
     generator = _ScriptedChangeGenerator([])
     start_outcome = start_run(project_root, persisted.plan_id, change_generators=[generator], engine=engine)
@@ -570,7 +570,7 @@ def test_resume_refuses_with_duplicate_pending_approvals(project_root: Path, reg
     """Two PENDING approvals somehow present for the same step -- an
     inconsistent state this module never tries to guess its way through.
     """
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     engine = _approval_engine(project_root, ActionType.EDIT_FILE)
     generator = _ScriptedChangeGenerator([])
     start_outcome = start_run(project_root, persisted.plan_id, change_generators=[generator], engine=engine)
@@ -618,7 +618,7 @@ def test_resume_refuses_with_duplicate_pending_approvals(project_root: Path, reg
 
 
 def test_approve_refused_while_operation_claim_held(project_root: Path, registry: ProjectRegistry):
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     engine = _approval_engine(project_root, ActionType.EDIT_FILE)
     start_outcome = start_run(project_root, persisted.plan_id, change_generators=[_ScriptedChangeGenerator([])], engine=engine)
     run_id = start_outcome.run.run_id
@@ -675,7 +675,7 @@ def test_reject_cannot_race_a_resume_holding_the_claim(project_root: Path, regis
     `orch reject` is attempted. Rejection must be cleanly refused, never
     racing a resume's in-flight execution/rollback of the SAME run.
     """
-    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-c", "pass")))
+    persisted = _persist_plan(project_root, registry, _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--version")))
     engine = _approval_engine(project_root, ActionType.EDIT_FILE)
     start_outcome = start_run(project_root, persisted.plan_id, change_generators=[_ScriptedChangeGenerator([])], engine=engine)
     run_id = start_outcome.run.run_id

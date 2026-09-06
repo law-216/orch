@@ -9,9 +9,12 @@ from orch.errors import RoadmapRunNotFoundError, RoadmapStateCorruptionError
 from orch.roadmap_state import (
     MAX_STAGE_ITERATIONS_HARD_CAP,
     MAX_TOTAL_ITERATIONS_HARD_CAP,
+    MANAGER_CANNOT_PROCEED_BLOCKER,
+    VERIFICATION_BLOCKER,
     RoadmapStatus,
     StageAttempt,
     StageStatus,
+    classify_stage_failure_blocker,
     get_most_recent_roadmap_run,
     list_roadmap_runs,
     load_roadmap_run,
@@ -196,3 +199,58 @@ def test_stage_attempt_round_trip():
     from orch.roadmap_state import StageAttempt as SA
 
     assert SA.from_dict(attempt.to_dict()) == attempt
+
+
+# ---------------------------------------------------------------------------
+# STAGE_FAILED blocker sub-classification -- see `classify_stage_failure_blocker`.
+# A generic `cannot_proceed` must NEVER be classified "provider"; the
+# specific "verification" label requires actual structured evidence
+# (`verification_gap=True`), never inferred merely from the status string.
+# ---------------------------------------------------------------------------
+
+
+def test_manager_provider_failed_classifies_as_provider():
+    assert classify_stage_failure_blocker("manager_provider_failed") == "provider"
+
+
+def test_worker_provider_failed_classifies_as_provider():
+    assert classify_stage_failure_blocker("worker_provider_failed") == "provider"
+
+
+def test_execution_failed_classifies_as_execution():
+    assert classify_stage_failure_blocker("execution_failed") == "execution"
+
+
+def test_rollback_incomplete_classifies_as_rollback():
+    assert classify_stage_failure_blocker("rollback_incomplete") == "rollback"
+
+
+def test_generic_cannot_proceed_without_verification_gap_is_not_provider():
+    """A generic manager `cannot_proceed` result, with no structured
+    evidence of a specific cause, must NEVER be labeled "provider" -- it
+    was not a provider failure.
+    """
+    blocker = classify_stage_failure_blocker("cannot_proceed")
+    assert blocker != "provider"
+    assert blocker == MANAGER_CANNOT_PROCEED_BLOCKER
+
+
+def test_cannot_proceed_defaults_to_generic_without_verification_gap_evidence():
+    """`verification_gap` defaults to `False` -- a caller that never
+    checked evidence (e.g. only has the bare `RoadmapRunState`) never
+    falsely claims "verification".
+    """
+    assert classify_stage_failure_blocker("cannot_proceed", verification_gap=False) == MANAGER_CANNOT_PROCEED_BLOCKER
+
+
+def test_cannot_proceed_with_verification_gap_classifies_as_verification():
+    assert classify_stage_failure_blocker("cannot_proceed", verification_gap=True) == VERIFICATION_BLOCKER
+
+
+def test_manager_decision_invalid_and_duplicate_task_detected_are_generic_not_provider():
+    """Neither has its own dedicated bucket (see this milestone's exact
+    8-category list) -- both fall to the generic, provider-independent
+    label, never "provider".
+    """
+    assert classify_stage_failure_blocker("manager_decision_invalid") != "provider"
+    assert classify_stage_failure_blocker("duplicate_task_detected") != "provider"

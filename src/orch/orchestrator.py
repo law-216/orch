@@ -431,6 +431,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -483,7 +484,7 @@ from orch.orchestration_session import (
 )
 from orch.orchestration_evidence import OrchestrationEvidence, build_orchestration_evidence
 from orch.orchestration_state import load_orchestration, save_orchestration
-from orch.permissions import PermissionEngine
+from orch.permissions import ActionType, PermissionEngine
 from orch.process_liveness import check_process_liveness
 from orch.project_init import build_provider_chain
 from orch.project_loader import LoadedProject, load_initialized_project
@@ -510,6 +511,7 @@ from orch.run_summary import FileChangeOutcome, summarize_file_changes
 from orch.self_repository import is_orch_source_repository
 from orch.stage_decision import StageManagerDecision
 from orch.state import PlanStateWriteError, save_plan
+from orch.verification_requirement import command_satisfies_requirement
 from orch.worker_result import WorkerResult, WorkerResultKind, worker_result_from_plan_response
 from orch.worker_task import WorkerTask, build_worker_task_from_decision, compose_advisory_decomposition_text
 
@@ -1014,6 +1016,54 @@ def _record_plan_questions(
     ctx.session = _replace(ctx.session, plan_questions=ctx.session.plan_questions + tuple(records))
 
 
+_MUTATION_DISALLOWED_ACTION_TYPES: frozenset[ActionType] = frozenset(
+    {ActionType.CREATE_FILE, ActionType.EDIT_FILE, ActionType.DELETE_FILE, ActionType.CREATE_DIRECTORY}
+)
+
+
+def _verification_plan_violations(task: WorkerTask, plan: "ProjectPlan", *, python_executable: str) -> tuple[str, ...]:
+    """Deterministic, Orch-owned check of a worker's PROPOSED plan against
+    `task.required_commands`/`task.mutation_allowed` -- see
+    `orch.verification_requirement`'s module docstring and this milestone's
+    "MANAGER -> WORKER CONTRACT". Never trusts the worker's own claim that
+    it complied; only an ACTUAL matching `command_spec` step counts as
+    satisfying a required command.
+    """
+    violations: list[str] = []
+    for requirement in task.required_commands:
+        satisfied = any(
+            step.command_spec is not None
+            and command_satisfies_requirement(step.command_spec.argv, requirement, python_executable=python_executable)
+            for step in plan.steps
+        )
+        if not satisfied:
+            violations.append(f"Missing required verification command: {' '.join(requirement.argv)}")
+    if not task.mutation_allowed:
+        offending = tuple(s.step_id for s in plan.steps if s.proposed_action_type in _MUTATION_DISALLOWED_ACTION_TYPES)
+        if offending:
+            violations.append(
+                "This is a read-only verification task; disallowed mutation step(s) will be removed before "
+                f"execution: {', '.join(offending)}."
+            )
+    return tuple(violations)
+
+
+def _strip_disallowed_mutation_steps(plan: "ProjectPlan") -> "ProjectPlan":
+    kept = tuple(s for s in plan.steps if s.proposed_action_type not in _MUTATION_DISALLOWED_ACTION_TYPES)
+    return dataclasses.replace(plan, steps=kept)
+
+
+def _verification_replan_feedback(violations: tuple[str, ...]) -> str:
+    lines = ["Your previous plan did not satisfy this task's required verification contract:"]
+    lines.extend(f"  - {v}" for v in violations)
+    lines.append(
+        "Propose a NEW plan that includes every required verification command exactly as specified (only the "
+        "interpreter itself may be a bare 'python'/'python3') and, if this is a read-only verification task, "
+        "contains no create/edit/delete/directory-mutation step."
+    )
+    return "\n".join(lines)
+
+
 def _advance_worker_completed(ctx: _Ctx, env: _DriveEnv, last: IterationRecord) -> str:
     task = _find_worker_task(ctx.session, last.task_id)
     advisory_text = compose_advisory_decomposition_text(task)
@@ -1078,6 +1128,52 @@ def _advance_worker_completed(ctx: _Ctx, env: _DriveEnv, last: IterationRecord) 
         _finish(ctx, status=OrchestrationStatus.WORKER_PROVIDER_FAILED, error_message=worker_result.message)
         return "STOP"
 
+    violations = _verification_plan_violations(task, routed.plan, python_executable=sys.executable)
+    if violations:
+        # ONE bounded, same-iteration, worker-only replan with EXACT
+        # structured feedback -- never a second full manager round-trip,
+        # and never a third attempt -- see this milestone's "MANAGER ->
+        # WORKER CONTRACT" / "do not burn iterations discovering this".
+        ctx.add_event(
+            OrchestrationEventType.WORKER_REQUESTED,
+            "Worker's plan did not satisfy its required verification contract; asking it to replan once.",
+            task_id=task.task_id,
+        )
+        ctx.save()
+        replan_session = prepare_planning_session(
+            env.loaded.root, ctx.session.original_goal,
+            advisory_decomposition=advisory_text + "\n\n" + _verification_replan_feedback(violations),
+            supported_action_types=EXECUTOR_SUPPORTED_ACTION_TYPES,
+            human_answers=_current_human_answers(ctx.session),
+        )
+        retry_routed = run_planning_with_fallback(
+            replan_session, analyzers=resolved_worker_analyzers, config=env.config, timeout_seconds=env.planning_timeout_seconds
+        )
+        if retry_routed.attempts:
+            for attempt in retry_routed.attempts:
+                _record_usage(ctx, provider=attempt.provider_name, role="worker", invocation_type="plan", outcome=attempt.status)
+        else:
+            _record_usage(ctx, provider=retry_routed.provider_name or worker_provider_name, role="worker", invocation_type="plan", outcome=retry_routed.status)
+
+        if retry_routed.success and retry_routed.plan is not None:
+            routed = retry_routed
+            worker_provider_name = retry_routed.provider_name or worker_provider_name
+            violations = _verification_plan_violations(task, routed.plan, python_executable=sys.executable)
+        # If the retry itself produced no usable plan (provider wait/hard
+        # failure), keep the ORIGINAL `routed` -- an imperfect plan the
+        # manager can still evaluate beats discarding it for a worse
+        # outcome. `violations` (from the ORIGINAL plan) is preserved as-is
+        # in that case, still surfaced below.
+
+    if not task.mutation_allowed and any(
+        s.proposed_action_type in _MUTATION_DISALLOWED_ACTION_TYPES for s in routed.plan.steps
+    ):
+        # Deterministically reject (never merely discourage) any mutation
+        # step in a read-only verification task -- see this milestone's
+        # "NO-FILE-CHANGE VERIFICATION". Applied AFTER the bounded replan
+        # above so a compliant retry never has anything stripped.
+        routed = dataclasses.replace(routed, plan=_strip_disallowed_mutation_steps(routed.plan))
+
     decisions, persisted_plan = finalize_plan(planning_session, routed)
     try:
         save_plan(env.loaded.orch_dir, persisted_plan)
@@ -1097,6 +1193,16 @@ def _advance_worker_completed(ctx: _Ctx, env: _DriveEnv, last: IterationRecord) 
     )
 
     worker_result = worker_result_from_plan_response(task.task_id, routed, plan_id=persisted_plan.plan_id)
+    if violations:
+        # Make the gap STRUCTURED AND VISIBLE to the manager's NEXT
+        # evaluation (`ManagerEvaluationRequest`/`StageManagerEvaluationRequest.worker_result`)
+        # -- never silently repeated/hidden. This is what lets a single
+        # subsequent evaluation be immediately actionable instead of the
+        # manager rediscovering the same gap from zero.
+        note = " ".join(violations)
+        worker_result = dataclasses.replace(
+            worker_result, message=f"{worker_result.message} {note}".strip() if worker_result.message else note
+        )
 
     if persisted_plan.plan.has_blocking_questions:
         # A HUMAN_DECISION_REQUIRED plan question -- Orch enforces the

@@ -54,3 +54,43 @@ def test_scans_from_the_end_to_avoid_traceback_false_positives():
     assert summary is not None
     assert summary.passed == 5
     assert summary.failed == 0
+
+
+# ---------------------------------------------------------------------------
+# pytest-subtests: the exact real-world summary shape from a live Final
+# Verification stage run ("9 passed, 48 subtests passed in 0.65s") -- see
+# this milestone's "VERIFICATION EVIDENCE".
+# ---------------------------------------------------------------------------
+
+
+def test_extracts_subtests_passed_alongside_ordinary_pass_count():
+    summary = extract_test_summary(_result("9 passed, 48 subtests passed in 0.65s\n"))
+    assert summary is not None
+    assert summary.passed == 9
+    assert summary.failed == 0
+    assert summary.subtests_passed == 48
+    assert summary.subtests_failed == 0
+    assert summary.all_passed is True
+    assert summary.raw_summary_line == "9 passed, 48 subtests passed in 0.65s"
+
+
+def test_subtests_failed_makes_all_passed_false():
+    summary = extract_test_summary(_result("9 passed, 3 subtests failed in 0.10s\n"))
+    assert summary is not None
+    assert summary.subtests_failed == 3
+    assert summary.all_passed is False
+
+
+def test_no_subtests_clause_leaves_subtests_counts_zero():
+    summary = extract_test_summary(_result("9 passed in 0.10s\n"))
+    assert summary is not None
+    assert summary.subtests_passed == 0
+    assert summary.subtests_failed == 0
+
+
+def test_subtests_counts_round_trip_through_to_dict():
+    summary = extract_test_summary(_result("9 passed, 48 subtests passed in 0.65s\n"))
+    assert summary is not None
+    data = summary.to_dict()
+    assert data["subtests_passed"] == 48
+    assert data["subtests_failed"] == 0

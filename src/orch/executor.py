@@ -151,7 +151,7 @@ from orch.plan_loader import load_plan
 from orch.plan_model import PLAN_SCHEMA_VERSION_V2, PLAN_SCHEMA_VERSION_V3, PlanStep, ProjectPlan
 from orch.plan_permissions import PlanStepPermission, classify_plan_step
 from orch.process_liveness import ProcessLiveness, check_process_liveness, current_host
-from orch.project_command import validate_project_command_spec
+from orch.project_command import validate_project_command_spec, validate_test_command_spec
 from orch.project_init import build_provider_chain
 from orch.project_loader import LoadedProject, load_initialized_project
 from orch.project_snapshot import build_project_snapshot
@@ -681,6 +681,14 @@ def _execute_command_step(context: _RunExecutionContext, step: PlanStep) -> None
         validation = validate_project_command_spec(step.command_spec, loaded.root, sys.executable)
         if not validation.ok:
             raise _StepExecutionFailed(f"run_project_command re-validation failed: {validation.reason}")
+
+    if step.proposed_action_type == ActionType.RUN_TESTS:
+        # Same TOCTOU re-check as run_project_command above, immediately
+        # before launch -- see `orch.plan_permissions._classify_run_tests_step`'s
+        # docstring: `run_tests` previously had NO argv validation at all.
+        validation = validate_test_command_spec(step.command_spec, loaded.root, sys.executable)
+        if not validation.ok:
+            raise _StepExecutionFailed(f"run_tests re-validation failed: {validation.reason}")
 
     try:
         result = execute_command_spec(step.command_spec, loaded.root, timeout_seconds=context.command_timeout_seconds)

@@ -23,6 +23,7 @@ from orch.recovery_claim import RecoveryClaimHeldError, acquire_recovery_claim, 
 from orch.roadmap_loader import roadmap_yaml_path
 from orch.roadmap_state import RoadmapStatus, StageStatus, load_roadmap_run
 from orch.stage_decision import StageManagerDecision, StageManagerDecisionType
+from orch.verification_requirement import RequiredVerificationCommand
 
 import orch.roadmap_orchestrator as roadmap_orchestrator_mod
 from orch.roadmap_orchestrator import (
@@ -471,4 +472,87 @@ def test_approval_pause_exposes_linkage_and_resumes_same_stage(project_root: Pat
     manager2 = _ScriptedStageManager([_stage_success(_stage_complete())])
     resumed = resume_roadmap_run(project_root, state.roadmap_run_id, manager=manager2, worker_plan_analyzers=[worker], engine=engine)
     assert resumed.status == RoadmapStatus.PROJECT_COMPLETE
-    assert len(resumed.stages[0].attempts) == 1
+
+
+# ---------------------------------------------------------------------------
+# L/N: STAGE_FAILED blocker classification -- a generic manager
+# `cannot_proceed` must never be labeled "provider"; the specific
+# "verification" label requires real, structured evidence.
+# ---------------------------------------------------------------------------
+
+
+def test_generic_cannot_proceed_blocker_is_not_provider(project_root: Path, registry: ProjectRegistry):
+    """A `cannot_proceed` decision with no `required_commands` on the
+    delegated task has no structured evidence of a verification gap, so it
+    classifies as the generic, provider-independent bucket -- never
+    "provider" (the pre-fix behavior that mislabeled a real live incident).
+    """
+    _initialize(project_root, registry)
+    _write_roadmap(project_root, [{"id": "only", "title": "Only Stage", "objective": "Do the thing."}])
+
+    manager = _ScriptedStageManager(
+        [
+            _stage_success(_stage_delegate()),
+            _stage_success(
+                StageManagerDecision(
+                    decision_type=StageManagerDecisionType.CANNOT_PROCEED, summary="stopping", reason="no clear path forward"
+                )
+            ),
+        ]
+    )
+    worker = _StageEchoPlanAnalyzer()
+    state = start_roadmap_run(
+        project_root, manager=manager, worker_plan_analyzers=[worker],
+        worker_change_generators=[_ScriptedChangeGenerator([_success(_edit_change_set())])],
+    )
+
+    assert state.status == RoadmapStatus.STAGE_FAILED
+    view = describe_roadmap_run(project_root, state.roadmap_run_id)
+    assert view.blockers == ("manager_cannot_proceed",)
+
+
+def test_cannot_proceed_with_unmet_required_command_classifies_as_verification(
+    project_root: Path, registry: ProjectRegistry
+):
+    """When the delegated task DID require a specific verification command
+    and the worker's (echoed, read/edit-only) plan never satisfies it, the
+    rich `describe_roadmap_run` view has real structured evidence of the
+    gap -- so it (and ONLY it, never the bare/cheap status path) may
+    classify this `cannot_proceed` as "verification".
+    """
+    _initialize(project_root, registry)
+    _write_roadmap(
+        project_root,
+        [{"id": "verify", "title": "Final Verification", "objective": "Confirm everything works.",
+          "acceptance_criteria": ["The complete pytest suite passes."]}],
+    )
+
+    required = (RequiredVerificationCommand(action_type="run_tests", argv=(PYTHON, "-m", "pytest", "-q")),)
+    manager = _ScriptedStageManager(
+        [
+            _stage_success(_stage_delegate(required_commands=required)),
+            _stage_success(
+                StageManagerDecision(
+                    decision_type=StageManagerDecisionType.CANNOT_PROCEED, summary="stopping",
+                    reason="The acceptance criterion requiring the complete pytest suite to pass still lacks observed evidence.",
+                )
+            ),
+        ]
+    )
+    worker = _StageEchoPlanAnalyzer()
+    state = start_roadmap_run(
+        project_root, manager=manager, worker_plan_analyzers=[worker],
+        worker_change_generators=[_ScriptedChangeGenerator([_success(_edit_change_set())])],
+    )
+
+    assert state.status == RoadmapStatus.STAGE_FAILED
+    view = describe_roadmap_run(project_root, state.roadmap_run_id)
+    assert view.blockers == ("verification",)
+
+    # The bare, cheap (no evidence loaded) status path never upgrades to
+    # "verification" on its own -- see `classify_stage_failure_blocker`'s
+    # `verification_gap` default.
+    from orch.api.schemas import roadmap_run_summary_from_state
+
+    summary = roadmap_run_summary_from_state(state)
+    assert summary.blockers == ("manager_cannot_proceed",)

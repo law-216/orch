@@ -4,6 +4,8 @@ import pytest
 
 from orch.errors import OrchestrationStateCorruptionError
 from orch.manager_decision import ManagerDecision, ManagerDecisionType
+from orch.stage_decision import StageManagerDecision, StageManagerDecisionType
+from orch.verification_requirement import RequiredVerificationCommand
 from orch.worker_task import (
     EXPECTED_RESULT_TYPE_PROJECT_PLAN,
     WorkerTask,
@@ -111,3 +113,69 @@ def test_worker_task_from_dict_requires_non_empty_task_id():
     data["task_id"] = ""
     with pytest.raises(OrchestrationStateCorruptionError):
         WorkerTask.from_dict(data)
+
+
+# ---------------------------------------------------------------------------
+# Structured verification-command contract (see `orch.verification_requirement`).
+# ---------------------------------------------------------------------------
+
+
+def _stage_delegate_decision(**overrides) -> StageManagerDecision:
+    fields = dict(
+        decision_type=StageManagerDecisionType.DELEGATE_STAGE_TASK,
+        summary="need a task",
+        task_id="t1",
+        objective="Verify the stage",
+        instructions="Run the complete pytest suite.",
+    )
+    fields.update(overrides)
+    return StageManagerDecision(**fields)
+
+
+def test_worker_task_copies_required_commands_and_mutation_allowed_from_stage_decision():
+    required = (
+        RequiredVerificationCommand(
+            action_type="run_tests", argv=("python", "-m", "pytest", "-q"), description="Full suite must pass."
+        ),
+    )
+    decision = _stage_delegate_decision(required_commands=required, mutation_allowed=False)
+    task = build_worker_task_from_decision(decision, orchestration_id="o", project_name="p", project_root="/r")
+    assert task.required_commands == required
+    assert task.mutation_allowed is False
+
+
+def test_worker_task_defaults_required_commands_empty_and_mutation_allowed_true_for_freeform_decision():
+    """A freeform `ManagerDecision` (see `orch.manager_decision`) has no
+    `required_commands`/`mutation_allowed` fields at all -- `getattr`'s
+    default in `build_worker_task_from_decision` must keep today's exact
+    prior behavior for it.
+    """
+    task = build_worker_task_from_decision(_delegate_decision(), orchestration_id="o", project_name="p", project_root="/r")
+    assert task.required_commands == ()
+    assert task.mutation_allowed is True
+
+
+def test_worker_task_required_commands_round_trip_to_dict_and_back():
+    required = (RequiredVerificationCommand(action_type="run_tests", argv=("python", "-m", "pytest", "-q")),)
+    decision = _stage_delegate_decision(required_commands=required, mutation_allowed=False)
+    task = build_worker_task_from_decision(decision, orchestration_id="o", project_name="p", project_root="/r")
+    round_tripped = WorkerTask.from_dict(task.to_dict())
+    assert round_tripped == task
+    assert round_tripped.required_commands == required
+    assert round_tripped.mutation_allowed is False
+
+
+def test_compose_advisory_decomposition_text_renders_required_commands_as_mandatory():
+    required = (RequiredVerificationCommand(action_type="run_tests", argv=("python", "-m", "pytest", "-q")),)
+    decision = _stage_delegate_decision(required_commands=required)
+    task = build_worker_task_from_decision(decision, orchestration_id="o", project_name="p", project_root="/r")
+    text = compose_advisory_decomposition_text(task)
+    assert "REQUIRED verification command" in text
+    assert "python -m pytest -q" in text
+
+
+def test_compose_advisory_decomposition_text_flags_read_only_verification_task():
+    decision = _stage_delegate_decision(mutation_allowed=False)
+    task = build_worker_task_from_decision(decision, orchestration_id="o", project_name="p", project_root="/r")
+    text = compose_advisory_decomposition_text(task)
+    assert "READ-ONLY verification task" in text

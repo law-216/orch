@@ -144,3 +144,57 @@ def test_list_field_item_count_is_capped():
     data = _delegate_stage_task_data(relevant_constraints=[f"constraint {i}" for i in range(500)])
     decision = parse_stage_manager_decision(data)
     assert len(decision.relevant_constraints) <= 20
+
+
+# ---------------------------------------------------------------------------
+# Structured verification-command contract (`required_commands`/`mutation_allowed`).
+# ---------------------------------------------------------------------------
+
+
+def test_required_commands_and_mutation_allowed_default_to_empty_and_true():
+    decision = parse_stage_manager_decision(_delegate_stage_task_data())
+    assert decision.required_commands == ()
+    assert decision.mutation_allowed is True
+
+
+def test_parses_required_commands():
+    data = _delegate_stage_task_data(
+        required_commands=[
+            {"action_type": "run_tests", "argv": ["python", "-m", "pytest", "-q"], "cwd": ".", "description": "Full suite."}
+        ],
+        mutation_allowed=False,
+    )
+    decision = parse_stage_manager_decision(data)
+    assert len(decision.required_commands) == 1
+    req = decision.required_commands[0]
+    assert req.action_type == "run_tests"
+    assert req.argv == ("python", "-m", "pytest", "-q")
+    assert decision.mutation_allowed is False
+
+
+def test_required_commands_must_be_a_list():
+    data = _delegate_stage_task_data(required_commands={"not": "a list"})
+    with pytest.raises(InvalidStageManagerDecisionError):
+        parse_stage_manager_decision(data)
+
+
+def test_required_commands_entry_must_have_non_empty_argv():
+    data = _delegate_stage_task_data(required_commands=[{"action_type": "run_tests", "argv": []}])
+    with pytest.raises(InvalidStageManagerDecisionError):
+        parse_stage_manager_decision(data)
+
+
+def test_mutation_allowed_must_be_a_boolean():
+    data = _delegate_stage_task_data(mutation_allowed="false")
+    with pytest.raises(InvalidStageManagerDecisionError):
+        parse_stage_manager_decision(data)
+
+
+def test_round_trip_with_required_commands_and_mutation_allowed():
+    data = _delegate_stage_task_data(
+        required_commands=[{"action_type": "run_tests", "argv": ["python", "-m", "pytest", "-q"], "cwd": ".", "description": ""}],
+        mutation_allowed=False,
+    )
+    decision = parse_stage_manager_decision(data)
+    round_tripped = parse_stage_manager_decision(decision.to_dict())
+    assert round_tripped == decision

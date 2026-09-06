@@ -47,6 +47,15 @@ const BLOCKER_LABEL: Record<string, string> = {
   convergence: "No progress detected",
   rollback: "Rollback needed",
   execution: "Execution failure",
+  // A stage-manager `cannot_proceed` verdict where Orch itself found
+  // structured evidence of an unmet required verification command (see
+  // `orch.roadmap_state.classify_stage_failure_blocker`) -- deliberately
+  // distinct from "provider": this is never a provider outage.
+  verification: "Could not complete verification",
+  // A generic manager `cannot_proceed` (or an invalid/duplicate manager
+  // decision) with no more specific structured cause -- also never
+  // "provider". See that same backend function's docstring.
+  manager_cannot_proceed: "Manager could not proceed",
 };
 
 function lookup(table: Record<string, StatusMeta>, value: string): StatusMeta {

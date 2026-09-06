@@ -57,6 +57,7 @@ append-only attempt history this relies on.
 from __future__ import annotations
 
 import dataclasses
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -74,6 +75,7 @@ from orch.question_classification import QuestionClassification
 from orch.run_loader import load_run
 from orch.stage_decision import StageManagerDecisionType
 from orch.stage_evidence import build_stage_evidence_summary, evaluate_acceptance_criteria
+from orch.verification_requirement import command_satisfies_requirement
 from orch.orchestrator import (
     DEFAULT_MANAGER_TIMEOUT_SECONDS,
     StageDriveContext,
@@ -99,6 +101,7 @@ from orch.roadmap_state import (
     StageAttempt,
     StageRunRecord,
     StageStatus,
+    classify_stage_failure_blocker,
     list_roadmap_runs,
     load_roadmap_run,
     new_roadmap_event,
@@ -303,15 +306,22 @@ def _load_runs_for_session(orch_dir, session: OrchestrationSession) -> dict[str,
     return runs
 
 
-def _build_stage_evidence_summary_for_completion(
+def _build_stage_evidence_summary(
     orch_dir, state: RoadmapRunState, stage_index: int, session: OrchestrationSession
 ) -> "object":
     """Build this stage's durable `orch.stage_evidence.StageEvidenceSummary`
-    at the exact moment it completes -- see that module's docstring and
-    this milestone's "STAGE EVIDENCE SUMMARY". Never raises: a run that
-    fails to load is silently skipped from the evidence (mirrors
-    `orch.orchestrator._build_evidence`'s identical posture) rather than
-    blocking stage completion over an evidence-assembly problem.
+    at the exact moment its CURRENT attempt ends -- regardless of whether
+    that end is `COMPLETE`, `BLOCKED`/`BLOCKED_CONVERGENCE`, or `FAILED`
+    (including `cannot_proceed`) -- see that module's docstring and this
+    milestone's "STAGE EVIDENCE SUMMARY" / "VERIFICATION EVIDENCE". A
+    stage that ends `cannot_proceed` still had Orch OBSERVE real evidence
+    (file changes, command runs, test results); that evidence must remain
+    inspectable regardless of what the manager decided, rather than only
+    ever being attached on the one path that reached `STAGE_COMPLETE`.
+    Never raises: a run that fails to load is silently skipped from the
+    evidence (mirrors `orch.orchestrator._build_evidence`'s identical
+    posture) rather than blocking stage advancement over an
+    evidence-assembly problem.
     """
     stage = state.stages[stage_index]
     runs = _load_runs_for_session(orch_dir, session)
@@ -350,7 +360,7 @@ def _advance_stage(state: RoadmapRunState, stage_index: int, session: Orchestrat
         completed_at = _utc_now_iso()
         state = _replace_stage(state, stage_index, status=StageStatus.COMPLETE, completion_summary=summary, completed_at=completed_at)
         if orch_dir is not None:
-            evidence_summary = _build_stage_evidence_summary_for_completion(orch_dir, state, stage_index, session)
+            evidence_summary = _build_stage_evidence_summary(orch_dir, state, stage_index, session)
             state = _replace_stage(state, stage_index, evidence_summary=evidence_summary)
         state = _add_event(state, f"Stage '{stage.stage_id}' complete.", stage_id=stage.stage_id)
         state = _sync_total_iterations(state)
@@ -392,6 +402,9 @@ def _advance_stage(state: RoadmapRunState, stage_index: int, session: Orchestrat
             outcome_note=_outcome_note(session, status), iterations_used=session.current_iteration,
         )
         state = _replace_stage(state, stage_index, status=StageStatus.BLOCKED)
+        if orch_dir is not None:
+            evidence_summary = _build_stage_evidence_summary(orch_dir, state, stage_index, session)
+            state = _replace_stage(state, stage_index, evidence_summary=evidence_summary)
         state = dataclasses.replace(state, status=RoadmapStatus.STAGE_BLOCKED, error_message=session.error_message, updated_at=_utc_now_iso())
         state = _sync_total_iterations(state)
         state = _add_event(state, f"Stage '{stage.stage_id}' blocked: Orch lacks a required capability.", stage_id=stage.stage_id)
@@ -409,6 +422,9 @@ def _advance_stage(state: RoadmapRunState, stage_index: int, session: Orchestrat
             outcome_note=_outcome_note(session, status), iterations_used=session.current_iteration,
         )
         state = _replace_stage(state, stage_index, status=StageStatus.BLOCKED_CONVERGENCE)
+        if orch_dir is not None:
+            evidence_summary = _build_stage_evidence_summary(orch_dir, state, stage_index, session)
+            state = _replace_stage(state, stage_index, evidence_summary=evidence_summary)
         state = dataclasses.replace(
             state, status=RoadmapStatus.STAGE_BLOCKED_CONVERGENCE, error_message=session.error_message, updated_at=_utc_now_iso()
         )
@@ -427,6 +443,9 @@ def _advance_stage(state: RoadmapRunState, stage_index: int, session: Orchestrat
         outcome_note=_outcome_note(session, status), iterations_used=session.current_iteration,
     )
     state = _replace_stage(state, stage_index, status=StageStatus.FAILED)
+    if orch_dir is not None:
+        evidence_summary = _build_stage_evidence_summary(orch_dir, state, stage_index, session)
+        state = _replace_stage(state, stage_index, evidence_summary=evidence_summary)
     state = dataclasses.replace(state, status=RoadmapStatus.STAGE_FAILED, error_message=session.error_message, updated_at=_utc_now_iso())
     state = _sync_total_iterations(state)
     state = _add_event(state, f"Stage '{stage.stage_id}' failed: {status.value}.", stage_id=stage.stage_id)
@@ -761,11 +780,47 @@ class RoadmapRunView:
         """A bounded, GUI-renderable summary of why this run isn't
         currently making automatic progress -- empty while `RUNNING` or
         `PROJECT_COMPLETE`. See this milestone's "ROADMAP STRUCTURED STATUS
-        FOR FUTURE GUI". Delegates to `RoadmapStatus.blocker` -- the single
-        source of truth also used by any caller that only has a bare
-        `RoadmapRunState` (e.g. a project list view, no full
-        `describe_roadmap_run` needed).
+        FOR FUTURE GUI" / "BLOCKER CLASSIFICATION".
+
+        For every status except `STAGE_FAILED`, delegates to
+        `RoadmapStatus.blocker` -- the single source of truth also used by
+        any caller that only has a bare `RoadmapRunState` (e.g. a project
+        list view, no full `describe_roadmap_run` needed). `STAGE_FAILED`
+        is sub-classified via `classify_stage_failure_blocker`, using the
+        failed stage's real `ended_status` PLUS -- since this rich view
+        actually has the failed attempt's `OrchestrationEvidence` and its
+        final delegated `WorkerTask` loaded -- a genuine, structured
+        `verification_gap` check: did that task have an unmet
+        `required_commands` entry? This is NEVER inferred from the bare
+        `cannot_proceed` status string or the manager's own free-text
+        reason; only an ACTUAL absence of a matching observed command
+        counts.
         """
+        if self.state.status == RoadmapStatus.STAGE_FAILED:
+            stage_view = self.current_stage_view
+            ended_status = ""
+            verification_gap = False
+            if stage_view is not None and stage_view.record.attempts:
+                ended_status = stage_view.record.attempts[-1].ended_status
+                latest_session = stage_view.latest_session
+                if (
+                    ended_status == "cannot_proceed"
+                    and latest_session is not None
+                    and latest_session.worker_tasks
+                    and stage_view.evidence is not None
+                ):
+                    task = latest_session.worker_tasks[-1]
+                    argv_candidates = tuple(
+                        cmd.argv for run in stage_view.evidence.runs for cmd in run.commands
+                    )
+                    verification_gap = any(
+                        not any(
+                            command_satisfies_requirement(argv, requirement, python_executable=sys.executable)
+                            for argv in argv_candidates
+                        )
+                        for requirement in task.required_commands
+                    )
+            return (classify_stage_failure_blocker(ended_status, verification_gap=verification_gap),)
         blocker = self.state.status.blocker
         return (blocker,) if blocker is not None else ()
 

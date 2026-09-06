@@ -51,7 +51,12 @@ _CAPABILITY_DESCRIPTIONS: dict[ActionType, str] = {
     ActionType.EDIT_FILE: "edit_file -- edit an existing file with AI-proposed content",
     ActionType.DELETE_FILE: "delete_file -- delete an existing file",
     ActionType.CREATE_DIRECTORY: "create_directory -- create a directory (and any missing parent directories)",
-    ActionType.RUN_TESTS: "run_tests -- run a pre-validated, structured test command",
+    ActionType.RUN_TESTS: (
+        "run_tests -- run the current Python interpreter's 'pytest' or 'unittest' module directly "
+        "(argv must be the trusted interpreter, then '-m pytest' or '-m unittest', e.g. "
+        "[\"python\", \"-m\", \"pytest\", \"-q\"]); no standalone 'pytest'/'unittest' executable, no shell, "
+        "no other module"
+    ),
     ActionType.RUN_BUILD: "run_build -- run a pre-validated, structured build command",
     ActionType.RUN_LINTER: "run_linter -- run a pre-validated, structured lint command",
     ActionType.RUN_PROJECT_COMMAND: (

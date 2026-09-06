@@ -109,7 +109,7 @@ def test_failure_after_file_created_in_new_directory_rolls_back_both(project_roo
         "steps": [
             _create_directory_step("s1", "src/taskflow"),
             _create_file_step("s2", "src/taskflow/model.py", depends_on=["s1"]),
-            _run_tests_step("s3", (PYTHON, "-c", "import sys; sys.exit(1)"), depends_on=["s2"]),
+            _run_tests_step("s3", (PYTHON, "-m", "pytest", "--not-a-real-flag-xyz"), depends_on=["s2"]),
         ],
     }
     persisted = _persist_plan(project_root, registry, plan_dict)

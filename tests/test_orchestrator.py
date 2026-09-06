@@ -469,7 +469,7 @@ def _failing_command_plan_analyzer() -> _ScriptedPlanAnalyzer:
         def plan(self, request: PlanRequest) -> PlanResponse:
             from orch.plan_model import parse_project_plan
 
-            plan_dict = _plan_dict(command_argv=(PYTHON, "-c", "import sys; sys.exit(1)"))
+            plan_dict = _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--not-a-real-flag-xyz"))
             plan = parse_project_plan(plan_dict, goal=request.goal)
             return PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")
 
@@ -530,7 +530,7 @@ def test_failed_iteration_then_successful_repair_consumes_two_iterations(project
             from orch.plan_model import parse_project_plan
 
             self.attempts += 1
-            argv = (PYTHON, "-c", "import sys; sys.exit(1)") if self.attempts == 1 else (PYTHON, "-c", "import sys; sys.exit(0)")
+            argv = (PYTHON, "-m", "pytest", "--not-a-real-flag-xyz") if self.attempts == 1 else (PYTHON, "-m", "pytest", "--version")
             plan_dict = _plan_dict(command_argv=argv)
             plan = parse_project_plan(plan_dict, goal=request.goal)
             return PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")
@@ -574,7 +574,7 @@ def test_manager_saying_goal_complete_cannot_override_a_real_execution_failure(p
         def plan(self, request: PlanRequest) -> PlanResponse:
             from orch.plan_model import parse_project_plan
 
-            plan_dict = _plan_dict(command_argv=(PYTHON, "-c", "import sys; sys.exit(1)"))
+            plan_dict = _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--not-a-real-flag-xyz"))
             plan = parse_project_plan(plan_dict, goal=request.goal)
             return PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")
 
@@ -621,7 +621,7 @@ def test_manager_saying_goal_complete_cannot_override_incomplete_rollback(projec
         def plan(self, request: PlanRequest) -> PlanResponse:
             from orch.plan_model import parse_project_plan
 
-            plan_dict = _plan_dict(command_argv=(PYTHON, "-c", "import sys; sys.exit(1)"))
+            plan_dict = _plan_dict(command_argv=(PYTHON, "-m", "pytest", "--not-a-real-flag-xyz"))
             plan = parse_project_plan(plan_dict, goal=request.goal)
             return PlanResponse(status=ProviderStatus.SUCCESS, provider_name="claude", plan=plan, message="ok")
 
