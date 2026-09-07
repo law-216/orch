@@ -27,6 +27,7 @@ lock), never an abrupt process kill.
 from __future__ import annotations
 
 import ipaddress
+import sys
 import threading
 import time
 import urllib.error
@@ -101,6 +102,39 @@ def create_app():
     return app
 
 
+def _safe_use_colors() -> bool:
+    """Whether uvicorn's default log formatter should emit ANSI color
+    codes -- resolved HERE, explicitly, instead of left to uvicorn's own
+    auto-detection (Phase 4B M7 windowed-launcher fix).
+
+    Uvicorn's default logging config leaves `use_colors=None`, which makes
+    `uvicorn.logging.ColourizedFormatter.__init__` unconditionally call
+    `sys.stdout.isatty()` to decide. That is fine for an attached console,
+    but `sys.stdout` is `None` under PyInstaller's WINDOWED subsystem (see
+    `OrchLauncher.exe`, `console=False` in `packaging/orch.spec`) --
+    Python itself sets stdout/stderr to `None` there, mirroring the
+    historical `pythonw.exe` convention. `None.isatty()` then raises
+    `AttributeError`, which `logging.config.dictConfig` re-raises as
+    `ValueError("Unable to configure formatter 'default'")` -- crashing
+    server startup before a single request is served (reproduced directly
+    via `logging.config.dictConfig(uvicorn.config.LOGGING_CONFIG)` with
+    `sys.stdout = None`; see `tests/test_ui_server.py`).
+
+    Never raises regardless of what `sys.stdout` actually is (`None`, a
+    closed file, a fake without `isatty`, ...) -- any of those fail
+    CLOSED to `False` (plain, uncolored -- but still fully present --
+    output), never a crash. A real attached console still gets colored
+    output exactly as before this fix.
+    """
+    isatty = getattr(sys.stdout, "isatty", None)
+    if isatty is None:
+        return False
+    try:
+        return bool(isatty())
+    except Exception:
+        return False
+
+
 def build_server(app, *, host: str, port: int):
     """Construct (but do not run) the `uvicorn.Server` that will own this
     process's server lifetime -- see module docstring "DETERMINISTIC
@@ -110,7 +144,7 @@ def build_server(app, *, host: str, port: int):
     """
     import uvicorn
 
-    config = uvicorn.Config(app, host=host, port=port, log_level="warning")
+    config = uvicorn.Config(app, host=host, port=port, log_level="warning", use_colors=_safe_use_colors())
     return uvicorn.Server(config)
 
 
