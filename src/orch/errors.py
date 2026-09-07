@@ -378,6 +378,57 @@ class RoadmapRunAlreadyExistsError(OrchError):
     """
 
 
+class CredentialError(OrchError):
+    """Base class for controlled local credential-storage errors.
+
+    See `orch.credentials`. Every subclass here carries a FIXED,
+    non-secret-bearing message (optionally naming a `provider_ref`
+    connection id, never a credential value) -- never raw text from an
+    underlying OS credential backend/`keyring` exception, which could in
+    principle echo sensitive material. Callers raise these with `from
+    None` specifically to suppress Python's exception-chaining traceback
+    (`__cause__`/`__context__`), so an unsanitized backend exception can
+    never surface through a later, unrelated traceback print either.
+    """
+
+
+class CredentialStoreUnavailableError(CredentialError):
+    """The secure OS credential backend is not installed, not configured,
+    or currently unlockable on this machine.
+
+    Orch NEVER falls back to a less-secure storage mechanism (plaintext
+    file, YAML/JSON, `.env`, base64, or any other reversible obfuscation)
+    when this is raised -- see `orch.credentials`' module docstring.
+    """
+
+
+class CredentialWriteError(CredentialError):
+    """A credential could not be written to the secure backend.
+
+    Distinct from `CredentialStoreUnavailableError`: the backend itself is
+    reachable, but this specific write failed.
+    """
+
+
+class CredentialReadError(CredentialError):
+    """A credential could not be read from the secure backend.
+
+    Distinct from `CredentialStoreUnavailableError`: the backend itself is
+    reachable, but this specific read failed. Never raised for a simply
+    absent credential -- see `orch.credentials.CredentialStore.get`, which
+    returns `None` for "not found" rather than raising.
+    """
+
+
+class CredentialClearError(CredentialError):
+    """A credential could not be removed from the secure backend.
+
+    Never raised merely because the credential was already absent --
+    clearing an absent credential is an idempotent no-op; see
+    `orch.credentials.CredentialStore.clear`.
+    """
+
+
 class InvalidChangeSetError(OrchError):
     """A `ChangeSet`/`FileChange` (or its raw JSON) is malformed.
 

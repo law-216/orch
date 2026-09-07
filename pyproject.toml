@@ -13,6 +13,13 @@ dependencies = ["pyyaml>=6.0"]
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "httpx2>=2.0"]
 ui = ["fastapi>=0.115", "uvicorn>=0.30"]
+# OS-native secure credential storage (see src/orch/credentials.py). NOT
+# required by today's LOCAL_SUBSCRIPTION_CLI (Claude Code / Codex CLI)
+# workflow -- no active provider path depends on this yet, so it is
+# intentionally NOT included in `dev`/`ui`. A future milestone that wires
+# up a real API-key-backed provider connection is what will require an
+# install/packaging bundle to include this extra explicitly.
+credentials = ["keyring>=25.0"]
 
 [project.scripts]
 orch = "orch.cli:main"
