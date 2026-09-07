@@ -379,3 +379,177 @@ def test_no_credential_material_in_provider_connection_status(monkeypatch):
     serialized = str([dataclasses.asdict(info) for info in connections]).lower()
     for pattern in ("sk-", "api_key=", "apikey=", "password", "token=", "secret"):
         assert pattern not in serialized
+
+
+# ---------------------------------------------------------------------------
+# Phase 4A M5 -- Anthropic API local status + execution_ready.
+# ---------------------------------------------------------------------------
+
+
+def _anthropic_api_config(*, subscription_only: bool, provider_metered_api_enabled: bool, connection_id: str = "anthropic-api-work"):
+    from orch.config import BillingConfig
+
+    return OrchConfig(
+        billing=BillingConfig(subscription_only=subscription_only, provider_metered_api_enabled=provider_metered_api_enabled),
+        providers=ProvidersConfig(
+            default_analyzer="claude",
+            fallback_analyzers=("codex",),
+            connections=(
+                ProviderConnectionConfig(
+                    id="codex-cli", vendor=ProviderVendor.OPENAI, connection_type=ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI
+                ),
+                ProviderConnectionConfig(
+                    id=connection_id, vendor=ProviderVendor.ANTHROPIC, connection_type=ProviderConnectionType.API_KEY
+                ),
+            ),
+            roles=ProviderRoleAssignments(manager="codex-cli", primary_worker=connection_id),
+        ),
+    )
+
+
+def _anthropic_entry(config, credential_store, monkeypatch):
+    monkeypatch.setattr(provider_status.shutil, "which", lambda name: None)
+    connections = {
+        info.connection_id: info
+        for info in provider_status.describe_provider_status(config=config, credential_store=credential_store)
+    }
+    return connections["anthropic-api-work"]
+
+
+# 5. credential_configured=true, subscription_only=false,
+# provider_metered_api_enabled=true, status=None -> execution_ready=true.
+def test_anthropic_api_execution_ready_when_fully_authorized(monkeypatch):
+    from orch.credentials import InMemoryCredentialStore, SecretValue
+
+    store = InMemoryCredentialStore()
+    store.set("anthropic-api-work", SecretValue("orch-test-secret-DO-NOT-USE-12345"))
+    config = _anthropic_api_config(subscription_only=False, provider_metered_api_enabled=True)
+
+    entry = _anthropic_entry(config, store, monkeypatch)
+
+    assert entry.credential_configured is True
+    assert entry.execution_ready is True
+    assert entry.status is None  # never fabricated as "available"
+    assert entry.authenticated is None  # never inferred from credential possession
+
+
+# 6. Missing credential -> execution_ready=false.
+def test_anthropic_api_execution_not_ready_when_credential_missing(monkeypatch):
+    from orch.credentials import InMemoryCredentialStore
+
+    store = InMemoryCredentialStore()
+    config = _anthropic_api_config(subscription_only=False, provider_metered_api_enabled=True)
+
+    entry = _anthropic_entry(config, store, monkeypatch)
+
+    assert entry.credential_configured is False
+    assert entry.execution_ready is False
+
+
+# 7. subscription_only=true -> execution_ready=false regardless of everything else.
+def test_anthropic_api_execution_not_ready_when_subscription_only_true(monkeypatch):
+    from orch.credentials import InMemoryCredentialStore, SecretValue
+
+    store = InMemoryCredentialStore()
+    store.set("anthropic-api-work", SecretValue("orch-test-secret-DO-NOT-USE-12345"))
+    config = _anthropic_api_config(subscription_only=True, provider_metered_api_enabled=True)
+
+    entry = _anthropic_entry(config, store, monkeypatch)
+
+    assert entry.billing_authorized is False
+    assert entry.execution_ready is False
+
+
+# 8. provider_metered_api_enabled=false -> execution_ready=false.
+def test_anthropic_api_execution_not_ready_when_metered_api_disabled(monkeypatch):
+    from orch.credentials import InMemoryCredentialStore, SecretValue
+
+    store = InMemoryCredentialStore()
+    store.set("anthropic-api-work", SecretValue("orch-test-secret-DO-NOT-USE-12345"))
+    config = _anthropic_api_config(subscription_only=False, provider_metered_api_enabled=False)
+
+    entry = _anthropic_entry(config, store, monkeypatch)
+
+    assert entry.billing_authorized is False
+    assert entry.execution_ready is False
+
+
+def test_anthropic_api_local_status_credential_backend_unavailable_does_not_crash_endpoint(monkeypatch):
+    """A missing/unavailable secure credential backend (e.g. `keyring` not
+    installed) must never break the WHOLE endpoint -- other connections'
+    statuses must still be returned.
+    """
+    from orch.credentials import CredentialStore
+    from orch.errors import CredentialStoreUnavailableError
+
+    class _AlwaysUnavailableStore(CredentialStore):
+        def get(self, provider_ref):
+            raise CredentialStoreUnavailableError("nope")
+
+        def set(self, provider_ref, secret):
+            raise NotImplementedError
+
+        def clear(self, provider_ref):
+            raise NotImplementedError
+
+        def exists(self, provider_ref):
+            raise NotImplementedError
+
+    monkeypatch.setattr(provider_status.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(
+        provider_status, "check_claude_subscription_auth",
+        lambda **kwargs: (True, "", {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "pro"}),
+    )
+    monkeypatch.setattr(provider_status, "query_account_rate_limits", lambda **kwargs: _healthy_account_result())
+    config = _anthropic_api_config(subscription_only=False, provider_metered_api_enabled=True)
+
+    connections = {
+        info.connection_id: info
+        for info in provider_status.describe_provider_status(config=config, credential_store=_AlwaysUnavailableStore())
+    }
+
+    assert connections["codex-cli"].status == "available"  # other connections unaffected
+    anthropic_entry = connections["anthropic-api-work"]
+    assert anthropic_entry.credential_configured is None
+    assert anthropic_entry.execution_ready is False
+
+
+# 9. Provider status performs zero Anthropic API calls -- proven via a
+# CredentialStore spy that only ever records .get() calls, never anything
+# resembling a model/HTTP call (InMemoryCredentialStore itself never makes
+# one, but this also proves describe_provider_status never imports/uses
+# the anthropic SDK at all).
+def test_describe_provider_status_never_imports_anthropic_sdk(monkeypatch):
+    import sys
+
+    from orch.credentials import InMemoryCredentialStore, SecretValue
+
+    store = InMemoryCredentialStore()
+    store.set("anthropic-api-work", SecretValue("orch-test-secret-DO-NOT-USE-12345"))
+    config = _anthropic_api_config(subscription_only=False, provider_metered_api_enabled=True)
+    monkeypatch.setattr(provider_status.shutil, "which", lambda name: None)
+
+    before = set(sys.modules)
+    provider_status.describe_provider_status(config=config, credential_store=store)
+    after = set(sys.modules)
+
+    assert "anthropic" not in (after - before)
+
+
+# 10. credential_configured/billing_authorized/execution_ready remain
+# distinct from operational ProviderStatus (never collapsed into `status`).
+def test_local_configuration_state_distinct_from_operational_status(monkeypatch):
+    from orch.credentials import InMemoryCredentialStore, SecretValue
+
+    store = InMemoryCredentialStore()
+    store.set("anthropic-api-work", SecretValue("orch-test-secret-DO-NOT-USE-12345"))
+    config = _anthropic_api_config(subscription_only=False, provider_metered_api_enabled=True)
+
+    entry = _anthropic_entry(config, store, monkeypatch)
+
+    # `status` is a genuinely separate field from the three local-state
+    # fields, and stays None even though execution_ready is True.
+    assert entry.status is None
+    assert entry.execution_ready is True
+    assert entry.credential_configured is True
+    assert entry.billing_authorized is True

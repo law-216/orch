@@ -132,8 +132,13 @@ def test_existing_provider_names_unchanged() -> None:
 
 
 def test_provider_registry_unchanged() -> None:
-    assert PROVIDERS == {"claude": ClaudeCodeAnalyzer, "codex": CodexAnalyzer}
-    assert KNOWN_PROVIDER_NAMES == frozenset({"claude", "codex"})
+    # M5 additively registers "anthropic_api" (see orch.providers.anthropic_api)
+    # alongside these two -- this test proves "claude"/"codex" specifically
+    # remain byte-for-byte unchanged, not that the registry is closed to
+    # future additions.
+    assert PROVIDERS["claude"] is ClaudeCodeAnalyzer
+    assert PROVIDERS["codex"] is CodexAnalyzer
+    assert {"claude", "codex"} <= KNOWN_PROVIDER_NAMES
 
 
 def test_create_analyzer_unchanged() -> None:

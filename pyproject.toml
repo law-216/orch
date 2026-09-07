@@ -16,10 +16,20 @@ ui = ["fastapi>=0.115", "uvicorn>=0.30"]
 # OS-native secure credential storage (see src/orch/credentials.py). NOT
 # required by today's LOCAL_SUBSCRIPTION_CLI (Claude Code / Codex CLI)
 # workflow -- no active provider path depends on this yet, so it is
-# intentionally NOT included in `dev`/`ui`. A future milestone that wires
-# up a real API-key-backed provider connection is what will require an
-# install/packaging bundle to include this extra explicitly.
+# intentionally NOT included in `dev`/`ui`. See `api-anthropic` below for
+# the first connection type that actually needs it.
 credentials = ["keyring>=25.0"]
+# Anthropic API (anthropic + api_key) worker connection (see
+# src/orch/providers/anthropic_api.py, Phase 4A M5) -- the official
+# `anthropic` SDK, plus `credentials` (a real API-key connection is
+# useless without somewhere secure to read its credential from). STILL
+# NOT included in `dev`/`ui`: this extra is disabled-by-default even when
+# installed (billing.subscription_only=true and
+# billing.provider_metered_api_enabled=false both block execution until a
+# human explicitly relaxes them -- see CREDENTIALS.md). A future packaged
+# commercial build that wants to offer this connection type out of the
+# box is what should include this extra explicitly.
+api-anthropic = ["keyring>=25.0", "anthropic>=1.4"]
 
 [project.scripts]
 orch = "orch.cli:main"

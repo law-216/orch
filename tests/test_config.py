@@ -618,7 +618,7 @@ providers:
     primary_worker: openai-api
 """,
     )
-    with pytest.raises(ConfigError, match="no runnable WORKER implementation"):
+    with pytest.raises(ConfigError, match="no runnable PRIMARY WORKER implementation"):
         load_config(config_path)
 
 
@@ -642,7 +642,7 @@ providers:
       - openai-api
 """,
     )
-    with pytest.raises(ConfigError, match="no runnable WORKER implementation"):
+    with pytest.raises(ConfigError, match="not currently permitted as a FALLBACK WORKER"):
         load_config(config_path)
 
 
@@ -726,3 +726,187 @@ def test_validate_providers_false_with_known_legacy_name_still_resolves(tmp_path
     config = load_config(config_path, validate_providers=False)
     assert config.providers.primary_worker_connection == _CLAUDE_CODE_CLI
     assert config.providers.fallback_worker_connections == (_CODEX_CLI,)
+
+
+# ---------------------------------------------------------------------------
+# Phase 4A M5 -- Anthropic API (anthropic + api_key) support.
+# ---------------------------------------------------------------------------
+
+
+def test_provider_metered_api_enabled_defaults_to_false():
+    assert BillingConfig().provider_metered_api_enabled is False
+
+
+def test_provider_metered_api_enabled_parses_from_yaml(tmp_path: Path):
+    config_path = _write_config(tmp_path, "billing:\n  provider_metered_api_enabled: true\n")
+    config = load_config(config_path)
+    assert config.billing.provider_metered_api_enabled is True
+    # subscription_only keeps its own independent default -- setting the
+    # new flag never implicitly relaxes it.
+    assert config.billing.subscription_only is True
+
+
+def test_provider_metered_api_enabled_rejects_non_boolean(tmp_path: Path):
+    config_path = _write_config(tmp_path, 'billing:\n  provider_metered_api_enabled: "yes"\n')
+    with pytest.raises(ConfigError, match="provider_metered_api_enabled"):
+        load_config(config_path)
+
+_ANTHROPIC_API_WORK = ProviderConnectionConfig(
+    id="anthropic-api-work", vendor=ProviderVendor.ANTHROPIC, connection_type=ProviderConnectionType.API_KEY
+)
+
+
+def _new_style_anthropic_primary_worker_yaml(*, connection_id: str = "anthropic-api-work") -> str:
+    return f"""
+providers:
+  connections:
+    - id: codex-cli
+      vendor: openai
+      connection_type: local_subscription_cli
+    - id: {connection_id}
+      vendor: anthropic
+      connection_type: api_key
+  roles:
+    manager: codex-cli
+    primary_worker: {connection_id}
+"""
+
+
+# 1. Legacy default_analyzer="anthropic_api" is rejected in M5.
+def test_legacy_default_analyzer_anthropic_api_rejected(tmp_path: Path):
+    config_path = _write_config(tmp_path, "providers:\n  default_analyzer: anthropic_api\n")
+    with pytest.raises(ConfigError, match="Unknown provider 'anthropic_api'"):
+        load_config(config_path)
+
+
+# 2. Legacy fallback_analyzers=["anthropic_api"] is rejected.
+def test_legacy_fallback_analyzers_anthropic_api_rejected(tmp_path: Path):
+    config_path = _write_config(
+        tmp_path, "providers:\n  default_analyzer: claude\n  fallback_analyzers: [anthropic_api]\n"
+    )
+    with pytest.raises(ConfigError, match="Unknown provider 'anthropic_api'"):
+        load_config(config_path)
+
+
+def test_legacy_configurable_provider_names_stays_claude_and_codex_only():
+    from orch.providers import LEGACY_CONFIGURABLE_PROVIDER_NAMES
+
+    assert LEGACY_CONFIGURABLE_PROVIDER_NAMES == frozenset({"claude", "codex"})
+
+
+def test_known_provider_names_includes_anthropic_api_but_legacy_set_does_not():
+    from orch.providers import KNOWN_PROVIDER_NAMES, LEGACY_CONFIGURABLE_PROVIDER_NAMES
+
+    assert "anthropic_api" in KNOWN_PROVIDER_NAMES
+    assert "anthropic_api" not in LEGACY_CONFIGURABLE_PROVIDER_NAMES
+
+
+# 3. New-style anthropic+api_key primary_worker is the ONLY supported path.
+def test_new_style_anthropic_api_primary_worker_succeeds(tmp_path: Path):
+    config_path = _write_config(tmp_path, _new_style_anthropic_primary_worker_yaml())
+    config = load_config(config_path)
+    assert config.providers.primary_worker_connection == _ANTHROPIC_API_WORK
+    assert config.providers.default_analyzer == "anthropic_api"
+
+
+# Anthropic API cannot be assigned manager (unchanged from before M5, but
+# reconfirmed here since a manager-capability regression would otherwise
+# silently create a paid-manager path).
+def test_anthropic_api_still_rejected_as_manager(tmp_path: Path):
+    config_path = _write_config(
+        tmp_path,
+        """
+providers:
+  connections:
+    - id: anthropic-api-work
+      vendor: anthropic
+      connection_type: api_key
+  roles:
+    manager: anthropic-api-work
+    primary_worker: anthropic-api-work
+""",
+    )
+    with pytest.raises(ConfigError, match="no runnable MANAGER implementation"):
+        load_config(config_path)
+
+
+# 6 (of the additional regression list). Anthropic API rejected as
+# fallback_worker in M5.
+def test_anthropic_api_rejected_as_fallback_worker(tmp_path: Path):
+    config_path = _write_config(
+        tmp_path,
+        """
+providers:
+  connections:
+    - id: codex-cli
+      vendor: openai
+      connection_type: local_subscription_cli
+    - id: claude-code-cli
+      vendor: anthropic
+      connection_type: local_subscription_cli
+    - id: anthropic-api-work
+      vendor: anthropic
+      connection_type: api_key
+  roles:
+    manager: codex-cli
+    primary_worker: claude-code-cli
+    fallback_workers:
+      - anthropic-api-work
+""",
+    )
+    with pytest.raises(ConfigError, match="not currently permitted as a FALLBACK WORKER"):
+        load_config(config_path)
+
+
+def test_anthropic_api_primary_worker_capability_table_includes_it():
+    from orch.config import _RUNTIME_PRIMARY_WORKER_CAPABLE_CONNECTIONS
+
+    assert (ProviderVendor.ANTHROPIC, ProviderConnectionType.API_KEY) in _RUNTIME_PRIMARY_WORKER_CAPABLE_CONNECTIONS
+
+
+def test_anthropic_api_fallback_worker_capability_table_excludes_it():
+    from orch.config import _RUNTIME_FALLBACK_WORKER_CAPABLE_CONNECTIONS
+
+    assert (ProviderVendor.ANTHROPIC, ProviderConnectionType.API_KEY) not in _RUNTIME_FALLBACK_WORKER_CAPABLE_CONNECTIONS
+
+
+# Q. OpenAI API remains unsupported (neither primary nor fallback).
+def test_openai_api_key_still_unsupported_as_primary_or_fallback(tmp_path: Path):
+    primary_config = _write_config(
+        tmp_path,
+        """
+providers:
+  connections:
+    - id: codex-cli
+      vendor: openai
+      connection_type: local_subscription_cli
+    - id: openai-api
+      vendor: openai
+      connection_type: api_key
+  roles:
+    manager: codex-cli
+    primary_worker: openai-api
+""",
+    )
+    with pytest.raises(ConfigError, match="no runnable PRIMARY WORKER implementation"):
+        load_config(primary_config)
+
+
+# R. BUSINESS/ENTERPRISE remain unsupported for any role.
+@pytest.mark.parametrize("connection_type", ["business", "enterprise"])
+def test_business_and_enterprise_remain_unsupported_as_primary_worker(tmp_path: Path, connection_type: str):
+    config_path = _write_config(
+        tmp_path,
+        f"""
+providers:
+  connections:
+    - id: some-connection
+      vendor: anthropic
+      connection_type: {connection_type}
+  roles:
+    manager: some-connection
+    primary_worker: some-connection
+""",
+    )
+    with pytest.raises(ConfigError):
+        load_config(config_path)

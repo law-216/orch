@@ -94,3 +94,19 @@
   font-size: var(--font-size-xs);
   color: var(--color-text-muted);
 }
+
+.apiKeyStatusList {
+  margin: 2px 0 0;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px var(--space-3);
+  font-size: var(--font-size-sm);
+}
+
+.apiKeyStatusList dt {
+  color: var(--color-text-faint);
+}
+
+.apiKeyStatusList dd {
+  margin: 0;
+}

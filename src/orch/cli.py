@@ -1622,12 +1622,37 @@ def _doctor_login_command(info: ProviderConnectionStatus) -> str | None:
 
 def _doctor_overall_status(connections: tuple[ProviderConnectionStatus, ...]) -> str:
     """"ready" iff every connection actually IN USE (assigned to at least
-    one role) is `"available"`. A declared-but-unassigned connection
-    (active role or not, implemented or not) never blocks readiness --
-    only what Orch would actually reach for right now matters here.
+    one role -- manager, primary_worker, OR fallback_worker) is
+    `execution_ready`. A declared-but-unassigned connection never blocks
+    readiness -- only what Orch has actually been configured to reach for
+    matters here.
+
+    `execution_ready`, NOT `status == "available"` (see
+    `orch.provider_status`'s module docstring "`execution_ready` IS NOT
+    `status == "available"`"): for a `LOCAL_SUBSCRIPTION_CLI` connection
+    the two are identical (an unchanged formula, so this is a strict
+    upgrade with zero behavior change for Claude Code/Codex CLI), but for
+    an `anthropic`+`api_key` connection `execution_ready` can be `True`
+    while `status` stays `None` (no safe, non-billed remote check
+    exists) -- doctor reports `overall_status: "ready"` for that case
+    while STILL showing `status: null`/"Remote validity: not verified"
+    per-connection; this is intentional, truthful behavior, never
+    fabricated "available".
+
+    DOCTOR'S "ready" MEANS "Orch's BROADER CONFIGURED ENVIRONMENT is
+    healthy" -- deliberately BROADER than, and NOT the same question as,
+    "can THIS project launch right now." The latter
+    (`web/src/components/ProviderReadiness.tsx`'s launch gate) considers
+    ONLY active roles (manager/primary_worker) and explicitly treats a
+    fallback-only connection as optional. Doctor, by contrast, continues
+    to include fallback-only connections in its `overall_status` -- an
+    unhealthy configured fallback is still something a human operating
+    this machine should see flagged, even though it would never by itself
+    block a project from starting. These two "ready" signals are
+    deliberately NOT the same question and must not be conflated.
     """
     active = [info for info in connections if info.roles]
-    return "ready" if all(info.status == "available" for info in active) else "attention_needed"
+    return "ready" if all(info.execution_ready for info in active) else "attention_needed"
 
 
 def _doctor_to_dict(connections: tuple[ProviderConnectionStatus, ...], overall_status: str) -> dict[str, object]:
@@ -1665,6 +1690,9 @@ def _doctor_to_dict(connections: tuple[ProviderConnectionStatus, ...], overall_s
                 "detail_message": info.detail_message,
                 "subscription_only": info.subscription_only,
                 "paid_fallback_allowed": info.paid_fallback_allowed,
+                "credential_configured": info.credential_configured,
+                "billing_authorized": info.billing_authorized,
+                "execution_ready": info.execution_ready,
                 "login_command": _doctor_login_command(info),
             }
             for info in connections
@@ -1691,12 +1719,25 @@ def _render_doctor_text(connections: tuple[ProviderConnectionStatus, ...], overa
             lines.append("")
             continue
 
-        lines.append(f"  Status: {info.status}")
-        auth_text = "Unknown" if info.authenticated is None else ("Authenticated" if info.authenticated else "Not authenticated")
-        lines.append(f"  Authentication: {auth_text}")
         billing_text = "Included plan usage" if info.billing_model == "included_plan" else "Provider usage charges apply"
-        lines.append(f"  Billing: {billing_text}")
-        lines.append(f"  Subscription: {info.subscription_type or 'Not reliably known'}")
+
+        if info.credential_configured is not None or info.billing_authorized is not None:
+            # A connection type with LOCAL, non-operational state (e.g.
+            # anthropic+api_key) -- status stays "not checked" rather than
+            # a fabricated operational result; see
+            # `orch.provider_status`'s module docstring.
+            lines.append(f"  Operational status: {'not checked' if info.status is None else info.status}")
+            lines.append(f"  Credential: {'configured' if info.credential_configured else 'not configured'}")
+            lines.append(f"  Billing: {billing_text} ({'authorized' if info.billing_authorized else 'not authorized'})")
+            lines.append("  Remote validity: not verified")
+            lines.append(f"  Execution ready: {'yes' if info.execution_ready else 'no'}")
+        else:
+            lines.append(f"  Status: {info.status}")
+            auth_text = "Unknown" if info.authenticated is None else ("Authenticated" if info.authenticated else "Not authenticated")
+            lines.append(f"  Authentication: {auth_text}")
+            lines.append(f"  Billing: {billing_text}")
+            lines.append(f"  Subscription: {info.subscription_type or 'Not reliably known'}")
+
         if info.detail_message:
             lines.append(f"  {info.detail_message}")
         login_command = _doctor_login_command(info)

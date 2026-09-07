@@ -583,3 +583,121 @@ def test_billing_safety_preserved_when_codex_is_reordered_to_the_front(
     assert result.provider_name == "claude"
     codex_attempt = next(a for a in result.attempts if a.provider_name == "codex")
     assert codex_attempt.status == ProviderStatus.BILLING_UNCERTAIN
+
+
+# ---------------------------------------------------------------------------
+# Phase 4A M5 -- connection-aware build_provider_chain.
+# ---------------------------------------------------------------------------
+
+
+def test_build_provider_chain_default_config_unchanged():
+    """The connection-aware path must produce the exact same classes as
+    the pre-M5 name-based path for today's default/legacy-derived config.
+    """
+    from orch.project_init import build_provider_chain
+    from orch.providers.claude import ClaudeCodeAnalyzer
+    from orch.providers.codex import CodexAnalyzer
+
+    chain = build_provider_chain()
+
+    assert len(chain) == 2
+    assert isinstance(chain[0], ClaudeCodeAnalyzer)
+    assert isinstance(chain[1], CodexAnalyzer)
+
+
+def test_build_provider_chain_preserves_actual_connection_id():
+    """A connection's REAL `.id` (not a synthetic default) must reach the
+    constructed `AnthropicApiAnalyzer` -- the core M5 correction.
+    """
+    from orch.config import OrchConfig, ProviderConnectionConfig, ProviderRoleAssignments, ProvidersConfig
+    from orch.project_init import build_provider_chain
+    from orch.providers.anthropic_api import AnthropicApiAnalyzer
+    from orch.providers.domain import ProviderConnectionType, ProviderVendor
+
+    config = OrchConfig(
+        providers=ProvidersConfig(
+            default_analyzer="claude",
+            fallback_analyzers=("codex",),
+            connections=(
+                ProviderConnectionConfig(
+                    id="codex-cli", vendor=ProviderVendor.OPENAI, connection_type=ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI
+                ),
+                ProviderConnectionConfig(
+                    id="anthropic-api-work", vendor=ProviderVendor.ANTHROPIC, connection_type=ProviderConnectionType.API_KEY
+                ),
+            ),
+            roles=ProviderRoleAssignments(manager="codex-cli", primary_worker="anthropic-api-work"),
+        )
+    )
+
+    chain = build_provider_chain(config)
+
+    assert len(chain) == 1
+    assert isinstance(chain[0], AnthropicApiAnalyzer)
+    assert chain[0]._connection_id == "anthropic-api-work"
+    assert chain[0]._connection_id != "anthropic-api"  # never the synthetic default
+
+
+# 1/2 (additional regression list). Two Anthropic API connection ids
+# retain independent CredentialStore refs; selecting one never reads the
+# other's credential.
+@pytest.mark.parametrize("connection_id", ["anthropic-api-personal", "anthropic-api-work"])
+def test_build_provider_chain_two_anthropic_connections_stay_independent(connection_id: str):
+    from orch.config import OrchConfig, ProviderConnectionConfig, ProviderRoleAssignments, ProvidersConfig
+    from orch.credentials import InMemoryCredentialStore, SecretValue
+    from orch.project_init import build_provider_chain
+    from orch.providers.domain import ProviderConnectionType, ProviderVendor
+
+    store = InMemoryCredentialStore()
+    store.set("anthropic-api-personal", SecretValue("orch-test-secret-personal-11111"))
+    store.set("anthropic-api-work", SecretValue("orch-test-secret-work-22222"))
+
+    config = OrchConfig(
+        providers=ProvidersConfig(
+            default_analyzer="claude",
+            fallback_analyzers=("codex",),
+            connections=(
+                ProviderConnectionConfig(
+                    id="codex-cli", vendor=ProviderVendor.OPENAI, connection_type=ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI
+                ),
+                ProviderConnectionConfig(
+                    id=connection_id, vendor=ProviderVendor.ANTHROPIC, connection_type=ProviderConnectionType.API_KEY
+                ),
+            ),
+            roles=ProviderRoleAssignments(manager="codex-cli", primary_worker=connection_id),
+        )
+    )
+
+    chain = build_provider_chain(config)
+    analyzer = chain[0]
+    analyzer._credential_store = store  # inject the shared spy store post-construction
+
+    # Both gates default False on this analyzer -- only the CREDENTIAL LOOKUP
+    # matters for this test, so authorize just enough to reach it.
+    analyzer.subscription_only = False
+    analyzer.provider_metered_api_enabled = True
+    preflight_result = analyzer._run_billing_and_credential_preflight()
+
+    expected_secret = "orch-test-secret-personal-11111" if connection_id == "anthropic-api-personal" else "orch-test-secret-work-22222"
+    other_secret = "orch-test-secret-work-22222" if connection_id == "anthropic-api-personal" else "orch-test-secret-personal-11111"
+    assert preflight_result.api_key == expected_secret
+    assert preflight_result.api_key != other_secret
+
+
+# 8 (of the additional regression list). Claude usage exhaustion cannot
+# reach Anthropic API through either new-style or legacy fallback
+# configuration.
+def test_claude_usage_limit_never_reaches_anthropic_api_via_router():
+    """Even if an AnthropicApiAnalyzer instance existed, AnalyzerRouter only
+    ever calls analyzers actually present in the chain it was given --
+    there is no code path where a Claude failure causes Orch to construct
+    or invoke a DIFFERENT analyzer not already in that chain. This proves
+    the chain `build_provider_chain` builds for default/legacy config
+    NEVER includes an Anthropic API analyzer at all.
+    """
+    from orch.project_init import build_provider_chain
+    from orch.providers.anthropic_api import AnthropicApiAnalyzer
+
+    chain = build_provider_chain()
+
+    assert not any(isinstance(analyzer, AnthropicApiAnalyzer) for analyzer in chain)

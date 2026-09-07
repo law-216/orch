@@ -30,7 +30,16 @@ def _connection(
     authenticated: bool | None = None,
     subscription_type: str | None = None,
     detail_message: str = "",
+    credential_configured: bool | None = None,
+    billing_authorized: bool | None = None,
+    execution_ready: bool | None = None,
 ) -> ProviderConnectionStatus:
+    # Default `execution_ready` to the same formula
+    # `orch.provider_status.describe_provider_status` uses for
+    # LOCAL_SUBSCRIPTION_CLI connections (`status == "available"`) unless
+    # a test explicitly overrides it (e.g. for an API_KEY-style fixture
+    # where `execution_ready` can be True while `status` stays None).
+    resolved_execution_ready = execution_ready if execution_ready is not None else (status == "available")
     return ProviderConnectionStatus(
         connection_id=connection_id,
         vendor=vendor,
@@ -46,6 +55,9 @@ def _connection(
         detail_message=detail_message,
         subscription_only=True,
         paid_fallback_allowed=False,
+        credential_configured=credential_configured,
+        billing_authorized=billing_authorized,
+        execution_ready=resolved_execution_ready,
     )
 
 
@@ -238,6 +250,64 @@ def test_doctor_unsupported_connection_does_not_block_overall_ready(monkeypatch,
 
     payload = json.loads(capsys.readouterr().out)
     assert payload["overall_status"] == "ready"
+
+
+# ---------------------------------------------------------------------------
+# Phase 4A M5 -- execution_ready vs. operational status for Anthropic API.
+# ---------------------------------------------------------------------------
+
+_ANTHROPIC_API_EXECUTION_READY = (
+    _connection(
+        connection_id="anthropic-api-work", vendor="anthropic", connection_type="api_key",
+        display_name="Anthropic API", roles=("primary_worker",), status=None,
+        billing_model="provider_metered", credential_configured=True, billing_authorized=True,
+        execution_ready=True, detail_message="Credential configured and paid API usage authorized; remote validity has not been checked.",
+    ),
+)
+
+
+# 11. Doctor overall_status can be ready for an execution-ready Anthropic
+# API connection while still reporting remote validity as unverified.
+def test_doctor_overall_ready_for_execution_ready_anthropic_connection_with_unverified_status(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "describe_provider_status", lambda: _ANTHROPIC_API_EXECUTION_READY)
+
+    main(["doctor", "--json"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["overall_status"] == "ready"
+    entry = payload["connections"][0]
+    assert entry["execution_ready"] is True
+    assert entry["status"] is None  # never fabricated as "available"
+
+
+def test_doctor_text_shows_execution_ready_and_unverified_remote_validity(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "describe_provider_status", lambda: _ANTHROPIC_API_EXECUTION_READY)
+
+    main(["doctor"])
+
+    captured = capsys.readouterr()
+    assert "Execution ready: yes" in captured.out
+    assert "Remote validity: not verified" in captured.out
+    assert "Overall: ready" in captured.out
+    # Never rendered as a fabricated operational "Status: available".
+    assert "Status: available" not in captured.out
+
+
+def test_doctor_overall_attention_needed_when_execution_not_ready(monkeypatch, capsys):
+    not_ready = (
+        _connection(
+            connection_id="anthropic-api-work", vendor="anthropic", connection_type="api_key",
+            display_name="Anthropic API", roles=("primary_worker",), status=None,
+            billing_model="provider_metered", credential_configured=False, billing_authorized=True,
+            execution_ready=False, detail_message="Paid API usage is authorized, but no credential is configured for this connection.",
+        ),
+    )
+    monkeypatch.setattr(cli, "describe_provider_status", lambda: not_ready)
+
+    main(["doctor", "--json"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["overall_status"] == "attention_needed"
 
 
 def test_doctor_text_shows_implementation_state_not_auth_failure(monkeypatch, capsys):

@@ -435,6 +435,14 @@ class ProviderConnectionStatusSchema(BaseModel):
     detail_message: str
     subscription_only: bool
     paid_fallback_allowed: bool
+    # Phase 4A M5 -- local configuration state, kept separate from `status`
+    # (the operational probe outcome). See `orch.provider_status
+    # .ProviderConnectionStatus`'s docstring. `credential_configured`/
+    # `billing_authorized` are `None` for connection types (like
+    # LOCAL_SUBSCRIPTION_CLI) that don't use `orch.credentials.CredentialStore`.
+    credential_configured: bool | None = None
+    billing_authorized: bool | None = None
+    execution_ready: bool = False
 
 
 def provider_connection_status_schema(info: ProviderConnectionStatus) -> ProviderConnectionStatusSchema:
@@ -445,6 +453,8 @@ def provider_connection_status_schema(info: ProviderConnectionStatus) -> Provide
         authenticated=info.authenticated, subscription_type=info.subscription_type,
         detail_message=info.detail_message, subscription_only=info.subscription_only,
         paid_fallback_allowed=info.paid_fallback_allowed,
+        credential_configured=info.credential_configured, billing_authorized=info.billing_authorized,
+        execution_ready=info.execution_ready,
     )
 
 

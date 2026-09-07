@@ -64,6 +64,7 @@ from orch.providers.base import (
 )
 from orch.providers.change_generation import ChangeGenerationRequest, ChangeGenerationResponse
 from orch.providers.domain import ProviderConnectionType, ProviderIdentity, ProviderVendor
+from orch.providers.response_parsing import strip_markdown_fence
 from orch.providers.prompt import (
     build_analysis_prompt,
     build_change_generation_prompt,
@@ -145,22 +146,12 @@ def _looks_like_auth_required(text: str) -> bool:
     return any(marker in lowered for marker in _AUTH_REQUIRED_MARKERS)
 
 
-def _strip_markdown_fence(text: str) -> str:
-    """Strip a single leading/trailing ``` fence, if present.
-
-    Claude is explicitly instructed not to use fences; this is a small,
-    defensive allowance for that instruction being followed imperfectly.
-    It never substitutes for strict JSON parsing and schema validation --
-    those still run on whatever this returns.
-    """
-    stripped = text.strip()
-    if stripped.startswith("```"):
-        first_newline = stripped.find("\n")
-        if first_newline != -1:
-            stripped = stripped[first_newline + 1 :]
-        if stripped.endswith("```"):
-            stripped = stripped[:-3]
-    return stripped.strip()
+# Canonical implementation now lives in `orch.providers.response_parsing`
+# (shared by every worker provider adapter -- see that module's docstring).
+# Re-exported under this module's original private name so every existing
+# call site below (and any external import of `claude._strip_markdown_fence`)
+# keeps working unchanged.
+_strip_markdown_fence = strip_markdown_fence
 
 
 def _as_plan_response(response: AnalysisResponse) -> PlanResponse:

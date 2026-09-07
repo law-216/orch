@@ -27,6 +27,9 @@ const CONNECTIONS: ProviderConnectionStatus[] = [
     detail_message: "Claude Code is not logged in.",
     subscription_only: true,
     paid_fallback_allowed: false,
+    credential_configured: null,
+    billing_authorized: null,
+    execution_ready: false,
   },
   {
     connection_id: "codex-cli",
@@ -43,6 +46,9 @@ const CONNECTIONS: ProviderConnectionStatus[] = [
     detail_message: "Codex account and rate-limit state look healthy.",
     subscription_only: true,
     paid_fallback_allowed: false,
+    credential_configured: null,
+    billing_authorized: null,
+    execution_ready: true,
   },
 ];
 
@@ -63,8 +69,33 @@ const WITH_UNSUPPORTED: ProviderConnectionStatus[] = [
     detail_message: "'api_key' connections for openai have no runtime implementation in this Orch version yet.",
     subscription_only: true,
     paid_fallback_allowed: false,
+    credential_configured: null,
+    billing_authorized: null,
+    execution_ready: false,
   },
 ];
+
+// Phase 4A M5 -- a fully-authorized, credential-configured, but
+// remote-unverified Anthropic API connection.
+const ANTHROPIC_API_READY: ProviderConnectionStatus = {
+  connection_id: "anthropic-api-work",
+  vendor: "anthropic",
+  connection_type: "api_key",
+  display_name: "Anthropic API",
+  roles: ["primary_worker"],
+  runtime_supported: true,
+  implementation_status: "supported",
+  status: null,
+  billing_model: "provider_metered",
+  authenticated: null,
+  subscription_type: null,
+  detail_message: "Credential configured and paid API usage authorized; remote validity has not been checked.",
+  subscription_only: false,
+  paid_fallback_allowed: false,
+  credential_configured: true,
+  billing_authorized: true,
+  execution_ready: true,
+};
 
 describe("ProvidersPage", () => {
   // Q. Anthropic connection renders Claude Code / Included plan usage / Primary Worker.
@@ -172,6 +203,31 @@ describe("ProvidersPage", () => {
     for (const pattern of ["sk-", "password", "secret"]) {
       expect(text).not.toContain(pattern);
     }
+  });
+
+  // Z. Providers GUI represents Anthropic API billing/readiness truthfully.
+  it("renders a fully-authorized Anthropic API connection truthfully, never as bare Ready/Available", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(jsonResponse([ANTHROPIC_API_READY]))));
+    render(<ProvidersPage />);
+
+    await waitFor(() => expect(screen.getByText("Anthropic API")).toBeInTheDocument());
+    expect(screen.getByText("Provider usage charges apply")).toBeInTheDocument();
+    expect(screen.getByText("Not checked")).toBeInTheDocument();
+    expect(screen.getByText("Configured")).toBeInTheDocument();
+    expect(screen.getByText("Authorized")).toBeInTheDocument();
+    expect(screen.getByText("Not verified")).toBeInTheDocument();
+  });
+
+  // 12. Provider card never converts execution_ready=true into operational
+  // "available"/bare "Ready".
+  it("never renders bare Ready/Available for an execution-ready but unverified Anthropic API connection", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(jsonResponse([ANTHROPIC_API_READY]))));
+    render(<ProvidersPage />);
+
+    await waitFor(() => expect(screen.getByText("Anthropic API")).toBeInTheDocument());
+    expect(screen.queryByText("Ready", { exact: true })).not.toBeInTheDocument();
+    expect(screen.queryByText("Available", { exact: true })).not.toBeInTheDocument();
+    expect(screen.getByText("Ready to attempt")).toBeInTheDocument();
   });
 
   it("renders an ErrorState on API failure", async () => {

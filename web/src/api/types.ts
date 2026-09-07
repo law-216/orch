@@ -201,6 +201,17 @@ export interface ProviderConnectionStatus {
   detail_message: string;
   subscription_only: boolean;
   paid_fallback_allowed: boolean;
+  // Phase 4A M5 -- LOCAL configuration state, kept separate from `status`
+  // (the operational probe outcome). `null` for connection types (like
+  // LOCAL_SUBSCRIPTION_CLI) that don't use a CredentialStore.
+  credential_configured: boolean | null;
+  billing_authorized: boolean | null;
+  // Deterministic LOCAL launch-readiness signal -- NOT the same question
+  // as `status === "available"`. For LOCAL_SUBSCRIPTION_CLI the two
+  // coincide; for an API_KEY connection this can be true while `status`
+  // stays null (no safe, non-billed remote check exists). This is what
+  // launch/doctor readiness gates on -- never `status` directly.
+  execution_ready: boolean;
 }
 
 export interface SettingsStatus {

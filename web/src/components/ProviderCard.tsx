@@ -18,6 +18,22 @@ const STATUS_LABEL: Record<string, { label: string; tone: string }> = {
 // is false, regardless of whatever (always-null) `status` value arrives.
 const NOT_IMPLEMENTED_STATUS = { label: "Not yet implemented", tone: styles.toneUnavailable };
 
+// Badge for a connection with LOCAL-ONLY state (`credential_configured`
+// is not null -- e.g. an API_KEY connection): NEVER "Ready"/"Available"
+// (see Phase 4A M5's "Do not invent Ready from possession of a credential
+// alone"). "Ready to attempt" is used specifically -- distinct wording
+// from a verified operational "Ready" -- when every LOCAL prerequisite is
+// satisfied but remote validity was never checked.
+function apiKeyStatusBadge(connection: ProviderConnectionStatus): { label: string; tone: string } {
+  if (!connection.credential_configured) {
+    return { label: "Not configured", tone: styles.toneUnavailable };
+  }
+  if (!connection.billing_authorized) {
+    return { label: "Usage disabled", tone: styles.toneWaiting };
+  }
+  return { label: "Ready to attempt", tone: styles.toneWaiting };
+}
+
 const VENDOR_LABEL: Record<string, string> = {
   anthropic: "Anthropic",
   openai: "OpenAI",
@@ -47,9 +63,12 @@ const BILLING_LABEL: Record<string, string> = {
 };
 
 export function ProviderCard({ connection }: { connection: ProviderConnectionStatus }) {
-  const status = connection.runtime_supported
-    ? STATUS_LABEL[connection.status ?? "unknown"] ?? STATUS_LABEL.unknown
-    : NOT_IMPLEMENTED_STATUS;
+  const hasLocalOnlyState = connection.credential_configured !== null && connection.credential_configured !== undefined;
+  const status = !connection.runtime_supported
+    ? NOT_IMPLEMENTED_STATUS
+    : hasLocalOnlyState
+      ? apiKeyStatusBadge(connection)
+      : (STATUS_LABEL[connection.status ?? "unknown"] ?? STATUS_LABEL.unknown);
   const vendorLabel = VENDOR_LABEL[connection.vendor] ?? connection.vendor;
   const connectionTypeLabel = CONNECTION_TYPE_LABEL[connection.connection_type] ?? connection.connection_type;
   const billingLabel = BILLING_LABEL[connection.billing_model] ?? connection.billing_model;
@@ -85,7 +104,30 @@ export function ProviderCard({ connection }: { connection: ProviderConnectionSta
         )}
       </div>
 
-      {connection.runtime_supported ? (
+      {!connection.runtime_supported ? (
+        <div className={styles.section}>
+          <p className={styles.sectionLabel}>Implementation</p>
+          <p className={styles.sectionValue}>Not supported by this Orch version yet.</p>
+        </div>
+      ) : hasLocalOnlyState ? (
+        // API_KEY-style connection: LOCAL configuration state only -- see
+        // module comment above. Never claims an operational result;
+        // "Operational status" is always "Not checked" here because
+        // no safe, non-billed remote check exists for this connection type.
+        <div className={styles.section}>
+          <p className={styles.sectionLabel}>Authentication</p>
+          <dl className={styles.apiKeyStatusList}>
+            <dt>Operational status</dt>
+            <dd>Not checked</dd>
+            <dt>Credential</dt>
+            <dd>{connection.credential_configured ? "Configured" : "Not configured"}</dd>
+            <dt>Billing</dt>
+            <dd>{connection.billing_authorized ? "Authorized" : "Not authorized"}</dd>
+            <dt>Remote validity</dt>
+            <dd>Not verified</dd>
+          </dl>
+        </div>
+      ) : (
         <div className={styles.section}>
           <p className={styles.sectionLabel}>Authentication</p>
           <p className={styles.sectionValue}>
@@ -95,11 +137,6 @@ export function ProviderCard({ connection }: { connection: ProviderConnectionSta
                 ? "Not authenticated"
                 : "Unknown"}
           </p>
-        </div>
-      ) : (
-        <div className={styles.section}>
-          <p className={styles.sectionLabel}>Implementation</p>
-          <p className={styles.sectionValue}>Not supported by this Orch version yet.</p>
         </div>
       )}
 

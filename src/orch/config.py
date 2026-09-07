@@ -19,7 +19,9 @@ Resolution order for the default (no explicit `path` given) case:
 Unknown provider names in `providers.default_analyzer` /
 `providers.fallback_analyzers` raise `ConfigError` -- a controlled error,
 never a raw KeyError/traceback -- validated against
-`orch.providers.KNOWN_PROVIDER_NAMES`.
+`orch.providers.LEGACY_CONFIGURABLE_PROVIDER_NAMES` (deliberately smaller
+than `orch.providers.KNOWN_PROVIDER_NAMES`/`PROVIDERS`, the internal
+runtime registry -- see that constant's own docstring).
 """
 
 from __future__ import annotations
@@ -40,11 +42,34 @@ _MAX_PARENT_SEARCH_DEPTH = 8
 
 @dataclass(frozen=True)
 class BillingConfig:
-    """Orch's billing policy: subscription-only usage, never silent paid fallback."""
+    """Orch's billing policy: subscription-only usage, never silent paid fallback.
+
+    `provider_metered_api_enabled` (Phase 4A M5) is a SEPARATE, explicit
+    authorization for provider-metered `API_KEY` connections (e.g.
+    `orch.providers.anthropic_api.AnthropicApiAnalyzer`) -- never conflated
+    with `allow_paid_fallback` (which remains Codex-CLI-specific: whether
+    to skip Codex's own billing-source verification) or with
+    `subscription_only` itself. `subscription_only` remains the UMBRELLA
+    safety gate: it is NOT redefined to mean "only applies to
+    LOCAL_SUBSCRIPTION_CLI" -- a provider-metered API call is blocked
+    whenever `subscription_only` is `True`, REGARDLESS of
+    `provider_metered_api_enabled`. Both must be explicitly relaxed
+    (`subscription_only=False` AND `provider_metered_api_enabled=True`)
+    before any `API_KEY` connection may execute -- see
+    `orch.providers.anthropic_api`'s module docstring "BILLING IS DOUBLY
+    FAIL-CLOSED BY DEFAULT". Defaults to `False`: API execution is blocked
+    by default even before `subscription_only` is considered. This is
+    GLOBAL configuration only (`config/global.yaml`) -- never read from
+    project-generated content (`.orch/`, roadmaps, project rules, source
+    code), so a cloned/malicious project can never enable paid API usage,
+    and no AI provider output may ever set it (nothing in the manager/
+    worker decision pipeline writes to `BillingConfig`).
+    """
 
     subscription_only: bool = True
     allow_paid_fallback: bool = False
     on_usage_limit: str = "wait_and_resume"
+    provider_metered_api_enabled: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -137,8 +162,8 @@ _CODEX_CLI_CONNECTION = ProviderConnectionConfig(
     id="codex-cli", vendor=ProviderVendor.OPENAI, connection_type=ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI
 )
 
-# Maps a legacy `orch.providers.KNOWN_PROVIDER_NAMES` value to the ONE
-# connection it corresponds to. Every legacy name known today maps here;
+# Maps a legacy `orch.providers.LEGACY_CONFIGURABLE_PROVIDER_NAMES` value
+# to the ONE connection it corresponds to. Every legacy name known today maps here;
 # see `_derive_connections_and_roles_from_legacy` for what happens if a
 # (validation-bypassed) name does not.
 _LEGACY_WORKER_CONNECTION_BY_NAME: dict[str, ProviderConnectionConfig] = {
@@ -160,21 +185,63 @@ _MANAGER_CONNECTION = _CODEX_CLI_CONNECTION
 # `api_key`/`business`/`enterprise` have none for any vendor -- assigning
 # any of those to `providers.roles.manager` is a config-time `ConfigError`
 # (see `_require_manager_capable`), never a silent fallback to
-# `OpenAIManagerProvider()`.
+# `OpenAIManagerProvider()`. Anthropic + API_KEY (Phase 4A M5) is
+# DELIBERATELY absent here -- no Anthropic manager implementation exists;
+# see `orch.providers.anthropic_api`'s module docstring.
 _RUNTIME_MANAGER_CAPABLE_CONNECTIONS: frozenset[tuple[ProviderVendor, ProviderConnectionType]] = frozenset(
     {(ProviderVendor.OPENAI, ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI)}
 )
 
+# EXACTLY the (vendor, connection_type) pairs that may be assigned
+# `providers.roles.primary_worker`. Phase 4A M5 adds Anthropic + API_KEY
+# here -- `orch.providers.anthropic_api.AnthropicApiAnalyzer` is a real,
+# runnable worker implementation, gated at RUNTIME by its own billing
+# preflight (`subscription_only` + `billing.provider_metered_api_enabled`),
+# never by this config-time capability check alone.
+_RUNTIME_PRIMARY_WORKER_CAPABLE_CONNECTIONS: frozenset[tuple[ProviderVendor, ProviderConnectionType]] = frozenset(
+    {
+        (ProviderVendor.ANTHROPIC, ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI),
+        (ProviderVendor.OPENAI, ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI),
+        (ProviderVendor.ANTHROPIC, ProviderConnectionType.API_KEY),
+    }
+)
+
+# EXACTLY the (vendor, connection_type) pairs that may be assigned
+# `providers.roles.fallback_workers`. Anthropic + API_KEY is DELIBERATELY
+# EXCLUDED here in M5 -- see "NO PAID API FALLBACK IN M5": if it were
+# fallback-capable, a Claude usage limit/outage could cause
+# `orch.providers.router.AnalyzerRouter` to reach a provider-metered
+# Anthropic API call automatically merely because it happened to be
+# configured as a fallback -- exactly the silent subscription-to-paid
+# transition Orch must never perform on its own. This is a hard,
+# config-time rejection (`ConfigError`), not merely a runtime billing gate
+# -- a user cannot even SAVE a configuration that assigns it here. A
+# future, deliberately-designed paid-fallback policy may lift this
+# restriction; until then, `AnthropicApiAnalyzer` may only ever be
+# constructed as `primary_worker`.
+_RUNTIME_FALLBACK_WORKER_CAPABLE_CONNECTIONS: frozenset[tuple[ProviderVendor, ProviderConnectionType]] = frozenset(
+    {
+        (ProviderVendor.ANTHROPIC, ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI),
+        (ProviderVendor.OPENAI, ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI),
+    }
+)
+
 # EXACTLY the (vendor, connection_type) pairs with a real, runnable
 # `orch.providers.base.ProjectAnalyzer` implementation today, mapped to the
-# legacy runtime name `orch.providers.create_analyzer` accepts. Used both to
-# validate `primary_worker`/`fallback_workers` role assignments (see
-# `_require_worker_capable`) and to derive `default_analyzer`/
-# `fallback_analyzers` from a new-style `roles` configuration (see
-# `_derive_legacy_from_roles`).
+# INTERNAL runtime name `orch.providers.create_analyzer`/
+# `orch.providers.PROVIDERS` uses -- NOT necessarily a name legacy
+# `providers.default_analyzer`/`fallback_analyzers` configuration may use
+# (see `orch.providers.LEGACY_CONFIGURABLE_PROVIDER_NAMES`, which stays
+# deliberately smaller). Used only to derive a legacy-compatible
+# `default_analyzer`/`fallback_analyzers` VALUE from a new-style `roles`
+# configuration for informational/backward-compat purposes (see
+# `_derive_legacy_from_roles`) -- never to decide whether a role
+# ASSIGNMENT is allowed (that is `_RUNTIME_PRIMARY_WORKER_CAPABLE_CONNECTIONS`/
+# `_RUNTIME_FALLBACK_WORKER_CAPABLE_CONNECTIONS`'s job).
 _WORKER_RUNTIME_NAME_BY_VENDOR_TYPE: dict[tuple[ProviderVendor, ProviderConnectionType], str] = {
     (ProviderVendor.ANTHROPIC, ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI): "claude",
     (ProviderVendor.OPENAI, ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI): "codex",
+    (ProviderVendor.ANTHROPIC, ProviderConnectionType.API_KEY): "anthropic_api",
 }
 
 
@@ -196,14 +263,27 @@ def _require_manager_capable(connection: ProviderConnectionConfig, *, field_name
     )
 
 
-def _require_worker_capable(connection: ProviderConnectionConfig, *, field_name: str) -> None:
-    if (connection.vendor, connection.connection_type) in _WORKER_RUNTIME_NAME_BY_VENDOR_TYPE:
+def _require_primary_worker_capable(connection: ProviderConnectionConfig, *, field_name: str) -> None:
+    if (connection.vendor, connection.connection_type) in _RUNTIME_PRIMARY_WORKER_CAPABLE_CONNECTIONS:
         return
     raise ConfigError(
         f"Configuration field '{field_name}' references connection '{connection.id}' "
         f"(vendor={connection.vendor.value}, connection_type={connection.connection_type.value}), which has no "
-        "runnable WORKER implementation yet. Currently supported worker connections: "
-        f"{_describe_capable_connections(_WORKER_RUNTIME_NAME_BY_VENDOR_TYPE)}."
+        "runnable PRIMARY WORKER implementation yet. Currently supported primary-worker connections: "
+        f"{_describe_capable_connections(_RUNTIME_PRIMARY_WORKER_CAPABLE_CONNECTIONS)}."
+    )
+
+
+def _require_fallback_worker_capable(connection: ProviderConnectionConfig, *, field_name: str) -> None:
+    if (connection.vendor, connection.connection_type) in _RUNTIME_FALLBACK_WORKER_CAPABLE_CONNECTIONS:
+        return
+    raise ConfigError(
+        f"Configuration field '{field_name}' references connection '{connection.id}' "
+        f"(vendor={connection.vendor.value}, connection_type={connection.connection_type.value}), which is not "
+        "currently permitted as a FALLBACK WORKER (either it has no runnable worker implementation, or it is "
+        "deliberately restricted to primary_worker only -- e.g. Anthropic + API_KEY, see 'NO PAID API FALLBACK IN "
+        "M5' in orch.providers.anthropic_api). Currently supported fallback-worker connections: "
+        f"{_describe_capable_connections(_RUNTIME_FALLBACK_WORKER_CAPABLE_CONNECTIONS)}."
     )
 
 
@@ -220,7 +300,7 @@ def _derive_connections_and_roles_from_legacy(
     entry is not a name `_LEGACY_WORKER_CONNECTION_BY_NAME` recognizes.
     This is reachable ONLY via `load_config(..., validate_providers=False)`
     (an explicit test-only escape hatch that skips the normal
-    `KNOWN_PROVIDER_NAMES` check) -- in every other case, an unrecognized
+    `LEGACY_CONFIGURABLE_PROVIDER_NAMES` check) -- in every other case, an unrecognized
     name has already raised `ConfigError` before this function is called.
     It would be actively WRONG to fall back to the canonical
     claude/codex connections here: `config.providers.default_analyzer`
@@ -395,6 +475,7 @@ def _billing_from_dict(data: dict[str, object]) -> BillingConfig:
     subscription_only = data.get("subscription_only", defaults.subscription_only)
     allow_paid_fallback = data.get("allow_paid_fallback", defaults.allow_paid_fallback)
     on_usage_limit = data.get("on_usage_limit", defaults.on_usage_limit)
+    provider_metered_api_enabled = data.get("provider_metered_api_enabled", defaults.provider_metered_api_enabled)
 
     if not isinstance(subscription_only, bool):
         raise ConfigError("Configuration field 'billing.subscription_only' must be a boolean.")
@@ -402,11 +483,14 @@ def _billing_from_dict(data: dict[str, object]) -> BillingConfig:
         raise ConfigError("Configuration field 'billing.allow_paid_fallback' must be a boolean.")
     if not isinstance(on_usage_limit, str) or not on_usage_limit.strip():
         raise ConfigError("Configuration field 'billing.on_usage_limit' must be a non-empty string.")
+    if not isinstance(provider_metered_api_enabled, bool):
+        raise ConfigError("Configuration field 'billing.provider_metered_api_enabled' must be a boolean.")
 
     return BillingConfig(
         subscription_only=subscription_only,
         allow_paid_fallback=allow_paid_fallback,
         on_usage_limit=on_usage_limit,
+        provider_metered_api_enabled=provider_metered_api_enabled,
     )
 
 
@@ -487,7 +571,7 @@ def _parse_roles(raw: object, *, connections: tuple[ProviderConnectionConfig, ..
         raise ConfigError(
             f"Configuration field 'providers.roles.primary_worker' references unknown connection id '{primary_worker}'."
         )
-    _require_worker_capable(primary_worker_connection, field_name="providers.roles.primary_worker")
+    _require_primary_worker_capable(primary_worker_connection, field_name="providers.roles.primary_worker")
 
     fallback_workers_raw = raw.get("fallback_workers", [])
     if not isinstance(fallback_workers_raw, list) or not all(
@@ -510,7 +594,7 @@ def _parse_roles(raw: object, *, connections: tuple[ProviderConnectionConfig, ..
                 f"'{fallback_id}'."
             )
         seen_fallback_ids.add(fallback_id)
-        _require_worker_capable(fallback_connection, field_name="providers.roles.fallback_workers")
+        _require_fallback_worker_capable(fallback_connection, field_name="providers.roles.fallback_workers")
         fallback_workers.append(fallback_id)
 
     return ProviderRoleAssignments(manager=manager, primary_worker=primary_worker, fallback_workers=tuple(fallback_workers))
@@ -647,8 +731,10 @@ def load_config(
 
     Raises `ConfigError` (a controlled `OrchError`, never a raw
     parse/KeyError traceback) for structurally invalid values, and -- when
-    `validate_providers` is True, the default -- for provider names not
-    known to `orch.providers.KNOWN_PROVIDER_NAMES`.
+    `validate_providers` is True, the default -- for LEGACY provider names
+    not known to `orch.providers.LEGACY_CONFIGURABLE_PROVIDER_NAMES`
+    (deliberately smaller than `orch.providers.KNOWN_PROVIDER_NAMES`/
+    `PROVIDERS`, the internal runtime registry).
     """
     resolved_path = Path(path) if path is not None else _find_repo_config_path()
 
@@ -670,9 +756,17 @@ def load_config(
 
     known_providers: frozenset[str] | None = None
     if validate_providers:
-        from orch.providers import KNOWN_PROVIDER_NAMES
+        # LEGACY `default_analyzer`/`fallback_analyzers` validation uses
+        # `LEGACY_CONFIGURABLE_PROVIDER_NAMES` -- deliberately SMALLER than
+        # `orch.providers.KNOWN_PROVIDER_NAMES`/`PROVIDERS` (the internal
+        # runtime registry) -- so adding a new entry to that registry (e.g.
+        # `"anthropic_api"`, Phase 4A M5) can never silently expand what a
+        # plain legacy config string is allowed to activate. See
+        # `orch.providers.LEGACY_CONFIGURABLE_PROVIDER_NAMES`'s own
+        # docstring for why.
+        from orch.providers import LEGACY_CONFIGURABLE_PROVIDER_NAMES
 
-        known_providers = KNOWN_PROVIDER_NAMES
+        known_providers = LEGACY_CONFIGURABLE_PROVIDER_NAMES
 
     billing_data = data.get("billing", {}) or {}
     providers_data = data.get("providers", {}) or {}

@@ -46,13 +46,14 @@ from orch.project_identity import ProjectIdentity, resolve_project_identity
 from orch.project_profile import HumanAnswer
 from orch.project_registry import ProjectRegistry
 from orch.project_snapshot import ProjectSnapshot, build_project_snapshot
-from orch.providers import create_analyzer, create_default_analyzer
+from orch.providers import create_analyzer, create_analyzer_from_connection, create_default_analyzer
 from orch.providers.base import (
     AnalysisRequest,
     AnalysisResponse,
     ProjectAnalyzer,
     ReconciliationRequest,
 )
+from orch.providers.domain import ProviderConnectionType, ProviderVendor
 from orch.providers.router import AnalyzerRouter, RetryPolicy, RoutedAnalysisResult
 
 
@@ -172,7 +173,13 @@ def run_project_analysis(
 def _provider_specific_kwargs(
     name: str, config: OrchConfig, *, human_auto_reload_confirmed_off: bool = False
 ) -> dict[str, object]:
-    """Constructor kwargs only a specific provider's class accepts.
+    """Constructor kwargs only a specific LEGACY provider NAME's class
+    accepts -- used solely by `build_provider_chain`'s legacy fallback
+    path (reachable only when `config.providers.connections`/`.roles` is
+    `None`, the narrow `validate_providers=False` escape hatch; see that
+    function). The connection-aware primary path uses
+    `_provider_specific_kwargs_for_connection` instead, which is keyed by
+    `(vendor, connection_type)` rather than a name string.
 
     Every provider shares `subscription_only`; a few need extra,
     provider-specific settings that not every `ProjectAnalyzer`
@@ -196,6 +203,39 @@ def _provider_specific_kwargs(
     return {}
 
 
+def _provider_specific_kwargs_for_connection(
+    connection, config: OrchConfig, *, human_auto_reload_confirmed_off: bool = False
+) -> dict[str, object]:
+    """Connection-aware counterpart to `_provider_specific_kwargs`, keyed
+    by `(vendor, connection_type)` instead of a legacy name string -- the
+    kwargs a specific CONNECTED provider's class accepts, beyond the
+    `subscription_only` every analyzer already shares (applied uniformly
+    by `build_provider_chain` itself). `connection` is accessed purely by
+    attribute (`.vendor`, `.connection_type`) -- see
+    `orch.providers.create_analyzer_from_connection`'s identical
+    attribute-only access pattern.
+    """
+    if (
+        connection.vendor is ProviderVendor.OPENAI
+        and connection.connection_type is ProviderConnectionType.LOCAL_SUBSCRIPTION_CLI
+    ):
+        return {
+            "allow_paid_fallback": config.billing.allow_paid_fallback,
+            "human_auto_reload_confirmed_off": human_auto_reload_confirmed_off,
+        }
+    if (
+        connection.vendor is ProviderVendor.ANTHROPIC
+        and connection.connection_type is ProviderConnectionType.API_KEY
+    ):
+        # See `orch.providers.anthropic_api`'s module docstring "BILLING IS
+        # DOUBLY FAIL-CLOSED BY DEFAULT" -- `subscription_only` (applied
+        # uniformly below) is the UMBRELLA gate; this is the SECOND,
+        # connection-type-specific explicit authorization, read ONLY from
+        # global config, never from project-generated content.
+        return {"provider_metered_api_enabled": config.billing.provider_metered_api_enabled}
+    return {}
+
+
 def build_provider_chain(
     config: OrchConfig | None = None,
     *,
@@ -208,25 +248,68 @@ def build_provider_chain(
     configuration). `analyzer_kwargs` are passed through to every
     analyzer's constructor; `subscription_only` is taken from
     `config.billing.subscription_only` unless explicitly overridden.
-    Duplicate provider names (e.g. a fallback that repeats the primary)
-    are collapsed to their first occurrence.
+    Duplicate connections (e.g. a fallback that repeats the primary) are
+    collapsed to their first occurrence.
 
-    `human_auto_reload_confirmed_off` is forwarded ONLY to a Codex entry in
-    the chain (see `_provider_specific_kwargs`) -- Claude's constructor has
-    no such parameter. Defaults to False, so every existing caller's
-    behavior is unchanged unless it explicitly opts in (see
-    `orch.orchestrator`'s `--confirm-auto-reload-off` wiring).
+    CONNECTION-AWARE PRIMARY PATH (Phase 4A M5): when
+    `config.providers.connections`/`.roles` are populated (true for every
+    real, validated configuration -- see `orch.config.ProvidersConfig`),
+    this builds the chain from `primary_worker_connection`/
+    `fallback_worker_connections` -- REAL `ProviderConnectionConfig`
+    objects, each constructed via
+    `orch.providers.create_analyzer_from_connection` -- so a connection's
+    own `.id` (e.g. `"anthropic-api-work"`) is preserved end-to-end into
+    the analyzer for credential lookup, rather than collapsing to a
+    shared synthetic default. For today's legacy-derived default
+    configuration this produces the exact same classes with the exact
+    same kwargs `create_analyzer("claude"/"codex")` always has -- only the
+    construction path differs.
+
+    LEGACY FALLBACK PATH: used only when `connections`/`roles` is `None`
+    (the narrow `validate_providers=False` escape hatch -- see
+    `orch.config._derive_connections_and_roles_from_legacy`) -- falls back
+    to `create_analyzer(name)` by the plain `default_analyzer`/
+    `fallback_analyzers` strings, exactly as before this milestone.
+
+    `human_auto_reload_confirmed_off` is forwarded ONLY to an
+    OpenAI+LOCAL_SUBSCRIPTION_CLI (Codex CLI) entry in the chain -- Claude's
+    and the Anthropic API's constructors have no such parameter. Defaults
+    to False, so every existing caller's behavior is unchanged unless it
+    explicitly opts in (see `orch.orchestrator`'s `--confirm-auto-reload-off`
+    wiring).
     """
     resolved_config = config if config is not None else load_config()
     base_kwargs: dict[str, object] = dict(analyzer_kwargs or {})
     base_kwargs.setdefault("subscription_only", resolved_config.billing.subscription_only)
 
+    providers_config = resolved_config.providers
+    if providers_config.connections is not None and providers_config.roles is not None:
+        primary_connection = providers_config.primary_worker_connection
+        connections_in_order = [primary_connection]
+        seen_ids = {primary_connection.id}
+        for connection in providers_config.fallback_worker_connections:
+            if connection.id not in seen_ids:
+                connections_in_order.append(connection)
+                seen_ids.add(connection.id)
+
+        analyzers: list[ProjectAnalyzer] = []
+        for connection in connections_in_order:
+            kwargs = {
+                **_provider_specific_kwargs_for_connection(
+                    connection, resolved_config, human_auto_reload_confirmed_off=human_auto_reload_confirmed_off
+                ),
+                **base_kwargs,
+            }
+            analyzers.append(create_analyzer_from_connection(connection, **kwargs))
+        return analyzers
+
+    # Legacy fallback path -- see docstring "LEGACY FALLBACK PATH".
     names: list[str] = [resolved_config.providers.default_analyzer]
     for name in resolved_config.providers.fallback_analyzers:
         if name not in names:
             names.append(name)
 
-    analyzers: list[ProjectAnalyzer] = []
+    analyzers = []
     for name in names:
         kwargs = {
             **_provider_specific_kwargs(name, resolved_config, human_auto_reload_confirmed_off=human_auto_reload_confirmed_off),
