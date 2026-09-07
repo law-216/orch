@@ -505,6 +505,19 @@ class BillingMeteredApiStatusSchema(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Phase 4B M7 -- local instance control (see `orch.api.routes.system`).
+# ---------------------------------------------------------------------------
+
+
+class ShutdownRequest(BaseModel):
+    instance_id: str
+
+
+class ShutdownResponse(BaseModel):
+    status: str
+
+
+# ---------------------------------------------------------------------------
 # Settings status (read-only; see `orch.dashboard_settings`).
 # ---------------------------------------------------------------------------
 

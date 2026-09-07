@@ -38,7 +38,6 @@ guarantee Orch cannot yet back up.
 
 from __future__ import annotations
 
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,6 +46,7 @@ from orch.errors import PlanStateCorruptionError
 from orch.permissions import ActionContext, ActionType, PermissionEngine, PermissionOutcome
 from orch.plan_model import PlanStep, ProjectPlan
 from orch.project_command import validate_project_command_spec, validate_test_command_spec
+from orch.runtime_env import reference_python_executable
 
 _OUTCOME_SEVERITY: dict[PermissionOutcome, int] = {
     PermissionOutcome.AUTOMATIC: 0,
@@ -239,7 +239,7 @@ def _classify_run_project_command_step(step: PlanStep, engine: PermissionEngine)
             reason="A run_project_command step has no command_spec.", target_path=None, target_permissions=(),
         )
 
-    validation = validate_project_command_spec(step.command_spec, engine.project_root, sys.executable)
+    validation = validate_project_command_spec(step.command_spec, engine.project_root, reference_python_executable())
     if not validation.ok:
         outcome = PermissionOutcome.DENIED if validation.dangerous else PermissionOutcome.HUMAN_APPROVAL_REQUIRED
         return PlanStepPermission(
@@ -276,7 +276,7 @@ def _classify_run_tests_step(step: PlanStep, engine: PermissionEngine) -> PlanSt
             reason="A run_tests step has no command_spec.", target_path=None, target_permissions=(),
         )
 
-    validation = validate_test_command_spec(step.command_spec, engine.project_root, sys.executable)
+    validation = validate_test_command_spec(step.command_spec, engine.project_root, reference_python_executable())
     if not validation.ok:
         outcome = PermissionOutcome.DENIED if validation.dangerous else PermissionOutcome.HUMAN_APPROVAL_REQUIRED
         return PlanStepPermission(

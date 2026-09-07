@@ -57,7 +57,6 @@ append-only attempt history this relies on.
 from __future__ import annotations
 
 import dataclasses
-import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -109,6 +108,7 @@ from orch.roadmap_state import (
     new_roadmap_run_state,
     save_roadmap_run,
 )
+from orch.runtime_env import reference_python_executable
 
 _MAX_COMPLETION_SUMMARY_CHARS = 2000
 _MAX_OUTCOME_NOTE_CHARS = 2000
@@ -815,7 +815,7 @@ class RoadmapRunView:
                     )
                     verification_gap = any(
                         not any(
-                            command_satisfies_requirement(argv, requirement, python_executable=sys.executable)
+                            command_satisfies_requirement(argv, requirement, python_executable=reference_python_executable())
                             for argv in argv_candidates
                         )
                         for requirement in task.required_commands

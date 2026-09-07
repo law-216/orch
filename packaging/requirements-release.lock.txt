@@ -1,0 +1,52 @@
+# Phase 4B M7 -- pinned dependency set for a DETERMINISTIC Windows release
+# build. `packaging/build-windows.ps1` installs EXACTLY this set (plus
+# `orch` itself, `--no-deps`) into a freshly created, isolated venv --
+# never whatever happens to already be installed in a developer's ambient
+# environment. Regenerate deliberately (not silently) when a dependency
+# needs to move: reinstall `orch[ui,credentials,api-anthropic]` plus the
+# packaging tools below into a clean venv, `pip list --format=freeze`, and
+# review the diff before committing it.
+#
+# This does not promise byte-for-byte reproducible binaries (compiler/SDK/
+# timestamp differences are out of scope) -- only that every dependency
+# VERSION is identical across every release build from this lockfile.
+
+# --- orch's own runtime dependencies (see pyproject.toml) ---
+PyYAML==6.0.3
+
+# --- `ui` extra ---
+fastapi==0.141.1
+starlette==1.6.0
+uvicorn==0.52.4
+click==8.5.0
+h11==0.16.0
+typing_extensions==4.16.0
+annotated-types==0.8.0
+pydantic==2.13.5
+pydantic_core==2.46.5
+typing-inspection==0.4.4
+colorama==0.4.6
+
+# --- `credentials` extra ---
+keyring==25.7.0
+pywin32-ctypes==0.2.3
+jaraco.classes==3.4.0
+jaraco.context==6.1.2
+jaraco.functools==4.6.0
+more-itertools==11.1.0
+
+# --- `api-anthropic` extra ---
+anthropic==1.4.0
+anyio==4.15.1
+httpx2==2.12.0
+httpcore2==2.12.0
+sniffio==1.3.1
+idna==3.19
+jiter==0.16.0
+
+# --- packaging tooling (never left to whatever's ambient -- see
+# APPROVED M7 requirement "Pin release packaging tooling too") ---
+pyinstaller==6.22.2
+pyinstaller-hooks-contrib==2026.7
+altgraph==0.17.5
+pefile==2024.8.26

@@ -57,13 +57,22 @@ def _basename(argv0: str) -> str:
     return name
 
 
-def _same_executable(argv0: str, python_executable: str) -> bool:
+def _same_executable(argv0: str, python_executable: str | None) -> bool:
     """True iff `argv0` refers to the SAME real interpreter as
     `python_executable` -- either the exact path Orch already trusts, or a
     bare name (`python`/`python3`) that resolves on `PATH` to that same
     real file. Never accepts an arbitrary DIFFERENT Python installation
     just because its basename looks right.
+
+    `python_executable=None` (Phase 4B M7: `orch.runtime_env
+    .reference_python_executable()` returns this in a FROZEN build with no
+    external Python found on `PATH`) always returns `False` -- there is no
+    trusted interpreter to compare against, never a guessed one, and this
+    is specifically NEVER `Orch.exe` itself (see that function's own
+    docstring "TWO DIFFERENT 'WHICH PYTHON' QUESTIONS").
     """
+    if python_executable is None:
+        return False
     if argv0 == python_executable:
         return True
     if _basename(argv0) not in {"python", "python3"}:
@@ -79,7 +88,7 @@ def _same_executable(argv0: str, python_executable: str) -> bool:
         return False
 
 
-def is_trusted_python_executable(argv0: str, python_executable: str) -> bool:
+def is_trusted_python_executable(argv0: str, python_executable: str | None) -> bool:
     """Public wrapper around `_same_executable` -- the SAME trusted-
     interpreter identity rule `run_project_command`/`run_tests` validation
     already uses, exposed for `orch.verification_requirement`'s required-
@@ -134,7 +143,7 @@ class ProjectCommandValidation:
 
 
 def validate_project_command_spec(
-    spec: CommandSpec, project_root: Path | str, python_executable: str
+    spec: CommandSpec, project_root: Path | str, python_executable: str | None
 ) -> ProjectCommandValidation:
     """See module docstring. Never raises -- always returns a result."""
     project_root = Path(project_root).resolve()
@@ -209,7 +218,7 @@ _TEST_RUNNER_MODULE_ALLOWLIST: frozenset[str] = frozenset({"pytest", "unittest"}
 
 
 def validate_test_command_spec(
-    spec: CommandSpec, project_root: Path | str, python_executable: str
+    spec: CommandSpec, project_root: Path | str, python_executable: str | None
 ) -> ProjectCommandValidation:
     """Fail-closed validation for the `run_tests` executor action.
 

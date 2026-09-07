@@ -491,6 +491,7 @@ from orch.project_loader import LoadedProject, load_initialized_project
 from orch.project_planning import PlanningSession, finalize_plan, prepare_planning_session, run_planning_with_fallback
 from orch.project_profile import HumanAnswer
 from orch.project_snapshot import build_project_snapshot
+from orch.runtime_env import reference_python_executable
 from orch.providers.base import ProjectAnalyzer, ProviderStatus
 from orch.question_classification import QuestionClassification
 from orch.providers.manager_base import (
@@ -1128,7 +1129,7 @@ def _advance_worker_completed(ctx: _Ctx, env: _DriveEnv, last: IterationRecord) 
         _finish(ctx, status=OrchestrationStatus.WORKER_PROVIDER_FAILED, error_message=worker_result.message)
         return "STOP"
 
-    violations = _verification_plan_violations(task, routed.plan, python_executable=sys.executable)
+    violations = _verification_plan_violations(task, routed.plan, python_executable=reference_python_executable())
     if violations:
         # ONE bounded, same-iteration, worker-only replan with EXACT
         # structured feedback -- never a second full manager round-trip,
@@ -1158,7 +1159,7 @@ def _advance_worker_completed(ctx: _Ctx, env: _DriveEnv, last: IterationRecord) 
         if retry_routed.success and retry_routed.plan is not None:
             routed = retry_routed
             worker_provider_name = retry_routed.provider_name or worker_provider_name
-            violations = _verification_plan_violations(task, routed.plan, python_executable=sys.executable)
+            violations = _verification_plan_violations(task, routed.plan, python_executable=reference_python_executable())
         # If the retry itself produced no usable plan (provider wait/hard
         # failure), keep the ORIGINAL `routed` -- an imperfect plan the
         # manager can still evaluate beats discarding it for a worse

@@ -74,10 +74,14 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
+import urllib.error
+import urllib.request
 import webbrowser
 from pathlib import Path
 
 from orch import __version__
+from orch import instance_lock
 from orch import ui_server
 from orch.crash_recovery import RecoveryOutcome, recover_run
 from orch.errors import OrchError, OrchestrationClaimHeldError, ProjectNotInitializedError
@@ -265,6 +269,15 @@ EXIT_ROADMAP_ANSWER_REFUSED = 121
 EXIT_ROADMAP_STATUS_NOT_FOUND = 122
 
 EXIT_UI_REFUSED = 130
+EXIT_UI_INSTANCE_LOCK_ERROR = 131
+
+# `orch stop`'s own exit codes (Phase 4B M7) -- deliberately distinct from
+# `EXIT_GENERAL_ERROR` so a caller/installer "Quit Orch" shortcut can tell
+# "nothing was running" apart from "a shutdown request failed" apart from
+# "the shutdown was accepted but the process has not exited yet".
+EXIT_STOP_NOT_RUNNING = 140
+EXIT_STOP_FAILED = 141
+EXIT_STOP_TIMED_OUT = 142
 
 
 def _yes_no(value: bool) -> str:
@@ -1549,14 +1562,26 @@ def _cmd_projects(args: argparse.Namespace) -> int:
 
 
 def _cmd_ui(args: argparse.Namespace) -> int:
-    """Start the local Orch web UI.
+    """Start the local Orch web UI, or reuse an already-running instance.
 
-    Calls `ui_server.create_app`/`ui_server.run_server`/`webbrowser.open`
-    by name (module-level lookups at call time, not bound-at-definition
+    Calls `ui_server.create_app`/`ui_server.build_server`/`ui_server.serve`/
+    `instance_lock.acquire_or_find_running_instance`/`webbrowser.open` by
+    name (module-level lookups at call time, not bound-at-definition
     defaults) -- the same `monkeypatch.setattr(cli.ui_server, "...", fake)`
     seam every other CLI command in this module already uses (see
     `run_project_analysis_with_fallback`/`start_run` etc. above), so no
-    test ever binds a real socket or opens a real browser.
+    test ever binds a real socket, opens a real browser, or touches the
+    real instance lock.
+
+    SINGLETON REUSE (Phase 4B M7): before binding anything, this acquires
+    (or discovers) the global instance lock (see `orch.instance_lock`). A
+    second `orch ui`/`OrchLauncher.exe` launch while a first is still
+    healthy never starts a competing backend -- it opens a browser tab at
+    the FIRST instance's own bind_host/port instead and returns
+    immediately. Only the process that actually wins the lock ever calls
+    `ui_server.build_server`/`ui_server.serve`, and only that process ever
+    releases the lock (in `finally`, once `serve` returns -- see
+    `orch.ui_server`'s "DETERMINISTIC SERVER LIFETIME").
     """
     host: str = args.host
     port: int = args.port
@@ -1571,23 +1596,108 @@ def _cmd_ui(args: argparse.Namespace) -> int:
         )
         return EXIT_UI_REFUSED
 
+    outcome = instance_lock.acquire_or_find_running_instance(bind_host=host, port=port)
+
+    if outcome.status == "corrupt":
+        print(
+            f"Orch UI refused to start: the instance lock could not be read ({outcome.error}).\n"
+            "If you are certain no other Orch instance is running, remove the instance lock file "
+            "under your Orch home directory and try again.",
+            file=sys.stderr,
+        )
+        return EXIT_UI_INSTANCE_LOCK_ERROR
+
+    if outcome.status == "already_running":
+        existing = outcome.lock
+        assert existing is not None
+        url = f"http://{existing.bind_host}:{existing.port}"
+        print(f"Orch is already running at {url} -- reusing the existing instance.")
+        if not args.no_browser:
+            webbrowser.open(url)
+        return EXIT_SUCCESS
+
+    lock = outcome.lock
+    assert lock is not None
+
     app = ui_server.create_app()
     app.state.orch_host = host
     app.state.orch_port = port
+    app.state.instance_control_id = lock.control_id
     url = f"http://{host}:{port}"
 
     lines = ["Orch UI", "", f"Running at {url}"]
     if ui_server.resolve_frontend_dist() is None:
         lines.append("(Frontend not built yet -- serving the API only. Run 'cd web && npm install && npm run build'.)")
     lines.append("")
-    lines.append("Press Ctrl+C to stop.")
+    lines.append("Press Ctrl+C to stop, or run 'orch stop' from another terminal.")
     print("\n".join(lines))
 
-    if not args.no_browser:
-        webbrowser.open(url)
+    server = ui_server.build_server(app, host=host, port=port)
+    app.state.uvicorn_server = server
 
-    ui_server.run_server(app, host=host, port=port)
+    def _open_browser() -> None:
+        if not args.no_browser:
+            webbrowser.open(url)
+
+    try:
+        ui_server.serve(server, host=host, port=port, on_ready=_open_browser)
+    finally:
+        instance_lock.release_instance_lock(lock)
+
     return EXIT_SUCCESS
+
+
+_STOP_WAIT_TIMEOUT_SECONDS = 15.0
+_STOP_POLL_INTERVAL_SECONDS = 0.1
+
+
+def _cmd_stop(args: argparse.Namespace) -> int:
+    """Gracefully stop a running Orch UI backend.
+
+    Reads the current instance lock (see `orch.instance_lock`) and POSTs
+    the loopback-only `/api/v1/system/shutdown` route with that lock's own
+    `control_id` -- never a bare process kill (see `orch.api.routes.system`
+    module docstring). Always dials `127.0.0.1`, never `lock.bind_host`
+    itself, so this remains loopback-only even for an instance started
+    with `--unsafe-allow-remote`. Waits for the instance lock to actually
+    clear before reporting success, since `should_exit = True` makes the
+    owning process's `ui_server.serve` return and release the lock
+    asynchronously, not instantly.
+    """
+    try:
+        lock = instance_lock.read_instance_lock()
+    except instance_lock.InstanceLockCorruptionError as exc:
+        print(f"orch stop failed: the instance lock could not be read ({exc}).", file=sys.stderr)
+        return EXIT_STOP_FAILED
+
+    if lock is None:
+        print("Orch is not running (no instance lock found).")
+        return EXIT_STOP_NOT_RUNNING
+
+    url = f"http://127.0.0.1:{lock.port}/api/v1/system/shutdown"
+    body = json.dumps({"instance_id": lock.control_id}).encode("utf-8")
+    request = urllib.request.Request(
+        url, data=body, method="POST", headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5.0) as response:  # noqa: S310 -- fixed loopback URL, never user input
+            if response.status != 200:
+                print(f"orch stop failed: unexpected response status {response.status}.", file=sys.stderr)
+                return EXIT_STOP_FAILED
+    except urllib.error.URLError as exc:
+        print(f"orch stop failed: could not reach the running Orch instance ({exc}).", file=sys.stderr)
+        return EXIT_STOP_FAILED
+
+    deadline = time.monotonic() + _STOP_WAIT_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        current = instance_lock.read_instance_lock()
+        if current is None or current.process_id != lock.process_id:
+            print("Orch stopped.")
+            return EXIT_SUCCESS
+        time.sleep(_STOP_POLL_INTERVAL_SECONDS)
+
+    print("orch stop: shutdown was requested but Orch has not exited yet.", file=sys.stderr)
+    return EXIT_STOP_TIMED_OUT
 
 
 # `orch doctor` v2 (Phase 4A M3) -- see `_cmd_doctor` docstring.
@@ -2049,6 +2159,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicitly allow binding --host to a non-loopback address. Exposes Orch on your network.",
     )
     ui_parser.set_defaults(func=_cmd_ui)
+
+    stop_parser = subparsers.add_parser(
+        "stop", help="Gracefully stop a running Orch UI backend (see 'orch ui')."
+    )
+    stop_parser.set_defaults(func=_cmd_stop)
 
     doctor_parser = subparsers.add_parser(
         "doctor",

@@ -48,3 +48,10 @@ web/node_modules/
 web/dist/
 web/.vite/
 *.tsbuildinfo
+
+# Windows desktop packaging (Phase 4B M7) -- build-time artifacts only;
+# `packaging/*.spec`/`*.ps1`/`*.iss`/the lockfile are the real, committed
+# packaging assets. See packaging/build-windows.ps1.
+packaging/.release-venv/
+packaging/Output/
+*.iss.log

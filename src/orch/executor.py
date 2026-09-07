@@ -152,6 +152,7 @@ from orch.plan_model import PLAN_SCHEMA_VERSION_V2, PLAN_SCHEMA_VERSION_V3, Plan
 from orch.plan_permissions import PlanStepPermission, classify_plan_step
 from orch.process_liveness import ProcessLiveness, check_process_liveness, current_host
 from orch.project_command import validate_project_command_spec, validate_test_command_spec
+from orch.runtime_env import reference_python_executable
 from orch.project_init import build_provider_chain
 from orch.project_loader import LoadedProject, load_initialized_project
 from orch.project_snapshot import build_project_snapshot
@@ -678,7 +679,7 @@ def _execute_command_step(context: _RunExecutionContext, step: PlanStep) -> None
         # amount of time (a full AI planning round-trip) may have passed
         # since `orch.plan_permissions.classify_plan_step` first validated
         # this proposal; never trust that earlier check alone.
-        validation = validate_project_command_spec(step.command_spec, loaded.root, sys.executable)
+        validation = validate_project_command_spec(step.command_spec, loaded.root, reference_python_executable())
         if not validation.ok:
             raise _StepExecutionFailed(f"run_project_command re-validation failed: {validation.reason}")
 
@@ -686,7 +687,7 @@ def _execute_command_step(context: _RunExecutionContext, step: PlanStep) -> None
         # Same TOCTOU re-check as run_project_command above, immediately
         # before launch -- see `orch.plan_permissions._classify_run_tests_step`'s
         # docstring: `run_tests` previously had NO argv validation at all.
-        validation = validate_test_command_spec(step.command_spec, loaded.root, sys.executable)
+        validation = validate_test_command_spec(step.command_spec, loaded.root, reference_python_executable())
         if not validation.ok:
             raise _StepExecutionFailed(f"run_tests re-validation failed: {validation.reason}")
 

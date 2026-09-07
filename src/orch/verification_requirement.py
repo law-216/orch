@@ -104,7 +104,7 @@ class RequiredVerificationCommand:
 
 
 def command_satisfies_requirement(
-    argv: tuple[str, ...], requirement: RequiredVerificationCommand, *, python_executable: str
+    argv: tuple[str, ...], requirement: RequiredVerificationCommand, *, python_executable: str | None
 ) -> bool:
     """True iff `argv` (a candidate command -- either a worker's proposed
     `CommandSpec.argv` or an observed `CommandEvidence.argv`) satisfies
@@ -126,6 +126,6 @@ def command_satisfies_requirement(
 
 
 def any_command_satisfies_requirement(
-    argv_candidates: "tuple[tuple[str, ...], ...]", requirement: RequiredVerificationCommand, *, python_executable: str
+    argv_candidates: "tuple[tuple[str, ...], ...]", requirement: RequiredVerificationCommand, *, python_executable: str | None
 ) -> bool:
     return any(command_satisfies_requirement(candidate, requirement, python_executable=python_executable) for candidate in argv_candidates)

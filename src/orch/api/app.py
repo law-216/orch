@@ -13,7 +13,7 @@ from fastapi import FastAPI
 from orch import __version__
 from orch.api.deps import get_credential_store, get_registry, get_user_settings_path
 from orch.api.errors import install_error_handlers
-from orch.api.routes import activity, health, project_creation, projects, providers, roadmap_authoring, roadmaps, runs, settings
+from orch.api.routes import activity, health, project_creation, projects, providers, roadmap_authoring, roadmaps, runs, settings, system
 from orch.credentials import CredentialStore
 from orch.project_registry import ProjectRegistry
 
@@ -67,5 +67,6 @@ def create_app(
     app.include_router(providers.billing_router, prefix=API_V1_PREFIX)
     app.include_router(settings.router, prefix=API_V1_PREFIX)
     app.include_router(project_creation.router, prefix=API_V1_PREFIX)
+    app.include_router(system.router, prefix=API_V1_PREFIX)
 
     return app
