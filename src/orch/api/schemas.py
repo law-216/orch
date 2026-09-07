@@ -459,6 +459,52 @@ def provider_connection_status_schema(info: ProviderConnectionStatus) -> Provide
 
 
 # ---------------------------------------------------------------------------
+# Phase 4A M6 -- provider connection/credential/role/billing MUTATION
+# request/response shapes. `PUT .../credential`'s request body is
+# deliberately NOT a Pydantic model here -- see
+# `orch.api.routes.providers`' manual-parsing "SECRET-BEARING REQUEST
+# BOUNDARY", which exists specifically so a malformed submission can never
+# have its raw value echoed back through Pydantic's own validation-error
+# machinery. Every OTHER field below is non-secret (a name, a connection
+# id, a boolean), so ordinary Pydantic validation-error echoing is safe.
+# ---------------------------------------------------------------------------
+
+
+class ProviderConnectionCreateRequest(BaseModel):
+    name: str
+
+
+class ProviderConnectionCreatedSchema(BaseModel):
+    connection_id: str
+
+
+class CredentialStatusSchema(BaseModel):
+    configured: bool
+
+
+class CredentialRemoveRequest(BaseModel):
+    # No default -- see `ResumeRequest.confirm_auto_reload_off`'s identical
+    # "MUST be supplied on every call" convention. Omitting it is a 422,
+    # never a silent False.
+    confirm: bool
+
+
+class PrimaryWorkerAssignmentRequest(BaseModel):
+    connection_id: str
+    confirm: bool
+
+
+class BillingMeteredApiRequest(BaseModel):
+    enabled: bool
+    confirm: bool
+
+
+class BillingMeteredApiStatusSchema(BaseModel):
+    subscription_only: bool
+    provider_metered_api_enabled: bool
+
+
+# ---------------------------------------------------------------------------
 # Settings status (read-only; see `orch.dashboard_settings`).
 # ---------------------------------------------------------------------------
 

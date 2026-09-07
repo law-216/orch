@@ -1,10 +1,11 @@
 # Credentials in Orch
 
 A short note on where provider credentials live in Orch, and what never
-happens to them. This is a developer/security reference, not end-user
-setup instructions — there is still no GUI credential-entry flow (that is
-M6); everything below is configured through `config/global.yaml` and the
-OS credential store directly.
+happens to them. This is a developer/security reference. As of Phase 4A
+M6, credential entry/replacement/removal, provider-metered billing
+authorization, and provider connection/role assignment ARE available
+through Orch's local web UI (Providers page) — this file documents both
+that GUI flow and the underlying storage/config it writes to.
 
 ## The boundary
 
@@ -27,7 +28,7 @@ credentials and Orch account/licensing state are and will remain entirely
 separate concerns.
 
 ## Current status: subscription CLI auth is unaffected; Anthropic API is
-## supported but disabled by default
+## supported, disabled by default, GUI-configurable as of M6
 
 Orch's `LOCAL_SUBSCRIPTION_CLI` connections (Claude Code, Codex CLI)
 remain **entirely provider-managed** — `claude login` / `codex login`,
@@ -44,17 +45,25 @@ first connection type that actually reads/writes a credential through
 this module. See "Anthropic API billing gates" below for exactly what has
 to be true before it will ever make a request.
 
+As of Phase 4A M6, a normal user configures all of this through the
+Providers page in Orch's local web UI (`orch ui`): declaring a new
+Anthropic API connection by name, entering/replacing/removing its
+credential, explicitly authorizing provider-metered usage, and assigning
+the connection as Primary Worker — no YAML editing required. Remote
+validity of the credential is still never checked at any point in this
+flow (see "Anthropic API billing gates" below) — saving a key costs $0.
+
 ## The credential store
 
 `src/orch/credentials.py` is the one place Orch is allowed to touch a
 provider API credential. `AnthropicApiAnalyzer` is its first real
 consumer; future `BUSINESS`/`ENTERPRISE` connection types (see
 `orch.providers.domain.ProviderConnectionType`) are expected to use it the
-same way. Still no GUI form or HTTP endpoint exists to write a credential
-— see `M6` in the project roadmap; for now, populating a credential means
-calling `orch.credentials.create_default_credential_store().set(...)`
-directly (e.g. from a short Python snippet or a future CLI command), not
-through Orch's web UI.
+same way. The Providers page's credential mutation endpoints
+(`orch.api.routes.providers`) are the only HTTP-reachable callers that
+write to it — see "The local credential mutation API" below for exactly
+how a submitted key gets from the browser into this store and nowhere
+else.
 
 - **`SecretValue`** wraps a raw secret string. `repr()`/`str()` always
   return `"<redacted>"`; the only way to get the raw value back is the
@@ -82,10 +91,11 @@ through Orch's web UI.
 
 Storing a credential does **not** authorize Orch to spend money with it.
 Before `AnthropicApiAnalyzer` will ever make a real request, **both** of
-these must be explicitly true in `config/global.yaml`'s global `billing:`
-section — never in a project's `.orch/`, `roadmap.yaml`, project rules, or
-any other project-generated content, and never settable by an AI provider
-output of any kind:
+these must be explicitly true, resolved from `config/global.yaml`'s global
+`billing:` section merged with the trusted user-local overlay (see "The
+trusted user-local overlay" below) — never from a project's `.orch/`,
+`roadmap.yaml`, project rules, or any other project-generated content, and
+never settable by an AI provider output of any kind:
 
 1. `billing.subscription_only: false` — Orch's existing umbrella safety
    flag (default `true`). This is **not** redefined to mean "only applies
@@ -112,6 +122,90 @@ Anthropic API call: that connection is simply never in the fallback
 chain unless a human explicitly put it there, and even then both billing
 gates above still apply on every single call.
 
+The Providers page's "Enable"/"Disable provider-metered API usage"
+control (Phase 4A M6) always writes a **hard, absolute pair** into the
+user-local overlay, never a partial or "remove the override" toggle:
+enabling writes `subscription_only=False, provider_metered_api_enabled=
+True`; disabling writes the exact opposite pair. This means clicking
+"Disable" always deterministically disables API execution — even if
+`config/global.yaml` (the layer underneath) happens to already authorize
+it — rather than merely reverting to whatever that lower layer says.
+`billing.allow_paid_fallback` is never read or written by this control.
+
+## The trusted user-local overlay
+
+`orch.config.load_config()` merges TWO layers: `config/global.yaml` (repo/
+default, human-authored) and a trusted, **user-local, machine-written**
+overlay at `%LOCALAPPDATA%\Orch\provider-settings.json` on Windows (see
+`orch.user_dirs.get_orch_home`, `orch.config.default_user_settings_path`).
+This overlay is the ONLY thing the Providers page's mutation endpoints
+ever write to — never `config/global.yaml`, never a project's `.orch/`.
+It carries no credential field at all (`orch.config.UserProviderOverlay`);
+`orch.credentials.CredentialStore` remains the sole secret store.
+
+Precedence is deterministic: repo/default config, then the user-local
+overlay on top (only `billing.subscription_only`/
+`billing.provider_metered_api_enabled`, independently, and
+`providers.connections`/`providers.roles`, always as one complete,
+re-validated pair, may be overridden). A caller that passes an explicit
+config `path` (as most of Orch's own test suite does) does **not**
+ambiently pick up this overlay unless it also explicitly asks for it via
+`user_settings_path=` — see `load_config`'s own docstring — so a real
+`provider-settings.json` existing on a developer's machine can never make
+an isolated test non-deterministic.
+
+Once a user has customized their provider topology (added a connection,
+changed the Primary Worker) through the GUI, the overlay's
+`connections`/`roles` become authoritative over the repo/default pair —
+every subsequent topology mutation is materialized as a new COMPLETE,
+internally-consistent pair on top of the current resolved state, atomically
+written (tmp-file + `os.replace`, validated before replacement — the same
+pattern `orch.project_registry`/`orch.roadmap_write_service` already use).
+An absent overlay file is exactly "no overrides" — a fresh install, or a
+user who has never opened Providers, behaves identically to before M6.
+
+## The local credential mutation API
+
+`orch.api.routes.providers` exposes the Providers page's mutation surface
+(`POST .../connections`, `PUT`/`DELETE .../credential`, `PUT
+.../roles/primary-worker`, `PUT /billing/provider-metered-api`). Every one
+of these:
+
+- Requires the request's actual TCP peer to be loopback
+  (`orch.api.deps.require_loopback_client`, reusing the SAME
+  `is_loopback_host` check `orch ui`'s own `--unsafe-allow-remote` bind
+  gate uses) — exposing the read-only dashboard to the LAN via that flag
+  never exposes these routes; they check the real peer of each request,
+  not what host `uvicorn` bound to.
+- Rejects a browser `Origin` that doesn't resolve to a loopback host on
+  the SAME port the request arrived on (`require_trusted_origin`) —
+  present only for cross-origin browser requests, so non-browser clients
+  (curl, `orch doctor`, pytest) are unaffected.
+- Requires `Content-Type: application/json` (`require_json_content_type`)
+  — closes the gap where Starlette's `Request.json()` parses a body
+  regardless of its declared content type, which would otherwise let a
+  cross-site "simple" request (no CORS preflight) smuggle a JSON body in
+  as `text/plain`.
+- Refuses to proceed while ANY registered project has a genuinely
+  **live** orchestration (`orch.active_run_guard`, reusing the same
+  process-liveness signal `orch.crash_recovery` already trusts) — a
+  crashed/stale lock never permanently blocks this; an unreadable lock
+  fails closed with a distinct, truthful "run `orch recover`" message
+  rather than pretending a run is active.
+
+`PUT .../credential` deliberately does **not** use a Pydantic request
+model: Pydantic's own validation-error payload echoes the raw submitted
+value for any field that fails validation (not just a too-short one — a
+wrong-typed submission too), so a malformed credential POST could
+otherwise leak the submitted secret back through the normal 422 path.
+Instead, the route reads the raw request body itself, bounded to 32 KiB
+BEFORE any parsing is attempted, then manually validates the exact shape
+`{"api_key": "..."}` (non-empty, ≤4096 characters, no other field) —
+every failure returns the SAME fixed, non-secret-bearing error. Credential
+removal requires an explicit `{"confirm": true}` body (no default —
+omitting or setting it `false` is rejected) on the SAME loopback/Origin/
+JSON-content-type boundary as every other mutation route.
+
 ## No insecure fallback
 
 If the secure OS credential backend is unavailable — `keyring` not
@@ -134,31 +228,36 @@ chaining traceback entirely. This matters because an underlying OS/
 severing the chain, that text can never resurface through a later,
 unrelated traceback print, log handler, or error report.
 
-## The `keyring`/`anthropic` dependencies are optional, on purpose
+## The `keyring`/`anthropic` dependencies
 
 ```
 pip install -e ".[credentials]"     # keyring only
 pip install -e ".[api-anthropic]"   # keyring + the official anthropic SDK
 ```
 
-Neither is included in `dev` or `ui`, and today's beta workflow
-(`pip install -e ".[dev,ui]"`, `setup-beta.ps1`) does not install either.
-This is deliberate: even with `anthropic` installed, the double billing
-gate above keeps API execution off by default, so there is no reason to
-add either dependency to every beta install. Both `orch.credentials` and
-`orch.providers.anthropic_api` import their third-party package lazily
-(only inside methods that actually need it), so importing either module —
-or even constructing `AnthropicApiAnalyzer`/`KeyringCredentialStore` — never
-requires the real packages to be installed. Only a real credential
-operation or provider call does; without it, `CredentialStoreUnavailableError`/
-`ProviderStatus.UNAVAILABLE` is returned immediately, never falling back
-to anything insecure.
+As of Phase 4A M6, `api-anthropic` **is** installed by the standard
+Windows beta workflow (`setup-beta.ps1` now installs
+`.[dev,ui,api-anthropic]`, up from `.[dev,ui]`) — the Providers GUI is a
+normal, user-facing way to add and use an Anthropic API connection now,
+not just an internal seam, so a beta user must never have to discover
+this extra manually after clicking "Configure credential". `dev`/`ui`
+themselves still do not depend on it directly; the boundary is expressed
+through `setup-beta.ps1`'s install command instead.
 
-**When a future milestone (M6, or a packaged commercial build) adds a
-GUI credential-entry flow,** that milestone must add the `api-anthropic`
-extra (or the packages it names) to whatever install/packaging bundle
-actually needs it — this file and `pyproject.toml`'s own comments on
-these extras are the two places that boundary is recorded.
+Both `orch.credentials` and `orch.providers.anthropic_api` still import
+their third-party package **lazily** (only inside methods that actually
+need it), so importing either module — or even constructing
+`AnthropicApiAnalyzer`/`KeyringCredentialStore` — never *requires* the
+real packages to be installed; a non-beta / minimal `dev`-only checkout
+still works, it simply can't use this feature. Without the extra, a real
+credential operation or provider call raises
+`CredentialStoreUnavailableError`/returns `ProviderStatus.UNAVAILABLE`
+immediately, never falling back to anything insecure.
+
+A future packaged commercial build must bundle these dependencies
+properly (an installer, not a `pip install` step) — `setup-beta.ps1`'s
+extras list and this file are where that expectation is recorded until
+then.
 
 ## Testing
 

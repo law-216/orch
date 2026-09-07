@@ -38,12 +38,15 @@ the cloned `orch` folder before continuing.
 
 This checks Git/Python/Node/npm/Claude/Codex, creates a repo-local Python
 virtual environment (`.venv/`, never a system-wide install), installs Orch
-in editable mode with its dev+UI extras, builds the web frontend, verifies
-the `orch` command resolves, and runs a **read-only** diagnostic
-(`orch doctor`) of your Claude/Codex authentication status. It never
-installs system-wide software on its own, never touches your other
-repositories, never handles or asks for credentials, and never makes an AI
-provider call.
+in editable mode with its dev, UI, and API-provider extras (the latter --
+`keyring` plus the `anthropic` SDK -- is what lets the Providers GUI add
+and use an Anthropic API connection; see `CREDENTIALS.md`), builds the web
+frontend, verifies the `orch` command resolves, and runs a **read-only**
+diagnostic (`orch doctor`) of your Claude/Codex authentication status. The
+setup script itself never installs system-wide software on its own, never
+touches your other repositories, never handles or asks for credentials,
+and never makes an AI provider call -- entering an Anthropic API key is
+always a separate, later, explicit step you take in the Orch GUI itself.
 
 It is **safe to run more than once** — it reuses your existing virtual
 environment and `node_modules`/build output rather than deleting them.

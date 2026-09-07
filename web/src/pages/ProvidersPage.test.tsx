@@ -1,4 +1,5 @@
 import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderConnectionStatus } from "../api/types";
 import { ProvidersPage } from "./ProvidersPage";
@@ -239,5 +240,115 @@ describe("ProvidersPage", () => {
 
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("ProviderCheckFailed");
+  });
+});
+
+// Phase 4A M6 -- metered-API billing control and Add Anthropic API
+// connection flow.
+describe("ProvidersPage -- metered API billing control", () => {
+  function stubFetch(initialConnections: ProviderConnectionStatus[]) {
+    let connections = initialConnections;
+    return vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method === "PUT" && String(_url).includes("provider-metered-api")) {
+        const body = JSON.parse(String(init.body));
+        connections = connections.map((c) => ({ ...c, subscription_only: !body.enabled }));
+        return Promise.resolve(
+          jsonResponse({ subscription_only: !body.enabled, provider_metered_api_enabled: body.enabled })
+        );
+      }
+      return Promise.resolve(jsonResponse(connections));
+    });
+  }
+
+  it("shows Disabled and an Enable button when subscription_only is true", async () => {
+    vi.stubGlobal("fetch", stubFetch(CONNECTIONS));
+    render(<ProvidersPage />);
+
+    await waitFor(() => expect(screen.getByText("Claude Code")).toBeInTheDocument());
+    expect(screen.getByText("Disabled")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Enable provider-metered API usage" })).toBeInTheDocument();
+  });
+
+  it("enabling requires an explicit confirmation dialog that states provider charges apply", async () => {
+    vi.stubGlobal("fetch", stubFetch(CONNECTIONS));
+    render(<ProvidersPage />);
+    await waitFor(() => expect(screen.getByText("Claude Code")).toBeInTheDocument());
+
+    await userEvent.click(screen.getByRole("button", { name: "Enable provider-metered API usage" }));
+
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByText(/may incur charges billed/)).toBeInTheDocument();
+    expect(screen.getByText(/separate from any Orch subscription/)).toBeInTheDocument();
+    expect(screen.getByText(/does NOT turn on automatic paid fallback/)).toBeInTheDocument();
+  });
+
+  it("enabling is blocked until the checkbox is checked", async () => {
+    vi.stubGlobal("fetch", stubFetch(CONNECTIONS));
+    render(<ProvidersPage />);
+    await waitFor(() => expect(screen.getByText("Claude Code")).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: "Enable provider-metered API usage" }));
+
+    expect(screen.getByRole("button", { name: "Enable" })).toBeDisabled();
+  });
+
+  it("confirming enable calls the API with confirm:true and refetches", async () => {
+    const fetchMock = stubFetch(CONNECTIONS);
+    vi.stubGlobal("fetch", fetchMock);
+    render(<ProvidersPage />);
+    await waitFor(() => expect(screen.getByText("Claude Code")).toBeInTheDocument());
+
+    await userEvent.click(screen.getByRole("button", { name: "Enable provider-metered API usage" }));
+    await userEvent.click(screen.getByRole("checkbox"));
+    await userEvent.click(screen.getByRole("button", { name: "Enable" }));
+
+    await waitFor(() => expect(screen.getByText("Enabled")).toBeInTheDocument());
+    const putCall = fetchMock.mock.calls.find((call) => call[1]?.method === "PUT");
+    expect(putCall).toBeTruthy();
+    expect(JSON.parse(String(putCall![1]!.body))).toEqual({ enabled: true, confirm: true });
+  });
+
+  it("disabling never shows the charges-apply confirmation dialog", async () => {
+    const enabledConnections = CONNECTIONS.map((c) => ({ ...c, subscription_only: false }));
+    vi.stubGlobal("fetch", stubFetch(enabledConnections));
+    render(<ProvidersPage />);
+    await waitFor(() => expect(screen.getByText("Enabled")).toBeInTheDocument());
+
+    await userEvent.click(screen.getByRole("button", { name: "Disable provider-metered API usage" }));
+
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+});
+
+describe("ProvidersPage -- add Anthropic API connection", () => {
+  it("shows a name-entry form, not raw connection-id/vendor terminology, when adding", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(jsonResponse(CONNECTIONS))));
+    render(<ProvidersPage />);
+    await waitFor(() => expect(screen.getByText("Claude Code")).toBeInTheDocument());
+
+    await userEvent.click(screen.getByRole("button", { name: "Add Anthropic API connection" }));
+
+    expect(screen.getByLabelText("Connection name")).toBeInTheDocument();
+  });
+
+  it("submitting the form creates a connection and refetches the provider list", async () => {
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        return Promise.resolve(jsonResponse({ connection_id: "anthropic-api-work" }));
+      }
+      return Promise.resolve(jsonResponse(CONNECTIONS));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<ProvidersPage />);
+    await waitFor(() => expect(screen.getByText("Claude Code")).toBeInTheDocument());
+
+    await userEvent.click(screen.getByRole("button", { name: "Add Anthropic API connection" }));
+    await userEvent.type(screen.getByLabelText("Connection name"), "Work Anthropic");
+    await userEvent.click(screen.getByRole("button", { name: "Add connection" }));
+
+    await waitFor(() => {
+      const postCall = fetchMock.mock.calls.find((call) => call[1]?.method === "POST");
+      expect(postCall).toBeTruthy();
+      expect(JSON.parse(String(postCall![1]!.body))).toEqual({ name: "Work Anthropic" });
+    });
   });
 });

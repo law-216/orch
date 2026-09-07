@@ -75,6 +75,22 @@ def test_setup_beta_script_never_hardcodes_a_drive_absolute_repo_path() -> None:
         assert "C:\\" not in line, f"Found a hardcoded absolute Windows path in setup-beta.ps1: {line!r}"
 
 
+def test_setup_beta_script_installs_api_anthropic_extra() -> None:
+    """Phase 4A M6: the Providers GUI is now a normal, user-facing way to
+    add/use an Anthropic API connection, so the standard beta install must
+    include the `api-anthropic` extra (`keyring` + the `anthropic` SDK) --
+    not leave a beta user to discover it manually after clicking
+    "Configure credential". See `pyproject.toml`'s `api-anthropic` extra
+    and `CREDENTIALS.md`.
+    """
+    text = _SCRIPT_PATH.read_text(encoding="utf-8")
+    assert ".[dev,ui,api-anthropic]" in text, (
+        "setup-beta.ps1 must install the '.[dev,ui,api-anthropic]' extras bundle so the Providers "
+        "GUI's Anthropic API connection feature works out of the box."
+    )
+    assert ".[dev,ui]'" not in text, "setup-beta.ps1 still installs the old '.[dev,ui]' bundle somewhere."
+
+
 def test_setup_beta_script_never_requests_credentials() -> None:
     text = _SCRIPT_PATH.read_text(encoding="utf-8").lower()
     for term in ("read-host", "get-credential", "password", "api key", "api_key", "token"):

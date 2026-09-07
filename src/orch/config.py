@@ -15,6 +15,14 @@ Resolution order for the default (no explicit `path` given) case:
      package copy with no repository layout nearby), fall back to
      `DEFAULT_CONFIG`, which mirrors `config/global.yaml`'s documented
      defaults.
+  3. (Phase 4A M6) The TRUSTED USER-LOCAL OVERLAY at
+     `default_user_settings_path()` (`%LOCALAPPDATA%\\Orch\\provider-
+     settings.json` on Windows, see `orch.user_dirs.get_orch_home`) is then
+     merged ON TOP of whichever of the above produced the base config --
+     see "TRUSTED USER-LOCAL OVERLAY" below. This is the ONLY layer the
+     M6 local GUI ever writes to; it is never repo-tracked, and it never
+     contains a credential (see `orch.credentials.CredentialStore`, the
+     sole secret store).
 
 Unknown provider names in `providers.default_analyzer` /
 `providers.fallback_analyzers` raise `ConfigError` -- a controlled error,
@@ -22,22 +30,57 @@ never a raw KeyError/traceback -- validated against
 `orch.providers.LEGACY_CONFIGURABLE_PROVIDER_NAMES` (deliberately smaller
 than `orch.providers.KNOWN_PROVIDER_NAMES`/`PROVIDERS`, the internal
 runtime registry -- see that constant's own docstring).
+
+TRUSTED USER-LOCAL OVERLAY (Phase 4A M6):
+
+`load_config`'s `user_settings_path` parameter controls whether/where the
+user-local overlay is read, using a SENTINEL default (`_UNSET`) rather than
+`None` so three distinct intents can be told apart:
+
+  - `user_settings_path` omitted entirely AND `path` omitted entirely
+    (i.e. `load_config()`, ordinary production resolution): the REAL
+    ambient overlay at `default_user_settings_path()` is read and merged.
+    This is the only case that touches ambient per-user machine state.
+  - `user_settings_path` omitted entirely BUT `path` given explicitly
+    (`load_config(some_test_yaml)`): NO overlay is read at all, regardless
+    of whether a real `provider-settings.json` happens to exist on the
+    machine running the test. This preserves every existing caller's
+    fully deterministic, isolated-config behavior -- an explicit `path`
+    argument must never become ambiently dependent on whether a developer
+    has previously used the Providers GUI.
+  - `user_settings_path` given explicitly (a path, OR `None` to explicitly
+    request "no overlay"): used exactly as given, independent of `path`.
+    This is how a caller that DELIBERATELY wants base+overlay merge
+    behavior against injected test files requests it.
+
+Only `subscription_only`/`provider_metered_api_enabled` (independently) and
+`connections`/`roles` (always as one complete, mutually-validated pair --
+never one without the other) may be overridden by this layer;
+`allow_paid_fallback`/`on_usage_limit`/`project_creation` always come from
+the base layer. Project-generated content (`.orch/*`, roadmaps, rules,
+source) never enters this resolution chain at all, exactly as before M6.
 """
 
 from __future__ import annotations
 
+import json
+import os
 import re
-from dataclasses import dataclass
+import uuid
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import yaml
 
 from orch.errors import ConfigError
 from orch.providers.domain import ProviderConnectionType, ProviderVendor
+from orch.user_dirs import get_orch_home
 
 _CONFIG_RELATIVE_PATH = Path("config") / "global.yaml"
 _PYPROJECT_FILENAME = "pyproject.toml"
 _MAX_PARENT_SEARCH_DEPTH = 8
+_USER_SETTINGS_FILENAME = "provider-settings.json"
+_USER_SETTINGS_SCHEMA_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -716,10 +759,225 @@ def _project_creation_from_dict(data: dict[str, object]) -> ProjectCreationConfi
     )
 
 
+# ---------------------------------------------------------------------------
+# Trusted user-local provider/billing overlay (Phase 4A M6) -- see module
+# docstring "TRUSTED USER-LOCAL OVERLAY". This is a SEPARATE file/format
+# (JSON, machine-written) from `config/global.yaml` (YAML, human/repo-
+# authored); the two are merged, never confused for one another.
+# ---------------------------------------------------------------------------
+
+
+class _Unset:
+    """Sentinel type for `load_config`'s `user_settings_path` parameter --
+    see module docstring. Distinguishes "argument not supplied at all"
+    from the meaningful value `None` ("explicitly no overlay")."""
+
+    def __repr__(self) -> str:
+        return "<unset>"
+
+
+_UNSET = _Unset()
+
+
+@dataclass(frozen=True)
+class UserProviderOverlay:
+    """The trusted user-local override, exactly as persisted at
+    `default_user_settings_path()`. Every field is `None` when not
+    overridden -- an all-`None` instance (the default, and what an absent
+    file resolves to) changes nothing about the base/repo config it is
+    merged on top of. Never carries a credential -- see module docstring.
+
+    `connections`/`roles` are always overridden together (see
+    `_parse_overlay_dict`'s "must define BOTH... together" check) --
+    a partially-overridden provider topology is never representable here.
+    """
+
+    subscription_only: bool | None = None
+    provider_metered_api_enabled: bool | None = None
+    connections: tuple[ProviderConnectionConfig, ...] | None = None
+    roles: ProviderRoleAssignments | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        data: dict[str, object] = {"schema_version": _USER_SETTINGS_SCHEMA_VERSION}
+        billing: dict[str, object] = {}
+        if self.subscription_only is not None:
+            billing["subscription_only"] = self.subscription_only
+        if self.provider_metered_api_enabled is not None:
+            billing["provider_metered_api_enabled"] = self.provider_metered_api_enabled
+        if billing:
+            data["billing"] = billing
+        if self.connections is not None and self.roles is not None:
+            data["providers"] = {
+                "connections": [c.to_dict() for c in self.connections],
+                "roles": self.roles.to_dict(),
+            }
+        return data
+
+
+def default_user_settings_path() -> Path:
+    """`<ORCH_HOME>/provider-settings.json` -- the ONE trusted user-local
+    location the M6 GUI may ever write provider/billing overrides to. Never
+    creates the directory/file; see `save_user_provider_overlay`."""
+    return get_orch_home() / _USER_SETTINGS_FILENAME
+
+
+def _parse_overlay_dict(data: object, *, source_desc: str) -> UserProviderOverlay:
+    """Strictly parse an already-loaded overlay JSON object (used by both
+    `load_user_provider_overlay`, reading from disk, and
+    `save_user_provider_overlay`, re-validating its own serialized form
+    before ever writing it -- see that function). Raises `ConfigError` for
+    anything malformed -- an overlay this trusted layer cannot confidently
+    interpret is never partially trusted or silently ignored (see module
+    docstring "TRUSTED USER-LOCAL OVERLAY").
+    """
+    if not isinstance(data, dict):
+        raise ConfigError(f"{source_desc} must contain a JSON object.")
+
+    schema_version = data.get("schema_version")
+    if schema_version != _USER_SETTINGS_SCHEMA_VERSION:
+        raise ConfigError(
+            f"{source_desc} has schema_version {schema_version!r}, but this Orch version only understands "
+            f"schema_version {_USER_SETTINGS_SCHEMA_VERSION}."
+        )
+
+    unexpected = sorted(set(data.keys()) - {"schema_version", "billing", "providers"})
+    if unexpected:
+        raise ConfigError(f"{source_desc} has unexpected field(s): {', '.join(unexpected)}.")
+
+    billing_data = data.get("billing", {}) or {}
+    if not isinstance(billing_data, dict):
+        raise ConfigError(f"{source_desc} field 'billing' must be a mapping.")
+    unexpected_billing = sorted(set(billing_data.keys()) - {"subscription_only", "provider_metered_api_enabled"})
+    if unexpected_billing:
+        raise ConfigError(f"{source_desc} has unexpected 'billing' field(s): {', '.join(unexpected_billing)}.")
+
+    subscription_only = billing_data.get("subscription_only")
+    if subscription_only is not None and not isinstance(subscription_only, bool):
+        raise ConfigError(f"{source_desc} field 'billing.subscription_only' must be a boolean or absent.")
+    provider_metered_api_enabled = billing_data.get("provider_metered_api_enabled")
+    if provider_metered_api_enabled is not None and not isinstance(provider_metered_api_enabled, bool):
+        raise ConfigError(f"{source_desc} field 'billing.provider_metered_api_enabled' must be a boolean or absent.")
+
+    providers_data = data.get("providers")
+    connections: tuple[ProviderConnectionConfig, ...] | None = None
+    roles: ProviderRoleAssignments | None = None
+    if providers_data is not None:
+        if not isinstance(providers_data, dict):
+            raise ConfigError(f"{source_desc} field 'providers' must be a mapping.")
+        unexpected_providers = sorted(set(providers_data.keys()) - {"connections", "roles"})
+        if unexpected_providers:
+            raise ConfigError(f"{source_desc} has unexpected 'providers' field(s): {', '.join(unexpected_providers)}.")
+        if "connections" not in providers_data or "roles" not in providers_data:
+            raise ConfigError(
+                f"{source_desc} field 'providers' must define BOTH 'connections' and 'roles' together, "
+                "never one without the other (see UserProviderOverlay's docstring)."
+            )
+        connections = _parse_connections(providers_data["connections"])
+        roles = _parse_roles(providers_data["roles"], connections=connections)
+
+    return UserProviderOverlay(
+        subscription_only=subscription_only,
+        provider_metered_api_enabled=provider_metered_api_enabled,
+        connections=connections,
+        roles=roles,
+    )
+
+
+def load_user_provider_overlay(path: Path | str | None = None) -> UserProviderOverlay:
+    """Read the trusted user-local overlay from `path` (default
+    `default_user_settings_path()`). An absent file is simply "no
+    overrides" (an all-`None` `UserProviderOverlay`) -- never an error;
+    this is what makes M6 backward compatible for every existing user (see
+    module docstring). A PRESENT but malformed file raises `ConfigError`
+    (fail closed -- see `_parse_overlay_dict`).
+    """
+    resolved = Path(path) if path is not None else default_user_settings_path()
+    if not resolved.exists():
+        return UserProviderOverlay()
+    try:
+        raw = resolved.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"Could not read user provider settings file '{resolved}': {exc}") from exc
+    if not raw.strip():
+        return UserProviderOverlay()
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"User provider settings file '{resolved}' is not valid JSON: {exc}") from exc
+    return _parse_overlay_dict(data, source_desc=f"User provider settings file '{resolved}'")
+
+
+def save_user_provider_overlay(overlay: UserProviderOverlay, path: Path | str | None = None) -> None:
+    """Atomically persist `overlay` -- validated BEFORE replacement by
+    round-tripping it back through `_parse_overlay_dict` (the exact same
+    strict parser `load_user_provider_overlay` uses), so a bug that could
+    write something this module could not itself re-load is caught here,
+    before it ever reaches disk, rather than on some later `load_config()`
+    call. Uses the same tmp-file + `os.replace` atomic pattern as
+    `orch.project_registry.ProjectRegistry._save` -- a crash mid-write
+    leaves the previous, still-valid file in place, never a half-written
+    one. Never writes a credential -- `UserProviderOverlay` has no field
+    for one (see `orch.credentials.CredentialStore`, the sole secret
+    store).
+    """
+    resolved = Path(path) if path is not None else default_user_settings_path()
+    payload = overlay.to_dict()
+    _parse_overlay_dict(payload, source_desc="Prepared user provider settings payload")
+
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = resolved.with_name(resolved.name + f".tmp-{uuid.uuid4().hex}")
+    try:
+        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp_path, resolved)
+    except OSError:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _apply_user_overlay(base: "OrchConfig", overlay: UserProviderOverlay) -> "OrchConfig":
+    """Merge `overlay` on top of `base` -- see module docstring "TRUSTED
+    USER-LOCAL OVERLAY". `connections`/`roles` replace `base.providers`'
+    pair WHOLESALE (never a field-by-field connection merge -- see
+    `UserProviderOverlay`'s docstring); `default_analyzer`/
+    `fallback_analyzers` are re-derived from the merged roles so every
+    existing consumer of those two fields is unaffected. `project_creation`
+    is untouched -- M6 has no GUI control for it.
+    """
+    billing = BillingConfig(
+        subscription_only=(
+            overlay.subscription_only if overlay.subscription_only is not None else base.billing.subscription_only
+        ),
+        allow_paid_fallback=base.billing.allow_paid_fallback,
+        on_usage_limit=base.billing.on_usage_limit,
+        provider_metered_api_enabled=(
+            overlay.provider_metered_api_enabled
+            if overlay.provider_metered_api_enabled is not None
+            else base.billing.provider_metered_api_enabled
+        ),
+    )
+
+    if overlay.connections is not None and overlay.roles is not None:
+        default_analyzer, fallback_analyzers = _derive_legacy_from_roles(overlay.connections, overlay.roles)
+        providers = ProvidersConfig(
+            default_analyzer=default_analyzer,
+            fallback_analyzers=fallback_analyzers,
+            connections=overlay.connections,
+            roles=overlay.roles,
+        )
+    else:
+        providers = base.providers
+
+    return OrchConfig(billing=billing, providers=providers, project_creation=base.project_creation)
+
+
 def load_config(
     path: Path | str | None = None,
     *,
     validate_providers: bool = True,
+    user_settings_path: Path | str | None | _Unset = _UNSET,
 ) -> OrchConfig:
     """Load Orch's runtime configuration.
 
@@ -735,6 +993,13 @@ def load_config(
     not known to `orch.providers.LEGACY_CONFIGURABLE_PROVIDER_NAMES`
     (deliberately smaller than `orch.providers.KNOWN_PROVIDER_NAMES`/
     `PROVIDERS`, the internal runtime registry).
+
+    `user_settings_path` (Phase 4A M6) controls the TRUSTED USER-LOCAL
+    OVERLAY -- see module docstring "TRUSTED USER-LOCAL OVERLAY" for the
+    exact sentinel-vs-`None`-vs-explicit-path resolution rule. In short:
+    plain `load_config()` merges the real ambient overlay; `load_config(a_
+    test_path)` does NOT (deterministic, isolated); passing
+    `user_settings_path=` explicitly (a path, or `None`) always wins.
     """
     resolved_path = Path(path) if path is not None else _find_repo_config_path()
 
@@ -778,8 +1043,24 @@ def load_config(
     if not isinstance(project_creation_data, dict):
         raise ConfigError("Configuration section 'project_creation' must be a mapping.")
 
-    return OrchConfig(
+    base = OrchConfig(
         billing=_billing_from_dict(billing_data),
         providers=_providers_from_dict(providers_data, known_providers=known_providers),
         project_creation=_project_creation_from_dict(project_creation_data),
     )
+
+    # See module docstring "TRUSTED USER-LOCAL OVERLAY": an explicit `path`
+    # with NO explicit `user_settings_path` deliberately stays isolated
+    # (never touches ambient machine state) -- only plain `load_config()`,
+    # or a caller that explicitly opts in via `user_settings_path=`, merges
+    # the user-local overlay.
+    if user_settings_path is _UNSET:
+        resolved_user_settings_path = default_user_settings_path() if path is None else None
+    else:
+        resolved_user_settings_path = Path(user_settings_path) if user_settings_path is not None else None
+
+    if resolved_user_settings_path is None:
+        return base
+
+    overlay = load_user_provider_overlay(resolved_user_settings_path)
+    return _apply_user_overlay(base, overlay)

@@ -214,6 +214,41 @@ export interface ProviderConnectionStatus {
   execution_ready: boolean;
 }
 
+// Phase 4A M6 -- provider connection/credential/role/billing mutation
+// request/response shapes. Mirrors `orch.api.schemas` field-for-field,
+// same as every other type in this file.
+
+export interface ProviderConnectionCreateRequest {
+  name: string;
+}
+
+export interface ProviderConnectionCreated {
+  connection_id: string;
+}
+
+export interface CredentialStatus {
+  configured: boolean;
+}
+
+export interface CredentialRemoveRequest {
+  confirm: boolean;
+}
+
+export interface PrimaryWorkerAssignmentRequest {
+  connection_id: string;
+  confirm: boolean;
+}
+
+export interface BillingMeteredApiRequest {
+  enabled: boolean;
+  confirm: boolean;
+}
+
+export interface BillingMeteredApiStatus {
+  subscription_only: boolean;
+  provider_metered_api_enabled: boolean;
+}
+
 export interface SettingsStatus {
   host: string;
   port: number;

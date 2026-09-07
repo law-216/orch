@@ -91,6 +91,23 @@ def unprocessable(*, code: str, message: str) -> HTTPException:
     return HTTPException(status_code=422, detail=error_envelope(code=code, message=message))
 
 
+def forbidden(*, code: str, message: str) -> HTTPException:
+    """A 403 with the same envelope shape -- for a request this API refuses
+    to even attempt regardless of its content (e.g. Phase 4A M6's loopback-
+    peer/trusted-origin checks on provider/credential/billing mutation
+    routes). Never carries request-specific detail beyond a fixed,
+    non-secret-bearing message."""
+    return HTTPException(status_code=403, detail=error_envelope(code=code, message=message))
+
+
+def conflict(*, code: str, message: str) -> HTTPException:
+    """A 409 with the same envelope shape -- for a request that is
+    individually valid but cannot proceed given Orch's current state (e.g.
+    Phase 4A M6's active-run guard refusing a provider/billing mutation
+    while a registered project has a genuinely active orchestration)."""
+    return HTTPException(status_code=409, detail=error_envelope(code=code, message=message))
+
+
 async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
     """Return `exc.detail` AS the response body (never re-wrapped in
     `{"detail": ...}`) -- every `HTTPException` raised anywhere in this

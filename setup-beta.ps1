@@ -293,13 +293,20 @@ if (Test-Path $VenvPython) {
 #    pip only installs/updates what actually changed.
 # ---------------------------------------------------------------------------
 
-Write-Section "Installing Orch (editable, [dev,ui] extras)"
+Write-Section "Installing Orch (editable, [dev,ui,api-anthropic] extras)"
 
 Invoke-Native -FilePath $VenvPython -ArgumentList @('-m', 'pip', 'install', '--upgrade', 'pip') -WorkingDirectory $RepoRoot | Out-Null
 
-$installOk = Invoke-Native -FilePath $VenvPython -ArgumentList @('-m', 'pip', 'install', '-e', '.[dev,ui]') -WorkingDirectory $RepoRoot
+# `api-anthropic` (keyring + the `anthropic` SDK) is installed by default as
+# of Phase 4A M6: the Providers GUI now lets a normal beta user add an
+# Anthropic API connection, store its credential, and assign it as Primary
+# Worker -- a supported, user-facing flow, not just an internal seam. See
+# `orch.credentials`/`orch.providers.anthropic_api` for what these two
+# packages are for; the existing Claude/Codex subscription workflow needs
+# neither and is unaffected by their presence.
+$installOk = Invoke-Native -FilePath $VenvPython -ArgumentList @('-m', 'pip', 'install', '-e', '.[dev,ui,api-anthropic]') -WorkingDirectory $RepoRoot
 if (-not $installOk) {
-    Write-SetupFailure "'pip install -e .[dev,ui]' failed. See the output above for details."
+    Write-SetupFailure "'pip install -e .[dev,ui,api-anthropic]' failed. See the output above for details."
     exit 1
 }
 Write-Pass "Orch installed (editable) with [dev,ui] extras."

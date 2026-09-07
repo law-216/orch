@@ -32,6 +32,20 @@ def api_client(registry: ProjectRegistry) -> TestClient:
     return TestClient(app)
 
 
+@pytest.fixture
+def loopback_api_client(registry: ProjectRegistry) -> TestClient:
+    """Like `api_client`, but with a simulated LOOPBACK TCP peer and a
+    matching `base_url` -- `TestClient`'s own default peer is
+    `("testclient", 50000)`, which is NOT loopback, so any test exercising
+    a Phase 4A M6 mutation route (gated by `orch.api.deps.
+    require_loopback_client`/`require_trusted_origin`) needs this instead
+    of plain `api_client`. Read-only routes remain unaffected by either
+    fixture -- neither dependency is applied to them.
+    """
+    app = create_app(registry=registry)
+    return TestClient(app, client=("127.0.0.1", 55055), base_url="http://127.0.0.1:8765")
+
+
 def register_project(project_root: Path, registry: ProjectRegistry) -> RegisteredProject:
     """Initialize (writes `.orch/`) AND register `project_root`, returning
     the resulting `RegisteredProject` (with its stable `project_id`) -- the

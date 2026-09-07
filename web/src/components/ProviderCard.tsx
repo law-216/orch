@@ -1,4 +1,8 @@
+import { useState } from "react";
+import { ApiError, api } from "../api/client";
 import type { ProviderConnectionStatus } from "../api/types";
+import { ConfirmModal } from "./ConfirmModal";
+import { CredentialForm } from "./CredentialForm";
 import styles from "./ProviderCard.module.css";
 
 // Operational status labels -- ONLY meaningful when `runtime_supported` is
@@ -62,8 +66,57 @@ const BILLING_LABEL: Record<string, string> = {
   provider_metered: "Provider usage charges apply",
 };
 
-export function ProviderCard({ connection }: { connection: ProviderConnectionStatus }) {
+type ActionMode = "idle" | "credential-form" | "remove-confirm" | "role-confirm";
+
+interface Props {
+  connection: ProviderConnectionStatus;
+  // Called after any successful mutation (credential set/removed, role
+  // assigned) so the parent's `useProviders` poll refetches immediately
+  // instead of waiting for its next interval tick. Optional -- tests that
+  // render a card in isolation, without a live API, may omit it.
+  onChanged?: () => void;
+}
+
+export function ProviderCard({ connection, onChanged }: Props) {
+  const [mode, setMode] = useState<ActionMode>("idle");
+  const [submitting, setSubmitting] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
   const hasLocalOnlyState = connection.credential_configured !== null && connection.credential_configured !== undefined;
+  const isAssignedPrimaryWorker = connection.roles.includes("primary_worker");
+  const canOfferPrimaryWorker = hasLocalOnlyState && connection.runtime_supported && !isAssignedPrimaryWorker;
+
+  function handleChanged() {
+    setMode("idle");
+    setActionError(null);
+    onChanged?.();
+  }
+
+  async function handleRemoveCredential() {
+    setSubmitting(true);
+    setActionError(null);
+    try {
+      await api.removeProviderCredential(connection.connection_id, { confirm: true });
+      handleChanged();
+    } catch (err) {
+      setActionError(err instanceof ApiError ? err.message : "Credential could not be removed.");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleAssignPrimaryWorker() {
+    setSubmitting(true);
+    setActionError(null);
+    try {
+      await api.assignPrimaryWorker({ connection_id: connection.connection_id, confirm: true });
+      handleChanged();
+    } catch (err) {
+      setActionError(err instanceof ApiError ? err.message : "Primary Worker could not be changed.");
+    } finally {
+      setSubmitting(false);
+    }
+  }
   const status = !connection.runtime_supported
     ? NOT_IMPLEMENTED_STATUS
     : hasLocalOnlyState
@@ -126,6 +179,31 @@ export function ProviderCard({ connection }: { connection: ProviderConnectionSta
             <dt>Remote validity</dt>
             <dd>Not verified</dd>
           </dl>
+
+          {mode === "credential-form" ? (
+            <CredentialForm connectionId={connection.connection_id} onSuccess={handleChanged} onCancel={() => setMode("idle")} />
+          ) : (
+            <div className={styles.cardActions}>
+              <button type="button" className={styles.actionButton} onClick={() => setMode("credential-form")}>
+                {connection.credential_configured ? "Replace credential" : "Configure credential"}
+              </button>
+              {connection.credential_configured ? (
+                <button type="button" className={styles.actionButton} onClick={() => setMode("remove-confirm")}>
+                  Remove credential
+                </button>
+              ) : null}
+              {canOfferPrimaryWorker ? (
+                <button type="button" className={styles.actionButton} onClick={() => setMode("role-confirm")}>
+                  Assign as Primary Worker
+                </button>
+              ) : null}
+            </div>
+          )}
+          {mode === "idle" && actionError ? (
+            <p className={styles.message} role="alert">
+              {actionError}
+            </p>
+          ) : null}
         </div>
       ) : (
         <div className={styles.section}>
@@ -141,6 +219,35 @@ export function ProviderCard({ connection }: { connection: ProviderConnectionSta
       )}
 
       {connection.detail_message ? <p className={styles.message}>{connection.detail_message}</p> : null}
+
+      {mode === "remove-confirm" ? (
+        <ConfirmModal
+          headingId={`remove-credential-${connection.connection_id}`}
+          heading="Remove credential"
+          body={`This clears the stored credential for "${connection.display_name}" only -- it does not remove the connection itself, and does not change any other connection's credential or billing setting.`}
+          confirmLabel="Remove credential"
+          pendingLabel="Removing…"
+          destructive
+          onConfirm={handleRemoveCredential}
+          onCancel={() => setMode("idle")}
+          submitting={submitting}
+          submitError={actionError}
+        />
+      ) : null}
+
+      {mode === "role-confirm" ? (
+        <ConfirmModal
+          headingId={`assign-primary-worker-${connection.connection_id}`}
+          heading="Change Primary Worker"
+          body={`Orch will use "${connection.display_name}" as the Primary Worker for future runs. This does not start an orchestration now, and does not change Manager or Fallback Worker assignments.`}
+          confirmLabel="Assign as Primary Worker"
+          pendingLabel="Assigning…"
+          onConfirm={handleAssignPrimaryWorker}
+          onCancel={() => setMode("idle")}
+          submitting={submitting}
+          submitError={actionError}
+        />
+      ) : null}
     </div>
   );
 }

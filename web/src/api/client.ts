@@ -3,8 +3,12 @@ import type {
   AnswerResponse,
   ApprovalActionRequest,
   ApprovalActionResponse,
+  BillingMeteredApiRequest,
+  BillingMeteredApiStatus,
   BrowseResult,
   BrowseLocation,
+  CredentialRemoveRequest,
+  CredentialStatus,
   ErrorEnvelope,
   GlobalActivityEntry,
   HealthResponse,
@@ -13,8 +17,11 @@ import type {
   InitSession,
   NewDirectoryRequest,
   NewDirectoryResponse,
+  PrimaryWorkerAssignmentRequest,
   ProjectDetail,
   ProjectSummary,
+  ProviderConnectionCreateRequest,
+  ProviderConnectionCreated,
   ProviderConnectionStatus,
   ResumeRequest,
   RoadmapDraftStatus,
@@ -134,6 +141,24 @@ export const api = {
   },
 
   getProviders: () => request<ProviderConnectionStatus[]>("/providers"),
+
+  // -- Phase 4A M6: provider connection/credential/role/billing mutation --
+  createProviderConnection: (body: ProviderConnectionCreateRequest) =>
+    request<ProviderConnectionCreated>("/providers/connections", { method: "POST", body: JSON.stringify(body) }),
+  setProviderCredential: (connectionId: string, apiKey: string) =>
+    request<CredentialStatus>(`/providers/connections/${encodeURIComponent(connectionId)}/credential`, {
+      method: "PUT",
+      body: JSON.stringify({ api_key: apiKey }),
+    }),
+  removeProviderCredential: (connectionId: string, body: CredentialRemoveRequest) =>
+    request<CredentialStatus>(`/providers/connections/${encodeURIComponent(connectionId)}/credential`, {
+      method: "DELETE",
+      body: JSON.stringify(body),
+    }),
+  assignPrimaryWorker: (body: PrimaryWorkerAssignmentRequest) =>
+    request<ProviderConnectionCreated>("/providers/roles/primary-worker", { method: "PUT", body: JSON.stringify(body) }),
+  setProviderMeteredApi: (body: BillingMeteredApiRequest) =>
+    request<BillingMeteredApiStatus>("/billing/provider-metered-api", { method: "PUT", body: JSON.stringify(body) }),
 
   getSettingsStatus: () => request<SettingsStatus>("/settings/status"),
 

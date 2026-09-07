@@ -11,6 +11,11 @@ interface Props {
   onCancel: () => void;
   submitting: boolean;
   submitError?: string | null;
+  // Defaults to the original auto-reload-specific wording so both existing
+  // callers (`ResumeConfirmModal`/`StartRoadmapConfirmModal`) are
+  // unaffected; a caller confirming a DIFFERENT real-money action (e.g.
+  // Phase 4A M6's "enable provider-metered API usage") supplies its own.
+  checkboxLabel?: string;
 }
 
 // Shared shape behind BOTH `ResumeConfirmModal` and `StartRoadmapConfirmModal`
@@ -31,6 +36,7 @@ export function AutoReloadConfirmModal({
   onCancel,
   submitting,
   submitError,
+  checkboxLabel = "I confirm automatic reload / auto-top-up is OFF.",
 }: Props) {
   const [confirmed, setConfirmed] = useState(false);
 
@@ -52,7 +58,7 @@ export function AutoReloadConfirmModal({
         <p className={styles.body}>{body}</p>
         <label className={styles.checkboxRow}>
           <input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} />
-          I confirm automatic reload / auto-top-up is OFF.
+          {checkboxLabel}
         </label>
         {submitError ? (
           <p className={styles.error} role="alert">
