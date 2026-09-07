@@ -1,6 +1,6 @@
 import { NavLink } from "react-router-dom";
 import { useHealth, useProjects } from "../api/hooks";
-import { ActivityIcon, ProjectsIcon, ProvidersIcon, SettingsIcon } from "./icons";
+import { ActivityIcon, ProjectsIcon, ProvidersIcon, SettingsIcon, UpdatesIcon } from "./icons";
 import styles from "./Sidebar.module.css";
 
 interface NavItem {
@@ -16,6 +16,7 @@ const WORKSPACE_ITEMS: NavItem[] = [
 
 const SYSTEM_ITEMS: NavItem[] = [
   { to: "/providers", label: "Providers", icon: ProvidersIcon },
+  { to: "/updates", label: "Updates", icon: UpdatesIcon },
   { to: "/settings", label: "Settings", icon: SettingsIcon },
 ];
 

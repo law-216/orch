@@ -44,6 +44,12 @@ sniffio==1.3.1
 idna==3.19
 jiter==0.16.0
 
+# --- `updater` extra (Phase 4B M8 -- see orch.updater) ---
+cryptography==44.0.3
+cffi==2.1.1
+pycparser==3.0
+packaging==26.3
+
 # --- packaging tooling (never left to whatever's ambient -- see
 # APPROVED M7 requirement "Pin release packaging tooling too") ---
 pyinstaller==6.22.2

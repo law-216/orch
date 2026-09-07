@@ -7,15 +7,19 @@ built frontend + local-serving concerns on top).
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from fastapi import FastAPI
 
 from orch import __version__
-from orch.api.deps import get_credential_store, get_registry, get_user_settings_path
+from orch.api.deps import get_credential_store, get_registry, get_update_orch_home, get_update_source, get_user_settings_path
 from orch.api.errors import install_error_handlers
-from orch.api.routes import activity, health, project_creation, projects, providers, roadmap_authoring, roadmaps, runs, settings, system
+from orch.api.routes import activity, health, project_creation, projects, providers, roadmap_authoring, roadmaps, runs, settings, system, updates
 from orch.credentials import CredentialStore
 from orch.project_registry import ProjectRegistry
+
+if TYPE_CHECKING:
+    from orch.updater.source import UpdateSource
 
 API_V1_PREFIX = "/api/v1"
 
@@ -25,6 +29,8 @@ def create_app(
     registry: ProjectRegistry | None = None,
     credential_store: CredentialStore | None = None,
     user_settings_path: Path | str | None = None,
+    update_source: "UpdateSource | None" = None,
+    orch_home: Path | str | None = None,
 ) -> FastAPI:
     """Build the API-only FastAPI app.
 
@@ -44,6 +50,13 @@ def create_app(
     OS credential backend; an injected `user_settings_path` means no test
     ever touches the real `default_user_settings_path()`. Both default to
     `None` (production behavior, unchanged).
+
+    `update_source`/`orch_home` (Phase 4B M8) are the identical pattern for
+    the updater: an injected `update_source` (typically a local test-fixture
+    `UpdateSource`) means no automated test ever constructs a real
+    `HttpsUpdateSource`; an injected `orch_home` means no test ever touches
+    a developer's real `%LOCALAPPDATA%\\Orch` for update preferences/state/
+    staging. Both default to `None` (production behavior, unchanged).
     """
     app = FastAPI(title="Orch", version=__version__, docs_url=f"{API_V1_PREFIX}/docs", openapi_url=f"{API_V1_PREFIX}/openapi.json")
 
@@ -56,6 +69,11 @@ def create_app(
     if user_settings_path is not None:
         resolved_user_settings_path = Path(user_settings_path)
         app.dependency_overrides[get_user_settings_path] = lambda: resolved_user_settings_path
+    if update_source is not None:
+        app.dependency_overrides[get_update_source] = lambda: update_source
+    if orch_home is not None:
+        resolved_orch_home = Path(orch_home)
+        app.dependency_overrides[get_update_orch_home] = lambda: resolved_orch_home
 
     app.include_router(health.router, prefix=API_V1_PREFIX)
     app.include_router(projects.router, prefix=API_V1_PREFIX)
@@ -68,5 +86,6 @@ def create_app(
     app.include_router(settings.router, prefix=API_V1_PREFIX)
     app.include_router(project_creation.router, prefix=API_V1_PREFIX)
     app.include_router(system.router, prefix=API_V1_PREFIX)
+    app.include_router(updates.router, prefix=API_V1_PREFIX)
 
     return app

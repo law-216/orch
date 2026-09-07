@@ -30,6 +30,16 @@ credentials = ["keyring>=25.0"]
 # commercial build that wants to offer this connection type out of the
 # box is what should include this extra explicitly.
 api-anthropic = ["keyring>=25.0", "anthropic>=1.4"]
+# Phase 4B M8 -- secure updater (see src/orch/updater/). `cryptography`
+# provides the Ed25519 signature verification the updater's trust chain is
+# built on (src/orch/updater/trust_root.py); `packaging` provides PEP 440
+# version parsing/comparison (src/orch/updater/version.py) -- both lazily
+# imported at the point of use, exactly like `credentials`'s `keyring`, so a
+# bare `pip install -e .` dev checkout is unaffected. NOT included in
+# `dev`/`ui`: no runtime path exercises the updater unless this extra (or
+# the packaged Windows build, which always bundles it -- see
+# packaging/requirements-release.lock.txt) is present.
+updater = ["cryptography>=42,<45", "packaging>=24"]
 
 [project.scripts]
 orch = "orch.cli:main"

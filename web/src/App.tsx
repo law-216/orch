@@ -6,6 +6,7 @@ import { ProjectDetailPage } from "./pages/ProjectDetailPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
 import { ProvidersPage } from "./pages/ProvidersPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { UpdatesPage } from "./pages/UpdatesPage";
 
 export function App() {
   return (
@@ -24,6 +25,7 @@ export function App() {
         <Route path="/activity" element={<ActivityPage />} />
         <Route path="/providers" element={<ProvidersPage />} />
         <Route path="/settings" element={<SettingsPage />} />
+        <Route path="/updates" element={<UpdatesPage />} />
         <Route path="*" element={<Navigate to="/projects" replace />} />
       </Routes>
     </AppShell>

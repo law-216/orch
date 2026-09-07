@@ -28,6 +28,7 @@ from orch.roadmap_model import RoadmapDefinition, RoadmapStage, RoadmapValidatio
 from orch.roadmap_orchestrator import RoadmapRunView, StageView
 from orch.roadmap_state import RoadmapRunState, RoadmapStatus, StageAttempt, StageRunRecord, classify_stage_failure_blocker
 from orch.run_model import RunRecord
+from orch.updater.state import UpdateStateRecord
 
 # ---------------------------------------------------------------------------
 # Roadmap run summary (list views -- built from a SHALLOW RoadmapRunState,
@@ -832,4 +833,82 @@ class RoadmapSaveRequest(BaseModel):
     # that is enforced by the route, not by Pydantic, so a clear structured
     # validation error can be returned instead of a raw 422.
     roadmap: dict[str, object] | None = None
+    roadmap_yaml: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Phase 4B M8 -- secure updater (see `orch.updater`, `orch.api.routes.updates`).
+# ---------------------------------------------------------------------------
+
+
+class UpdateStatusSchema(BaseModel):
+    """Read-only snapshot of the durable update state -- see
+    `orch.updater.state.UpdateStateRecord`, of which this is a thin,
+    field-for-field reshape (`status`/`channel` as plain strings for a
+    stable wire format).
+
+    `instance_id` (Phase 4B M8) is this running instance's own
+    `instance_control_id` (see `orch.instance_lock`) -- the SAME value
+    `orch.api.routes.system.shutdown` already gates on, surfaced here
+    read-only so the dashboard's own same-origin JS can attach it to
+    `POST /updates/install` (via the `X-Orch-Instance-Id` header, checked
+    by `orch.api.deps.require_same_instance`). A cross-origin page cannot
+    read this value even though the browser may send the GET request --
+    the response body is only readable by same-origin JS (no CORS headers
+    are ever sent) -- so this changes nothing about the trust boundary,
+    it only gives the LEGITIMATE dashboard a way to learn its own
+    instance's secret, mirroring how `orch.cli._cmd_stop` learns it by
+    reading the instance lock file directly (a browser has no equivalent
+    filesystem access).
+    """
+
+    current_version: str
+    status: str
+    channel: str | None
+    target_version: str | None
+    release_notes_url: str | None
+    failure_reason: str | None
+    updated_at: str
+    instance_id: str | None = None
+
+
+def update_status_schema(
+    *, current_version: str, record: UpdateStateRecord, instance_id: str | None = None
+) -> UpdateStatusSchema:
+    return UpdateStatusSchema(
+        current_version=current_version,
+        status=record.status.value,
+        channel=record.channel,
+        target_version=record.target_version,
+        release_notes_url=record.release_notes_url,
+        failure_reason=record.failure_reason,
+        updated_at=record.updated_at,
+        instance_id=instance_id,
+    )
+
+
+class UpdateCheckResponseSchema(BaseModel):
+    available: bool
+    current_version: str
+    channel: str
+    available_version: str | None
+    release_notes_url: str | None
+    error: str | None
+
+
+class UpdateChannelChangeRequest(BaseModel):
+    channel: str
+    confirm: bool
+
+
+class UpdateDownloadRequest(BaseModel):
+    confirm: bool
+
+
+class UpdateInstallRequest(BaseModel):
+    confirm: bool
+
+
+class UpdateInstallResponse(BaseModel):
+    status: str
     roadmap_yaml: str | None = None

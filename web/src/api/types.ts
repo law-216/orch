@@ -465,6 +465,46 @@ export interface RoadmapSaveRequest {
   roadmap_yaml?: string;
 }
 
+// Phase 4B M8 -- secure updater (see `orch/api/routes/updates.py`,
+// `orch/api/schemas.py`'s "secure updater" section).
+
+export interface UpdateStatus {
+  current_version: string;
+  status: string;
+  channel: string | null;
+  target_version: string | null;
+  release_notes_url: string | null;
+  failure_reason: string | null;
+  updated_at: string;
+  instance_id: string | null;
+}
+
+export interface UpdateCheckResponse {
+  available: boolean;
+  current_version: string;
+  channel: string;
+  available_version: string | null;
+  release_notes_url: string | null;
+  error: string | null;
+}
+
+export interface UpdateChannelChangeRequest {
+  channel: string;
+  confirm: boolean;
+}
+
+export interface UpdateDownloadRequest {
+  confirm: boolean;
+}
+
+export interface UpdateInstallRequest {
+  confirm: boolean;
+}
+
+export interface UpdateInstallResponse {
+  status: string;
+}
+
 // The one error envelope shape every failure response in this API uses --
 // see `orch/api/errors.py`. FastAPI's own built-in validation errors (a
 // malformed request body) use a different, native shape; `ApiError` in

@@ -1,16 +1,24 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for Orch's Windows desktop build (Phase 4B M7).
+"""PyInstaller spec for Orch's Windows desktop build (Phase 4B M7, extended
+in M8 with a third executable for the secure updater).
 
-Produces ONE `--onedir` bundle containing TWO executables that share the
+Produces ONE `--onedir` bundle containing THREE executables that share the
 same library payload (via `MERGE`, so Python/DLL dependencies are not
 duplicated on disk):
 
-    Orch.exe          -- ordinary console CLI (`orch.cli.main`), unchanged
-                         behavior from source-mode `orch` -- see
-                         `packaging/orch_entry.py`.
-    OrchLauncher.exe   -- windowed (console=False), runs `orch ui`'s
-                         default behavior -- see `orch.launcher` and
-                         `packaging/orch_launcher_entry.py`.
+    Orch.exe             -- ordinary console CLI (`orch.cli.main`),
+                             unchanged behavior from source-mode `orch` --
+                             see `packaging/orch_entry.py`.
+    OrchLauncher.exe      -- windowed (console=False), runs `orch ui`'s
+                             default behavior -- see `orch.launcher` and
+                             `packaging/orch_launcher_entry.py`.
+    OrchUpdaterHelper.exe -- windowed (console=False), the minimal
+                             self-update process boundary -- see
+                             `orch.updater.helper` and
+                             `packaging/orch_updater_helper_entry.py`.
+                             Never launched by a user directly; only ever
+                             spawned by `Orch.exe`'s own
+                             `POST /api/v1/updates/install` handler.
 
 Neither executable is ever a trusted "system Python" for a customer's own
 project commands -- see `orch.runtime_env.reference_python_executable`'s
@@ -96,9 +104,31 @@ launcher_a = Analysis(
     cipher=block_cipher,
 )
 
-# Share one library payload between both executables instead of two
+# ---------------------------------------------------------------------------
+# OrchUpdaterHelper.exe -- windowed, minimal self-update process boundary.
+# ---------------------------------------------------------------------------
+
+updater_helper_a = Analysis(
+    [str(REPO_ROOT / "packaging" / "orch_updater_helper_entry.py")],
+    pathex=[str(REPO_ROOT / "src")],
+    binaries=[],
+    datas=[],
+    hiddenimports=COMMON_HIDDEN_IMPORTS,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[],
+    noarchive=False,
+    cipher=block_cipher,
+)
+
+# Share one library payload between all three executables instead of
 # independent (and much larger, duplicated) onedir bundles.
-MERGE((orch_a, "orch", "Orch"), (launcher_a, "orch_launcher", "OrchLauncher"))
+MERGE(
+    (orch_a, "orch", "Orch"),
+    (launcher_a, "orch_launcher", "OrchLauncher"),
+    (updater_helper_a, "orch_updater_helper", "OrchUpdaterHelper"),
+)
 
 orch_pyz = PYZ(orch_a.pure, orch_a.zipped_data, cipher=block_cipher)
 orch_exe = EXE(
@@ -122,6 +152,17 @@ launcher_exe = EXE(
     onefile=False,
 )
 
+updater_helper_pyz = PYZ(updater_helper_a.pure, updater_helper_a.zipped_data, cipher=block_cipher)
+updater_helper_exe = EXE(
+    updater_helper_pyz,
+    updater_helper_a.scripts,
+    [],
+    exclude_binaries=True,
+    name="OrchUpdaterHelper",
+    console=False,
+    onefile=False,
+)
+
 coll = COLLECT(
     orch_exe,
     orch_a.binaries,
@@ -131,6 +172,10 @@ coll = COLLECT(
     launcher_a.binaries,
     launcher_a.zipfiles,
     launcher_a.datas,
+    updater_helper_exe,
+    updater_helper_a.binaries,
+    updater_helper_a.zipfiles,
+    updater_helper_a.datas,
     strip=False,
     upx=False,
     name="Orch",

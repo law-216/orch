@@ -8,6 +8,7 @@ import type {
   ProviderConnectionStatus,
   RoadmapRunDetail,
   SettingsStatus,
+  UpdateStatus,
 } from "./types";
 
 const DEFAULT_POLL_INTERVAL_MS = 3000;
@@ -176,5 +177,19 @@ export function useHealth() {
   return usePolling(
     useCallback(() => api.health(), []),
     HEALTH_POLL_INTERVAL_MS
+  );
+}
+
+// Phase 4B M8 -- polls the CHEAP, local-only `/updates/status` (durable
+// state already on disk -- no network call to any update feed), so this
+// is safe at the normal dashboard cadence. This is deliberately NOT what
+// triggers an actual feed check: `POST /updates/check` (a real HTTPS
+// request to an external host) only ever happens from an explicit
+// `UpdatesPage` action, never from a recurring poll -- see this
+// milestone's "do not hammer the release feed" requirement.
+export function useUpdateStatus(): PollingResult<UpdateStatus> {
+  return usePolling(
+    useCallback(() => api.getUpdateStatus(), []),
+    getPollIntervalMs()
   );
 }

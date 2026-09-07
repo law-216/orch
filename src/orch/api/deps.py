@@ -11,12 +11,15 @@ provider/credential/billing MUTATION routes (see
 
 from __future__ import annotations
 
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from fastapi import Depends, Request
 
+from orch import __version__
 from orch.active_run_guard import ActiveRunGuardState, check_active_run_guard
 from orch.api.errors import conflict, forbidden, not_found
 from orch.config import OrchConfig, default_user_settings_path, load_config
@@ -25,6 +28,11 @@ from orch.errors import OrchError
 from orch.project_loader import LoadedProject, load_initialized_project
 from orch.project_registry import ProjectRegistry, RegisteredProject
 from orch.ui_server import DEFAULT_HOST, DEFAULT_PORT, is_loopback_host
+from orch.user_dirs import get_orch_home
+
+if TYPE_CHECKING:
+    from orch.updater.service import UpdateService
+    from orch.updater.source import UpdateSource
 
 
 @dataclass(frozen=True)
@@ -185,3 +193,67 @@ def require_no_active_run(registry: ProjectRegistry = Depends(get_registry)) -> 
         raise conflict(code="ActiveOrchestrationInProgress", message=result.reason or "An orchestration is currently running.")
     if result.state == ActiveRunGuardState.AMBIGUOUS:
         raise conflict(code="ActiveRunStateAmbiguous", message=result.reason or "Could not confirm project orchestration state.")
+
+
+# ---------------------------------------------------------------------------
+# Phase 4B M8 -- secure updater (see `orch.updater`, `orch.api.routes.updates`).
+# ---------------------------------------------------------------------------
+
+
+def get_update_source() -> "UpdateSource":
+    """The `UpdateSource` this process fetches manifests/artifacts through
+    -- a thin, injectable seam (see `orch.api.app.create_app`'s
+    `update_source` parameter) so tests point at a local fixture feed
+    instead of ever constructing a real `HttpsUpdateSource`, mirroring
+    `get_registry`/`get_credential_store` exactly.
+    """
+    from orch.updater.source import DEFAULT_UPDATE_FEED_BASE_URL, HttpsUpdateSource
+
+    return HttpsUpdateSource(DEFAULT_UPDATE_FEED_BASE_URL)
+
+
+def get_update_orch_home() -> Path | None:
+    """`None` means "use the real `orch.user_dirs.get_orch_home()`" -- a
+    thin, injectable seam (see `orch.api.app.create_app`'s `orch_home`
+    parameter) so tests point the updater's preferences/state/staging
+    files at a temporary directory instead of a developer's real
+    `%LOCALAPPDATA%\\Orch`.
+    """
+    return None
+
+
+def get_update_service(
+    source: "UpdateSource" = Depends(get_update_source),
+    orch_home_override: Path | None = Depends(get_update_orch_home),
+) -> "UpdateService":
+    from orch.updater.preferences import default_preferences_path
+    from orch.updater.service import UpdateService
+    from orch.updater.state import default_state_path
+
+    home = get_orch_home(override=orch_home_override)
+    return UpdateService(
+        source=source,
+        current_version=__version__,
+        preferences_path=default_preferences_path(orch_home=home),
+        state_path=default_state_path(orch_home=home),
+    )
+
+
+def require_same_instance(request: Request) -> None:
+    """The caller must be talking to the SAME running Orch instance that
+    would actually perform the install -- reuses `app.state
+    .instance_control_id` the exact way `orch.api.routes.system.shutdown`
+    already does (see that route), just as a REQUIRED HEADER here rather
+    than a request-body field, since installing is triggered by the
+    dashboard's own already-loaded page rather than a fresh CLI call.
+    Fails closed (403) if the app was never wired with an
+    `instance_control_id` at all (e.g. `create_app()` called directly in a
+    test with no `_cmd_ui`-style startup) or if the header does not match.
+    """
+    expected = getattr(request.app.state, "instance_control_id", None)
+    provided = request.headers.get("x-orch-instance-id")
+    if not expected or not provided or not secrets.compare_digest(provided, expected):
+        raise forbidden(
+            code="InvalidInstanceId",
+            message="This request does not match the currently running Orch instance.",
+        )

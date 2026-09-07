@@ -32,6 +32,12 @@ import type {
   SettingsStatus,
   StartInitSessionRequest,
   StartRoadmapRequest,
+  UpdateChannelChangeRequest,
+  UpdateCheckResponse,
+  UpdateDownloadRequest,
+  UpdateInstallRequest,
+  UpdateInstallResponse,
+  UpdateStatus,
 } from "./types";
 
 const API_BASE = "/api/v1";
@@ -204,5 +210,23 @@ export const api = {
     request<RoadmapValidation>(`/projects/${encodeURIComponent(projectId)}/roadmap/save`, {
       method: "POST",
       body: JSON.stringify(body),
+    }),
+
+  // -- Phase 4B M8: secure updater (see orch.api.routes.updates) ------------
+  getUpdateStatus: () => request<UpdateStatus>("/updates/status"),
+  checkForUpdate: () => request<UpdateCheckResponse>("/updates/check", { method: "POST" }),
+  changeUpdateChannel: (body: UpdateChannelChangeRequest) =>
+    request<UpdateStatus>("/updates/channel", { method: "PUT", body: JSON.stringify(body) }),
+  downloadUpdate: (body: UpdateDownloadRequest) =>
+    request<UpdateStatus>("/updates/download", { method: "POST", body: JSON.stringify(body) }),
+  // `instanceId` -- read from a prior `getUpdateStatus()` response's
+  // `instance_id` field -- is sent as a header, never a request-body field,
+  // so it is never accidentally logged alongside ordinary request bodies.
+  // See `orch.api.deps.require_same_instance`.
+  installUpdate: (body: UpdateInstallRequest, instanceId: string) =>
+    request<UpdateInstallResponse>("/updates/install", {
+      method: "POST",
+      body: JSON.stringify(body),
+      headers: { "X-Orch-Instance-Id": instanceId },
     }),
 };

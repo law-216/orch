@@ -80,6 +80,25 @@ def frontend_dist_dir() -> Path | None:
     return None
 
 
+def installed_executable_dir() -> Path | None:
+    """The directory containing `Orch.exe`/`OrchLauncher.exe`/
+    `OrchUpdaterHelper.exe` themselves (Phase 4B M8) -- `None` in
+    source/dev mode, where there is no installed onedir bundle to
+    self-update at all.
+
+    Deliberately NOT `packaged_resource_root()`: for the onedir layout this
+    milestone's packaging uses, the executables sit ALONGSIDE `_internal/`
+    (which is what `sys._MEIPASS`/`packaged_resource_root()` points at),
+    never inside it -- see `orch.spec`'s `COLLECT(...)` layout. Callers
+    that need "where do the update artifacts on disk actually live" (the
+    updater's install-directory/helper-lookup logic in
+    `orch.api.routes.updates`) need THIS directory, not the resource root.
+    """
+    if not is_frozen():
+        return None
+    return Path(sys.executable).resolve().parent
+
+
 def reference_python_executable() -> str | None:
     """The Python interpreter `orch.project_command`'s trusted-interpreter
     identity check should compare a customer project's proposed commands
