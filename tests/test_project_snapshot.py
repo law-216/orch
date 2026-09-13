@@ -74,6 +74,22 @@ class TestBasicInspection:
         assert "src" in snapshot.source_directories
         assert "tests" in snapshot.test_directories
 
+    def test_monorepo_container_children_are_identified_as_source_directories(self, tmp_path):
+        root = tmp_path / "monorepo"
+        _write(root / "apps" / "web" / "main.ts", "export const app = true;")
+        _write(root / "packages" / "core" / "main.py", "VALUE = 1")
+
+        snapshot = build_project_snapshot(root)
+
+        assert "apps/web" in snapshot.source_directories
+        assert "packages/core" in snapshot.source_directories
+        assert "apps" not in snapshot.source_directories
+        assert "packages" not in snapshot.source_directories
+
+        captured = {f.path: f for f in snapshot.captured_files}
+        assert captured["apps/web/main.ts"].category.value == "source"
+        assert captured["packages/core/main.py"].category.value == "source"
+
     def test_non_git_folder_still_works(self, basic_project):
         snapshot = build_project_snapshot(basic_project)
         assert snapshot.git_info.is_git_repo is False
