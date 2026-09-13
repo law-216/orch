@@ -67,6 +67,7 @@ BUILD_CONFIG_FILENAMES = frozenset(
 )
 
 SOURCE_DIR_NAMES = frozenset({"src", "app", "lib", "backend", "frontend"})
+MONOREPO_SOURCE_CONTAINER_NAMES = frozenset({"apps", "packages"})
 TEST_DIR_NAMES = frozenset({"tests", "test", "spec", "specs"})
 
 EXCLUDED_DIR_NAMES = frozenset(
@@ -477,6 +478,8 @@ def _classify_dirs(dirs: list[str]) -> tuple[list[str], list[str]]:
             source.append(d)
         elif basename_lower in TEST_DIR_NAMES:
             test.append(d)
+        elif len(parts) == 2 and parts[0].lower() in MONOREPO_SOURCE_CONTAINER_NAMES:
+            source.append(d)
     return source, test
 
 
