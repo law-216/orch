@@ -95,18 +95,51 @@ def serialize_snapshot_for_analysis(
     Never re-reads the target project from disk -- this only reformats
     data the snapshot already captured, so it inherits all of the
     snapshot's existing size/secret/binary exclusions rather than
-    reinventing them. Raises `SnapshotTooLargeForAnalysisError` if the
-    serialized snapshot exceeds `max_bytes`.
+    reinventing them.
+
+    If the full serialized snapshot exceeds `max_bytes`, derive a bounded
+    provider-facing view by removing captured files from the end of the
+    snapshot's existing priority order. The original snapshot is never
+    mutated, and the provider-facing payload is explicitly marked as
+    truncated. If metadata alone cannot fit, raise
+    `SnapshotTooLargeForAnalysisError`.
     """
+
+    def _serialize(payload: dict[str, object]) -> str:
+        return json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
     payload = snapshot.to_dict()
-    text = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    text = _serialize(payload)
+    original_size = len(text.encode("utf-8"))
+    if original_size <= max_bytes:
+        return text
+
+    captured_files = payload["captured_files"]
+    warnings = payload["warnings"]
+    if not isinstance(captured_files, list) or not isinstance(warnings, list):
+        raise TypeError("ProjectSnapshot serialization produced unexpected field types.")
+
+    warnings.append(
+        "Provider-facing snapshot content was truncated to fit the configured AI analysis byte budget."
+    )
+    payload["content_truncated"] = True
+
+    while captured_files:
+        text = _serialize(payload)
+        if len(text.encode("utf-8")) <= max_bytes:
+            return text
+        captured_files.pop()
+
+    text = _serialize(payload)
     size = len(text.encode("utf-8"))
-    if size > max_bytes:
-        raise SnapshotTooLargeForAnalysisError(
-            f"Serialized project snapshot ({size} bytes) exceeds the maximum "
-            f"allowed for AI analysis ({max_bytes} bytes)."
-        )
-    return text
+    if size <= max_bytes:
+        return text
+
+    raise SnapshotTooLargeForAnalysisError(
+        f"Serialized project snapshot metadata ({size} bytes) exceeds the maximum "
+        f"allowed for AI analysis ({max_bytes} bytes); full snapshot was "
+        f"{original_size} bytes."
+    )
 
 
 def _schema_description(specs=ANALYSIS_FIELD_SPECS) -> str:

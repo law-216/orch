@@ -28,6 +28,7 @@ from orch.providers.prompt import (
     SNAPSHOT_OPEN_DELIMITER,
     build_analysis_prompt,
     build_reconciliation_prompt,
+    serialize_snapshot_for_analysis,
 )
 
 
@@ -333,6 +334,89 @@ def test_snapshot_content_included_in_prompt(basic_project: Path):
     prompt = build_analysis_prompt(snapshot)
     assert "myproject" in prompt
     assert "A simple test project." in prompt
+
+
+def test_oversized_snapshot_is_bounded_and_reports_provider_truncation(tmp_path: Path):
+    root = tmp_path / "largeproject"
+    (root / "src").mkdir(parents=True)
+
+    for index in range(12):
+        (root / "src" / f"module_{index:02d}.py").write_text(
+            "VALUE = " + repr("x" * 1200) + "\n",
+            encoding="utf-8",
+        )
+
+    snapshot = build_project_snapshot(root)
+    original_captured_files = snapshot.captured_files
+
+    serialized = serialize_snapshot_for_analysis(snapshot, max_bytes=8_000)
+    payload = json.loads(serialized)
+
+    assert len(serialized.encode("utf-8")) <= 8_000
+    assert len(payload["captured_files"]) < len(snapshot.captured_files)
+    assert any(
+        "provider" in warning.lower()
+        and ("truncat" in warning.lower() or "partial" in warning.lower())
+        for warning in payload["warnings"]
+    )
+    assert snapshot.captured_files == original_captured_files
+
+
+def test_small_snapshot_serialization_is_unchanged(basic_project: Path):
+    snapshot = build_project_snapshot(basic_project)
+
+    expected = json.dumps(
+        snapshot.to_dict(),
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    actual = serialize_snapshot_for_analysis(snapshot)
+
+    assert actual == expected
+
+
+def test_bounded_snapshot_serialization_is_deterministic(tmp_path: Path):
+    root = tmp_path / "largeproject"
+    (root / "src").mkdir(parents=True)
+
+    for index in range(12):
+        (root / "src" / f"module_{index:02d}.py").write_text(
+            "VALUE = " + repr("x" * 1200) + "\n",
+            encoding="utf-8",
+        )
+
+    snapshot = build_project_snapshot(root)
+
+    first = serialize_snapshot_for_analysis(snapshot, max_bytes=8_000)
+    second = serialize_snapshot_for_analysis(snapshot, max_bytes=8_000)
+
+    assert first == second
+
+
+def test_provider_bounding_preserves_higher_priority_files(tmp_path: Path):
+    root = tmp_path / "priorityproject"
+    (root / "src").mkdir(parents=True)
+    (root / "tests").mkdir()
+
+    (root / "README.md").write_text("# Priority project\n", encoding="utf-8")
+    (root / "src" / "core.py").write_text(
+        "SOURCE = " + repr("s" * 5000) + "\n",
+        encoding="utf-8",
+    )
+    (root / "tests" / "test_core.py").write_text(
+        "TEST = " + repr("t" * 5000) + "\n",
+        encoding="utf-8",
+    )
+
+    snapshot = build_project_snapshot(root)
+    serialized = serialize_snapshot_for_analysis(snapshot, max_bytes=8_000)
+    payload = json.loads(serialized)
+    captured_paths = [item["path"] for item in payload["captured_files"]]
+
+    assert "README.md" in captured_paths
+    assert "src/core.py" in captured_paths
+    assert "tests/test_core.py" not in captured_paths
 
 
 def test_excluded_secret_contents_do_not_reappear_in_prompt(tmp_path: Path):
