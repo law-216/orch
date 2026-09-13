@@ -76,6 +76,23 @@ Every release after 0.1.2 flows through the ordinary secure-update path.
 0.1.1's embedded key/feed URL are the permanent trust anchor until a future
 rotation (below).
 
+### Current status (mid-bootstrap)
+
+- The production keypair for `orch-release-2026-01` has been generated and
+  backed up per "Key custody" below; only its **public** key is embedded in
+  `orch.updater.trust_root.TRUSTED_UPDATE_KEYS`.
+- `DEFAULT_UPDATE_FEED_BASE_URL` now points at the real, public
+  `law-216/orch-releases` distribution repo (created and currently empty —
+  see `RELEASE_PROCESS.md`).
+- The source tree's version is `0.1.1` — the bootstrap candidate described
+  above. It has not yet been built, signed, manually installed, or
+  distributed to anyone.
+- No `0.1.1` or `0.1.2` release has been published, and no real remote
+  signed-update check/download/install has been exercised end to end yet.
+- None of the above changes where the private signing key itself lives —
+  it remains entirely outside this repository, exactly as this document
+  requires.
+
 ## Key custody
 
 **Current stage (private beta, single operator):** the private key lives

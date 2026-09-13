@@ -1,6 +1,6 @@
 """Phase 4B M8 -- version parsing/comparison for the updater.
 
-PEP 440, not SemVer: Orch's own `orch.__version__` ("0.1.0") is already
+PEP 440, not SemVer: Orch's own `orch.__version__` ("0.1.1") is already
 PEP-440-shaped, and `pyproject.toml` uses plain setuptools with no SemVer
 tooling. The third-party `packaging` package (PyPI's own reference PEP 440
 implementation -- not invented here) gives correct ordering

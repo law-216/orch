@@ -31,12 +31,16 @@ from urllib.parse import urlsplit
 
 from orch.errors import OrchError
 
-# No real hosted feed has been established yet (see this milestone's audit,
-# "recommended hosting architecture") -- this constant is a placeholder for
-# future production wiring. Tests and the local smoke always construct
+# The real, hosted production feed (Phase 4B M9): `law-216/orch-releases`
+# (a PUBLIC GitHub repository -- distribution only, never a trust root --
+# see UPDATE_SECURITY.md/RELEASE_PROCESS.md) served via
+# `raw.githubusercontent.com`. Compiled into the application; there is no
+# environment variable, config file, project-controlled path, or request
+# parameter that can override it -- see module docstring "NO
+# PROJECT-SUPPLIED URL". Tests and the local smoke always construct
 # `HttpsUpdateSource` with an explicit test-fixture `https://` URL instead
 # of this default.
-DEFAULT_UPDATE_FEED_BASE_URL = "https://updates.orch.invalid"
+DEFAULT_UPDATE_FEED_BASE_URL = "https://raw.githubusercontent.com/law-216/orch-releases/main"
 
 _MAX_MANIFEST_BYTES = 256 * 1024
 _DOWNLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB

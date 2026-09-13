@@ -47,24 +47,19 @@ _UPDATES_ROUTE = _REPO_ROOT / "src" / "orch" / "api" / "routes" / "updates.py"
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(
-    not TRUSTED_UPDATE_KEYS,
-    reason=(
-        "No production update-signing key is embedded yet -- this is the EXPECTED, correct M8/M9-bootstrap "
-        "state (see this milestone's plan, Part B 'bootstrap problem') until Part S step 8 embeds the real "
-        "key. This test starts running for real the moment TRUSTED_UPDATE_KEYS is populated, and will then "
-        "fail immediately if anyone ever reverts it to empty by accident."
-    ),
-)
 def test_a_production_trust_registry_is_not_empty_once_configured():
+    """The production key (`orch-release-2026-01`) has been embedded since
+    Phase 4B M9 Step 8 -- this is now a plain regression guard, never
+    skipped, that fails immediately if anyone ever reverts the registry
+    back to empty by accident."""
     assert TRUSTED_UPDATE_KEYS != {}
 
 
 def test_a_trust_registry_is_a_plain_dict_structurally_ready_for_keys():
-    """Even in today's pre-bootstrap empty state, the registry must be the
-    right SHAPE (a plain dict of str -> bytes) -- proving the emptiness is
-    a deliberate, correctly-typed "nothing configured yet," not a missing/
-    broken module attribute."""
+    """The registry must be the right SHAPE (a plain dict of str -> bytes)
+    regardless of how many keys it holds -- proving today's one populated
+    entry (and any future rotation-added entry) is a deliberate,
+    correctly-typed registration, not a missing/broken module attribute."""
     assert isinstance(TRUSTED_UPDATE_KEYS, dict)
     for key_id, value in TRUSTED_UPDATE_KEYS.items():
         assert isinstance(key_id, str) and key_id
@@ -161,15 +156,17 @@ def test_trust_root_source_contains_no_private_key_material():
 # ---------------------------------------------------------------------------
 
 
-def test_d_production_feed_base_url_is_https():
-    assert DEFAULT_UPDATE_FEED_BASE_URL.startswith("https://")
+def test_d_production_feed_base_url_is_exactly_the_orch_releases_feed():
+    """Phase 4B M9: the production feed is no longer a placeholder -- pin
+    the EXACT hosted URL (not merely an https:// prefix check), so an
+    accidental edit to a different-but-still-https host is caught here."""
+    assert DEFAULT_UPDATE_FEED_BASE_URL == "https://raw.githubusercontent.com/law-216/orch-releases/main"
 
 
 def test_d_https_source_construction_from_the_production_constant_succeeds():
-    # Proves the real constant is actually usable as a base_url today,
-    # even while it is still the placeholder -- HttpsUpdateSource's own
-    # https://-only construction gate (see test_updater_source.py) is
-    # satisfied either way.
+    # Proves the real constant is actually usable as a base_url --
+    # HttpsUpdateSource's own https://-only construction gate (see
+    # test_updater_source.py) is satisfied.
     HttpsUpdateSource(DEFAULT_UPDATE_FEED_BASE_URL)
 
 
@@ -190,6 +187,10 @@ def test_e_update_source_factory_ignores_environment_and_returns_production_url(
 
     assert isinstance(source, HttpsUpdateSource)
     assert source.base_url == DEFAULT_UPDATE_FEED_BASE_URL
+    # Belt-and-suspenders: pin the literal too, so this test still fails if
+    # BOTH `get_update_source()` and `DEFAULT_UPDATE_FEED_BASE_URL` were
+    # ever changed together to some other (still-consistent) host.
+    assert source.base_url == "https://raw.githubusercontent.com/law-216/orch-releases/main"
 
 
 def test_e_no_project_file_is_ever_consulted_for_the_feed_url():
@@ -360,6 +361,45 @@ def test_j_feed_paths_map_correctly_for_each_channel():
         f"{base}/orch/stable/windows_x86_64/manifest.json",
         f"{base}/orch/beta/windows_x86_64/manifest.json",
         f"{base}/orch/dev/windows_x86_64/manifest.json",
+    ]
+
+
+def test_j_production_feed_constant_resolves_correct_paths_for_each_channel():
+    """Same proof as above, but built from the REAL `DEFAULT_UPDATE_FEED_BASE_URL`
+    constant (via `get_update_source()`) rather than an independently
+    typed-out lookalike string -- catches a drift between the constant and
+    the documented path shape that the test above alone could not."""
+    captured: list[str] = []
+
+    class _FakeResponse:
+        def read(self, n=-1):
+            return b"{}"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(url, timeout=10.0):
+        captured.append(url)
+        return _FakeResponse()
+
+    import orch.updater.source as source_module
+
+    original = source_module.urllib.request.urlopen
+    source_module.urllib.request.urlopen = fake_urlopen
+    try:
+        source = get_update_source()
+        for channel in ("stable", "beta", "dev"):
+            source.fetch_manifest(product="orch", platform="windows_x86_64", channel=channel)
+    finally:
+        source_module.urllib.request.urlopen = original
+
+    assert captured == [
+        f"{DEFAULT_UPDATE_FEED_BASE_URL}/orch/stable/windows_x86_64/manifest.json",
+        f"{DEFAULT_UPDATE_FEED_BASE_URL}/orch/beta/windows_x86_64/manifest.json",
+        f"{DEFAULT_UPDATE_FEED_BASE_URL}/orch/dev/windows_x86_64/manifest.json",
     ]
 
 

@@ -8,9 +8,9 @@ rotation procedures this workflow depends on.
 
 - **Source repo** (`law-216/orch`, private) never changes as part of a
   release — nothing here pushes source code anywhere public.
-- **Public distribution repo** (`law-216/orch-releases`, public — not yet
-  created; see M9's plan for creation steps, which require separate
-  approval) holds only: one GitHub Release per version (one immutable
+- **Public distribution repo** (`law-216/orch-releases`, public — created,
+  and currently empty: no GitHub Release or manifest has been published to
+  it yet) holds only: one GitHub Release per version (one immutable
   installer asset each), and small signed manifest JSON files served via
   `raw.githubusercontent.com` at fixed per-channel paths:
   ```
