@@ -77,12 +77,14 @@ def test_a_trust_registry_is_a_plain_dict_structurally_ready_for_keys():
 
 
 def test_b_every_registered_key_is_a_valid_raw_ed25519_public_key():
-    """Holds vacuously (and correctly) true today since the dict is empty;
-    the moment real entries exist, this proves each one is EXACTLY a raw
-    32-byte Ed25519 public key -- a private key is a different length/
-    format and would fail this construction outright."""
+    """As of Phase 4B M9 Step 8 the dict is no longer empty (it embeds the
+    real `orch-release-2026-01` production key) -- this proves every entry,
+    including that one, is EXACTLY a raw 32-byte Ed25519 public key. A
+    private key is a different length/format and would fail this
+    construction outright."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+    assert TRUSTED_UPDATE_KEYS, "Expected at least the production key to be registered."
     for key_id, value in TRUSTED_UPDATE_KEYS.items():
         assert len(value) == 32, f"key_id {key_id!r} is not 32 bytes -- not a raw Ed25519 public key."
         Ed25519PublicKey.from_public_bytes(value)  # raises if not a valid public key
@@ -100,6 +102,58 @@ def test_c_ephemeral_test_key_is_never_trusted_by_production_registry():
 
     with pytest.raises(ManifestKeyUnknownError):
         verify_signed_manifest(raw)  # NOTE: no trusted_keys= override -- the REAL production dict
+
+
+def test_c_ephemeral_key_signed_as_the_real_key_id_is_still_rejected():
+    """Stronger than the unknown-key-id case above: an ephemeral/test
+    keypair signing a manifest while CLAIMING to be `orch-release-2026-01`
+    must still be rejected by the real production registry -- the embedded
+    public key does not match an ephemeral private key, so this fails
+    signature verification (never a silent accept, never a key-id-only
+    check)."""
+    ephemeral_private_key, _ephemeral_public_bytes = make_test_keypair()
+    raw = sign_envelope(make_manifest_dict(), private_key=ephemeral_private_key, key_id="orch-release-2026-01")
+
+    with pytest.raises(ManifestSignatureError):
+        verify_signed_manifest(raw)  # NOTE: no trusted_keys= override -- the REAL production dict
+
+
+# ---------------------------------------------------------------------------
+# Production key `orch-release-2026-01` (Phase 4B M9 Step 8): embedded,
+# exactly 32 bytes, and matches its recorded fingerprint. The private key
+# itself is never in this repository -- it was generated, encrypted, and
+# backed up out-of-band; see `UPDATE_SECURITY.md`'s "Key custody" section
+# for that policy.
+# ---------------------------------------------------------------------------
+
+_PRODUCTION_KEY_ID = "orch-release-2026-01"
+_PRODUCTION_KEY_FINGERPRINT_SHA256 = "b43c4fa6932245ab4511c38a789c4a9d0fb740b8fbc5285a1312bf6f47779dff"
+
+
+def test_production_key_orch_release_2026_01_is_embedded():
+    assert _PRODUCTION_KEY_ID in TRUSTED_UPDATE_KEYS
+
+
+def test_production_key_orch_release_2026_01_is_exactly_32_bytes():
+    assert len(TRUSTED_UPDATE_KEYS[_PRODUCTION_KEY_ID]) == 32
+
+
+def test_production_key_orch_release_2026_01_fingerprint_matches_recorded_value():
+    import hashlib
+
+    fingerprint = hashlib.sha256(TRUSTED_UPDATE_KEYS[_PRODUCTION_KEY_ID]).hexdigest()
+    assert fingerprint == _PRODUCTION_KEY_FINGERPRINT_SHA256
+
+
+def test_trust_root_source_contains_no_private_key_material():
+    """Static guarantee: the only secret-shaped material a private Ed25519
+    key could take (a PEM block, or anything explicitly labeled a private
+    key) never appears in this module's source -- `TRUSTED_UPDATE_KEYS` must
+    contain public key bytes only, embedded as a plain hex literal, never a
+    private key or passphrase pasted in by mistake."""
+    source = (_UPDATER_SRC / "trust_root.py").read_text(encoding="utf-8")
+    assert "PRIVATE KEY" not in source
+    assert "-----BEGIN" not in source
 
 
 # ---------------------------------------------------------------------------

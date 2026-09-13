@@ -38,14 +38,27 @@ from typing import Mapping
 from orch.errors import OrchError
 from orch.updater.manifest import ReleaseManifest, canonical_bytes
 
-# EMPTY by default -- no real production Orch update signing key has been
-# established yet (see this milestone's plan, Part K "key-provisioning is a
-# deliberate, separate step"). Production code always reads this module
-# dict; tests always pass their own ephemeral `trusted_keys` explicitly to
+# The production Orch release-signing public key(s) -- see
+# UPDATE_SECURITY.md's "Key custody"/"Key rotation" sections. Phase 4B M9
+# Step 8 embeds the first real key, `orch-release-2026-01`: the
+# corresponding private key has been generated, encrypted, and backed up
+# out-of-band (see UPDATE_SECURITY.md's "Key custody" section), and only
+# its PUBLIC counterpart is recorded here. This dict is the runtime trust
+# root's ONLY source of truth for which keys are trusted -- never fetched,
+# never configurable, never derived from project content, an environment
+# variable, a config file, or an HTTP response. It supports MULTIPLE
+# simultaneously-trusted key_ids (see module docstring "KEY ROTATION
+# SEAM"), so a future rotation adds a new entry here rather than replacing
+# this one. Production code always reads this module dict; tests always
+# pass their own ephemeral `trusted_keys` explicitly to
 # `verify_signed_manifest` rather than ever mutating this module-level
 # dict, so a test key can never accidentally become "trusted" for a real
 # process that imports this module.
-TRUSTED_UPDATE_KEYS: dict[str, bytes] = {}
+TRUSTED_UPDATE_KEYS: dict[str, bytes] = {
+    "orch-release-2026-01": bytes.fromhex(
+        "5bab6cc451d2feaf6c2ff81314945d4f09db2ab9b17bbcf5f9b5d355ab41af73"
+    ),
+}
 
 _ENVELOPE_KEYS = frozenset({"key_id", "signature", "manifest"})
 _MAX_ENVELOPE_BYTES = 256 * 1024  # a manifest is tiny; this is generous, not a real limit

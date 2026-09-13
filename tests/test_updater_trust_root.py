@@ -143,7 +143,16 @@ def test_signature_verified_before_schema_validation_runs():
         verify_signed_manifest(raw, trusted_keys={"test-key-1": public_bytes})
 
 
-def test_default_trusted_keys_dict_is_empty_by_default():
+def test_default_trusted_keys_dict_contains_exactly_the_embedded_production_key():
+    """As of Phase 4B M9 Step 8, `TRUSTED_UPDATE_KEYS` is no longer empty --
+    it embeds exactly the one production key generated and backed up
+    out-of-band (see `UPDATE_SECURITY.md`). Strict equality (not just
+    membership) also pins that no OTHER key has been added -- the registry
+    must contain precisely what was authorized, nothing more."""
     from orch.updater.trust_root import TRUSTED_UPDATE_KEYS
 
-    assert TRUSTED_UPDATE_KEYS == {}
+    assert TRUSTED_UPDATE_KEYS == {
+        "orch-release-2026-01": bytes.fromhex(
+            "5bab6cc451d2feaf6c2ff81314945d4f09db2ab9b17bbcf5f9b5d355ab41af73"
+        )
+    }
