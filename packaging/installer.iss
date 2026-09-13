@@ -27,7 +27,7 @@
 ; projects/settings/credentials normally" requirements.
 
 #define MyAppName "Orch"
-#define MyAppVersion "0.1.1"
+#define MyAppVersion "0.1.2"
 #define MyAppPublisher "Orch"
 #define MyAppExeName "OrchLauncher.exe"
 #define MyCliExeName "Orch.exe"

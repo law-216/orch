@@ -82,7 +82,7 @@ param(
     [ValidateSet("stable", "beta", "dev")]
     [string]$Channel,
 
-    [string]$KeyId = "orch-update-2026-01",
+    [string]$KeyId = "orch-release-2026-01",
 
     [switch]$Sign,
     [switch]$SkipBuild,
@@ -214,11 +214,12 @@ Write-Host "  Build-identity record: $ReleaseMetadataPath"
 
 $PublishedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss+00:00")
 $ManifestPath = Join-Path $OutputDir "manifest-$Channel-$Version.json"
-# No real hosting decision has been made yet (see this milestone's plan,
-# "recommended hosting architecture") -- this URL is a deliberate,
-# obviously-fake placeholder. Nothing publishes this artifact anywhere;
-# replace this once a real host is chosen, in a LATER, separate step.
-$ArtifactUrl = "https://REPLACE-WITH-REAL-HOSTING-URL/$InstallerFilename"
+# The real hosting architecture is now decided (see RELEASE_PROCESS.md's
+# "Distribution architecture") -- one immutable GitHub Release asset per
+# version, under the public law-216/orch-releases repo. This URL must
+# exactly match the asset URL `gh release create` produces for this
+# version's installer (RELEASE_PROCESS.md's "Publishing" step 1).
+$ArtifactUrl = "https://github.com/law-216/orch-releases/releases/download/v$Version/$InstallerFilename"
 
 if (-not $Sign) {
     Write-Step "Dry run (-Sign not passed) -- no manifest written, no key touched"

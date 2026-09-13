@@ -160,6 +160,40 @@ def test_channel_ineligible_manifest_never_offered(_inject_test_key, paths, tmp_
     assert result.available is False
 
 
+def test_installed_0_1_1_accepts_a_correctly_signed_0_1_2_update(_inject_test_key, paths, tmp_path):
+    """The real transition this milestone exists to prove end to end: an
+    installed 0.1.1 (manual bootstrap) client checking a correctly-signed
+    0.1.2 (first pipeline-delivered) manifest reaches READY_TO_INSTALL --
+    the same integration `test_w_fully_verified_artifact_reaches_ready_to_install`
+    covers generically, pinned here to the actual real-world version pair."""
+    private_key = _inject_test_key
+    artifact_bytes = b"the 0.1.2 installer bytes" * 500
+    manifest = make_manifest_dict(version="0.1.2", sha256=sha256_hex(artifact_bytes), size=len(artifact_bytes))
+    raw = sign_envelope(manifest, private_key=private_key)
+    source = FakeUpdateSource(manifest_bytes=raw, artifact_bytes=artifact_bytes)
+
+    service = _service(source, paths, current_version="0.1.1")
+    check = service.check_for_update()
+    assert check.available is True
+    assert check.available_version == "0.1.2"
+
+    record = service.download_and_stage(orch_home=tmp_path)
+    assert record.status == UpdateStatus.READY_TO_INSTALL
+
+
+def test_installed_0_1_2_never_offered_0_1_1_as_an_update(_inject_test_key, paths):
+    """Anti-rollback, pinned to the real pair: an install already on 0.1.2
+    must never treat a (hypothetically re-served) signed 0.1.1 manifest as
+    an available update."""
+    private_key = _inject_test_key
+    raw = sign_envelope(make_manifest_dict(version="0.1.1"), private_key=private_key)
+    source = FakeUpdateSource(manifest_bytes=raw)
+
+    service = _service(source, paths, current_version="0.1.2")
+    result = service.check_for_update()
+    assert result.available is False
+
+
 def test_aj_ak_simulated_update_cycle_never_touches_unrelated_files(_inject_test_key, paths, tmp_path):
     """Simulates a full check->download->stage cycle against a fixture
     'installed tree' containing provider-settings.json/registry-shaped

@@ -82,13 +82,22 @@ rotation (below).
   backed up per "Key custody" below; only its **public** key is embedded in
   `orch.updater.trust_root.TRUSTED_UPDATE_KEYS`.
 - `DEFAULT_UPDATE_FEED_BASE_URL` now points at the real, public
-  `law-216/orch-releases` distribution repo (created and currently empty —
-  see `RELEASE_PROCESS.md`).
-- The source tree's version is `0.1.1` — the bootstrap candidate described
-  above. It has not yet been built, signed, manually installed, or
-  distributed to anyone.
-- No `0.1.1` or `0.1.2` release has been published, and no real remote
-  signed-update check/download/install has been exercised end to end yet.
+  `law-216/orch-releases` distribution repo (created and still empty — no
+  GitHub Release or manifest has been published to it yet — see
+  `RELEASE_PROCESS.md`).
+- `0.1.1` (the bootstrap candidate described above) has been built and
+  manually installed on the release operator's own machine, and has passed
+  its installed-build smoke checks (version reporting, `/api/v1/health`,
+  provider/billing state surviving install, singleton-instance reuse,
+  graceful stop, Start Menu launch, updater status initializing correctly).
+  It was distributed manually, exactly as this document requires — never
+  through the updater.
+- The source tree's version is now `0.1.2` — the first candidate intended
+  to be built and signed through the real release pipeline described in
+  `RELEASE_PROCESS.md`. It has not yet been signed, published, or installed
+  by anyone.
+- No `0.1.2` release has been published, and no real remote signed-update
+  check/download/install has been exercised end to end yet.
 - None of the above changes where the private signing key itself lives —
   it remains entirely outside this repository, exactly as this document
   requires.
